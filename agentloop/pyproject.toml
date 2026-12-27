@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentloop"
+version = "0.2.0"
+description = "Graph Agent: recursive subagent-loop security audit runtime over an event-sourced evidence graph"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+agentloop = "agentloop.cli:main"
+
+[tool.setuptools]
+packages = ["agentloop", "agentloop.sandbox"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+agentloop = ["static/*", "static/demo/*"]

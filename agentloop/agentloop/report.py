@@ -1,0 +1,201 @@
+"""Deterministic report projection from the event-sourced graph (never Lead prose)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import time
+
+from .gates import candidate_review_pair, evaluate_candidate
+from .runtime import CODE_EXTS
+
+
+def _latest_runtime_by_candidate(facts: list[dict]) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for f in sorted(facts, key=lambda n: (n.get("seq") or 0, n.get("id") or "")):
+        if f.get("fact_type") == "runtime_verification":
+            tid = (f.get("meta") or {}).get("target_fact_id")
+            if tid:
+                out[str(tid)] = f  # later seq overwrites: latest verification attempt wins
+    return out
+
+
+def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_summary: str) -> dict:
+    run = store.get_run(run_id) or {}
+    cfg = run.get("config") or {}
+    require_record_review = bool(cfg.get("require_record_review", True))
+    agents = store.list_nodes(run_id, "agent")
+    facts = store.list_nodes(run_id, "fact")
+    manifest = run.get("manifest") or {}
+
+    candidates = [f for f in facts if f.get("fact_type") == "candidate"]
+    rt_by_cand = _latest_runtime_by_candidate(facts)
+    rt_counts: dict[str, int] = {}
+    for f in facts:
+        if f.get("fact_type") == "runtime_verification":
+            v = str((f.get("meta") or {}).get("verdict") or "unknown")
+            rt_counts[v] = rt_counts.get(v, 0) + 1
+    buckets = {"confirmed": [], "needs_validation": [], "unverified": [], "rejected": []}
+    for c in candidates:
+        st = evaluate_candidate(c, facts, require_record_review)
+        t1, t2 = candidate_review_pair(c["id"], facts)
+        v = t2 or t1
+        rt = rt_by_cand.get(c["id"])
+        rt_meta = (rt or {}).get("meta") or {}
+        # Only a code-written runtime_verification fact from an independent reproducer
+        # whose latest verdict is validated counts; model prose/meta never sets this flag.
+        rt_ok = bool(
+            rt is not None
+            and rt.get("author_role") == "reproducer"
+            and rt.get("author_agent_id") != c.get("author_agent_id")
+            and rt_meta.get("runtime_validated") is True
+            and rt_meta.get("verdict") == "validated"
+            and rt_meta.get("target_fact_id") == c["id"]
+        )
+        rt_info = None
+        if rt is not None:
+            rt_info = {
+                "fact_id": rt["id"], "verdict": rt_meta.get("verdict"), "validated": rt_ok,
+                "execution_id": rt_meta.get("execution_id"), "result_artifact": rt_meta.get("result_artifact"),
+                "job_artifact": rt_meta.get("job_artifact"),
+                "test_bundle_sha256": rt_meta.get("test_bundle_sha256"),
+                "fixed_files_sha256": rt_meta.get("fixed_files_sha256"),
+                "policy_digest": rt_meta.get("policy_digest"), "isolation_class": rt_meta.get("isolation_class"),
+                "trace_ranges_hit_vulnerable": rt_meta.get("trace_ranges_hit_vulnerable"),
+                "trace_ranges_hit_fixed": rt_meta.get("trace_ranges_hit_fixed"),
+                "detail": rt.get("detail"), "author_agent_id": rt.get("author_agent_id"),
+            }
+        entry = {
+            "fact_id": c["id"],
+            "title": c["title"],
+            "detail": c["detail"],
+            "status": "unverified" if st == "pending_record" else st,
+            "raw_status": st,
+            "citations": c["citations"],
+            "author_agent_id": c.get("author_agent_id"),
+            "severity": (c.get("meta") or {}).get("severity"),
+            "cwe": (c.get("meta") or {}).get("cwe"),
+            "confirmation_basis": "dual_gate_independent_static_review" if st == "confirmed" and require_record_review else ("independent_static_verdict" if st == "confirmed" else None),
+            "runtime_validated": rt_ok,
+            "runtime_verification": rt_info,
+            "candidate_gate": (
+                {"fact_id": t1["id"], "decision": t1["meta"]["decision"], "detail": t1["detail"]} if t1 else None
+            ),
+            "record_gate": (
+                {"fact_id": t2["id"], "decision": t2["meta"]["decision"], "detail": t2["detail"]} if t2 else None
+            ),
+            "verdict": (
+                {"fact_id": v["id"], "decision": v["meta"]["decision"], "title": v["title"], "detail": v["detail"], "author_agent_id": v.get("author_agent_id")}
+                if v else None
+            ),
+        }
+        key = "unverified" if st == "pending_record" else st
+        buckets[key].append(entry)
+
+    read_files, touched_files = store.coverage_files(run_id)
+    code_files = sorted(rel for rel in manifest if Path(rel).suffix.lower() in CODE_EXTS)
+    read_code = sorted(set(code_files) & read_files)
+    unread_code = sorted(set(code_files) - read_files)
+    coverage_pct = round(100.0 * len(read_code) / len(code_files), 2) if code_files else 100.0
+
+    tokens = {"prompt": 0, "completion": 0, "total": 0}
+    by_role: dict[str, int] = {}
+    by_state: dict[str, int] = {}
+    max_depth = 0
+    for a in agents:
+        t = a.get("tokens") or {}
+        for k in tokens:
+            tokens[k] += int(t.get(k) or 0)
+        by_role[a.get("role", "unknown")] = by_role.get(a.get("role", "unknown"), 0) + 1
+        st = a.get("state", "unknown")
+        by_state[st] = by_state.get(st, 0) + 1
+        max_depth = max(max_depth, int(a.get("depth") or 0))
+
+    now = time.time()
+    created_at = float(run.get("created_at") or now)
+    finished_at = run.get("finished_at") or now
+    rejections = store.rejection_count(run_id)
+
+    metrics = {
+        "agents_total": len(agents), "agents_by_role": by_role, "agents_by_state": by_state,
+        "facts_total": len(facts), "max_depth": max_depth,
+        "tokens": tokens, "citation_rejections": rejections,
+        "wall_time_seconds": round(max(0.0, finished_at - created_at), 2),
+        "candidate_counts": {k: len(v) for k, v in buckets.items()},
+        "runtime_verifications": {
+            "attempts_by_verdict": rt_counts,
+            "runtime_validated_candidates": sum(1 for items in buckets.values() for it in items if it["runtime_validated"]),
+        },
+        "coverage": {
+            "code_files_total": len(code_files), "code_files_read": len(read_code),
+            "unread_code_files": unread_code, "coverage_pct": coverage_pct,
+        },
+        "assumption_space_exhaustiveness": "not_proven",
+    }
+
+    markdown = _render_markdown(status, stop_reason, lead_summary, buckets, metrics)
+    return {
+        "schema_version": "agentloop.report.v1",
+        "run_id": run_id,
+        "status": status,
+        "stop_reason": stop_reason,
+        "goal": run.get("goal") or "",
+        "source_digest": run.get("source_digest"),
+        "backend": run.get("backend"),
+        "model": run.get("model"),
+        "lead_summary": lead_summary,
+        "findings": {
+            "confirmed": buckets["confirmed"],
+            "needs_validation": buckets["needs_validation"],
+            "unverified_candidates": buckets["unverified"],
+            "rejected": buckets["rejected"],
+        },
+        "coverage": metrics["coverage"],
+        "metrics": metrics,
+        "markdown": markdown,
+    }
+
+
+def _render_markdown(status: str, stop_reason: str | None, lead_summary: str, buckets: dict, m: dict) -> str:
+    lines = [
+        "# Agent Loop 子代理审计报告",
+        "",
+        f"- 终态：`{status}`" + (f"（{stop_reason}）" if stop_reason else ""),
+        f"- 子代理实例：{m['agents_total']} 个（最大委派深度 {m['max_depth']}），Token 合计 {m['tokens']['total']}，引用门禁拦截 {m['citation_rejections']} 次",
+        f"- 代码文件精读覆盖：{m['coverage']['code_files_read']}/{m['coverage']['code_files_total']}（{m['coverage']['coverage_pct']}%），依据实际 `read_code_slice` 账本",
+        f"- Lead 总结：{lead_summary or '—'}",
+        "",
+    ]
+    sections = [
+        ("confirmed", "双重复核确认（candidate_review + record_review 静态确认；动态结论见各项 runtime_validated）"),
+        ("needs_validation", "复核未决（needs_validation，缺上游/可达性观察）"),
+        ("unverified", "未完成独立双门复核候选（禁止计入 confirmed）"),
+        ("rejected", "已被独立复核驳回（rejected）"),
+    ]
+    for key, heading in sections:
+        lines += [f"## {heading}（{len(buckets[key])}）", ""]
+        if not buckets[key]:
+            lines += ["无。", ""]
+            continue
+        for item in buckets[key]:
+            cites = ", ".join(f"{c['file']}:{c['line_start']}-{c['line_end']}" for c in item["citations"])
+            lines.append(f"- **{item['title']}**（`{item['fact_id']}`，{item.get('cwe') or ''} {item.get('severity') or ''}）— {cites}")
+            lines.append(f"  - {item['detail']}")
+            if item.get("verdict"):
+                lines.append(f"  - 复核理由：{item['verdict']['detail']}")
+            rt_line = f"  - 运行时验证：`runtime_validated={'true' if item.get('runtime_validated') else 'false'}`"
+            if item.get("runtime_verification"):
+                rvi = item["runtime_verification"]
+                rt_line += f"（最近运行时裁决 `{rvi.get('verdict')}`，result_artifact `{str(rvi.get('result_artifact') or '')[:16]}`）"
+            lines.append(rt_line)
+        lines.append("")
+    unread = m["coverage"]["unread_code_files"]
+    lines += [
+        "## 边界与限制",
+        "",
+        f"- 未精读源码文件：{', '.join(unread) if unread else '无'}",
+        "- `confirmed` 表示独立 verifier/record_verifier 双门静态裁决为 supported；`runtime_validated=true` 则只来自独立 reproducer 角色调用代码沙箱差分工具后写入的最新 `runtime_verification` 事实（漏洞版 trace 命中全部引用区间 + 修复版非崩溃负对照不触发），两者口径分开披露。",
+        "- 运行时差分证据保存在各 run 的 `artifacts/` 内容寻址目录（含 PoC 脚本、负对照补丁、stdout/stderr、attestation receipt 与 trace），可按报告中的 artifact sha256 经 `/api/runs/{id}/artifact/{sha256}` 核验。",
+        "- `assumption_space_exhaustiveness` 固定为 `not_proven`：覆盖已审文件不等于证明威胁假设空间完备。",
+        "",
+    ]
+    return "\n".join(lines)

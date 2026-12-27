@@ -1,0 +1,126 @@
+# Graph Agent 架构（`agentloop` 单一主干）
+
+## 1. 定位与退役边界
+
+本仓库已从多架构并存收敛到 **`agentloop` 单一主干**：一个以共享证据图为协调与记忆中心、由递归子代理循环驱动的源码审计 Graph Agent。
+
+已退役并移出主干的历史架构：
+- **`linen` 旧主干**：FastAPI Server + 独立 Dispatcher 进程 + Intent 租约/心跳协议 + 外部 `codex/claude/pi` CLI 或 `harness_agent` worker。它把协调交给调度器轮询与队列，仓库切换只改一半导致 CI/部署/文档断裂。
+- **`agentcore` 独立内核主干**：`Kernel.tick()` 线性 pack 状态机派生任务。其代码确定性强，但与 Lead 模型驱动编排是两套互斥的控制面。它优秀的**事件账本触发器、加固 Docker 沙箱（create→inspect attestation→start→…→rm -f）与容器内主动隔离探针**已被移植进 `agentloop/agentloop/sandbox/`（沙箱内层模块来自 `agentcore` 2026-12-25 版本并做了纯 stdlib 本地依赖适配）。
+- **`app/` 静态 mock 原型**：过程网视觉原型，已演化为 `agentloop` 内的 `audit-radial.js` 与 LIVE/REPLAY/SIMULATION 三来源工作台。
+
+## 2. Graph Agent 的定义
+
+在 `agentloop` 里，“graph agent”不是给模型配一张可视化图，而是以下四层约束同时成立：
+
+1. **图是唯一共享记忆与协调真相**：所有跨代理信息都落在每个 run 独立的 `graph.sqlite3` 中（`events` append-only，`nodes`/`edges` 投影），而不是塞进父代理的对话历史里层层转述。
+2. **Agent 通过图工具读取和扩展图**：`query_subgraph` 按语义边做多跳邻域遍历，`report_fact` 写入带逐字代码引用的事实并可声明 `links` 语义边；系统也会自动补充关系边。
+3. **权限与门禁在工具代码层执行，不依赖角色自觉**：角色标签只是提示词；真正拦截越权的是 `_exec_tool` / `_tool_report_fact` / `_tool_spawn` 里的代码规则。
+4. **复核义务与运行时证明由图状态确定性派生**：候选落图即产生初核/终核义务，由 `spawn_reviewers` 从图投影自动派发；`runtime_validated` 只由代码写入的 `runtime_verification` 事实决定。
+
+## 3. 运行时拓扑
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│ Browser UI (vanilla JS + audit-radial.js, no CDN / no build) │
+│ 项目管理 · 8阶段过程网 · 卫星代理抽屉 · 代理拓扑 · LIVE/REPLAY │
+└──────────────────────────┬───────────────────────────────────┘
+                           │ JSON / static (loopback HTTP)
+┌──────────────────────────▼───────────────────────────────────┐
+│ server.py — stdlib ThreadingHTTPServer                        │
+│ Origin/Content-Type CSRF 防护 · RunManager · 项目分组注册表     │
+└──────────────────────────┬───────────────────────────────────┘
+                           │ background thread per run
+┌──────────────────────────▼───────────────────────────────────┐
+│ AgentLoopRunner (runtime.py)                                  │
+│  ├─ Lead loop: tools = spawn_*, query_subgraph, query_graph…   │
+│  │    └─ spawn_subagent(s) / spawn_reviewers (同步并行批)       │
+│  │         ├─ recon / hunter / trace loop (可嵌套 trace/hunter)│
+│  │         ├─ verifier loop (candidate_review 门)              │
+│  │         ├─ record_verifier loop (record_review 门)          │
+│  │         ├─ critic loop (覆盖账本复盘)                        │
+│  │         └─ reproducer loop ── verify_runtime ──► Docker     │
+│  └─ 代码门禁：引用逐字、角色权限、预算/深度/墙钟、取消树传播      │
+└──────────┬───────────────────────────────┬───────────────────┘
+           │                               │
+┌──────────▼──────────────────┐ ┌──────────▼───────────────────┐
+│ GraphStore (graph.sqlite3)  │ │ Sandbox + ArtifactStore      │
+│ events (禁 UPDATE/DELETE)   │ │ create→inspect 证明→start→rm  │
+│ nodes / edges / file_reads  │ │ trace 行覆盖 + fixed 差分     │
+└─────────────────────────────┘ └──────────────────────────────┘
+```
+
+## 4. 数据与状态模型
+
+### 4.1 节点类型（`nodes`，`kind='fact'`）
+- `source_snapshot`（启动冻结快照摘要与 SHA-256 manifest）
+- `observation` / `note`（攻击面、调用链观察）
+- `candidate`（候选漏洞，含 `severity` / `cwe` / `citations`）
+- `verdict`（静态裁决，`meta.gate` ∈ `candidate_review` | `record_review`，`decision` ∈ `supported` | `rejected` | `unresolved`）
+- `coverage`（critic 覆盖复盘）与 `coverage_unit`（代码按 `file_reads` 账本自动写入，模型不可伪造）
+- `summary`（收尾摘要）
+- `runtime_verification`（**仅代码写入**：`verify_runtime` 的结果与证据 artifact SHA-256，模型通过 `report_fact` 无法写入该类型）
+
+代理实例也是节点（`kind='agent'`），含角色、父子关系、深度、步数、token、读过的文件与终态。
+
+### 4.2 边类型与方向
+- 结构边（保留兼容）：`spawned`（父代理→子代理）、`produced`（代理→事实）、`assesses`（裁决事实→候选，带 `decision`）、`references`（上下文事实→子代理 或 依据事实→产出事实）。
+- 语义边（Graph Agent 新增）：
+  - `supports`（证据/裁决/正向运行时事实 → 候选）
+  - `refutes`（驳回裁决/反驳证据/负向运行时事实 → 候选）
+  - `derived_from`（派生事实 → 依据事实；子代理的产出会自动链向它的 spawn 上下文事实）
+  - `traces_to`（链路事实 → 上游来源/下游汇点事实，模型通过 `links` 声明）
+  - `covers`（`coverage_unit` → 该 hunter 产出的候选，代码自动写入）
+
+自动语义边规则：
+- `verdict(supported)` 自动加 `supports` 边；`verdict(rejected)` 自动加 `refutes` 边；两者都保留 `assesses` 边（供现有 UI 回放模型使用）。
+- 非 verdict 事实落库时，自动给它的 spawn 上下文事实（最多前 4 个）补 `derived_from` 边。
+
+### 4.3 有界子图查询 `query_subgraph`
+- 输入 `root_fact_ids`（或 `fact_type` 取最近 8 个同类事实作种子）、`depth`（1..3，默认 1）、`edge_types`（默认语义边集合，不含 `produced`/`spawned` 防星型爆炸）、`max_nodes`（1..80，默认 40）。
+- 双向邻接 BFS（所以 `references` 和 `derived_from` 方向约定不会困住遍历），返回紧凑节点摘要（候选带实时派生 `status`、引用文件行号列表）与子图内部边、`truncated` 标记、`missing_fact_ids`。输出有硬上限，不会把整张图塞爆模型上下文。
+
+## 5. 复核门与图义务引擎
+
+状态推导在 `gates.py`（纯函数，无循环 import）：
+- `candidate_review` 最新裁决为 `supported` → `pending_record`（若开启 `require_record_review`）；`rejected` → `rejected`；`unresolved` → `needs_validation`。
+- `pending_record` 获得 `record_review` 最新裁决为 `supported` → `confirmed`。
+- 报告统计 `confirmed` 只来自 `evaluate_candidate == confirmed`；`pending_record` 在报告 `unverified_candidates` 桶中单独标 `raw_status: "pending_record"` 并阻止 `finish(residual_risk=false)`。
+
+**图义务引擎（`review_obligations` + `spawn_reviewers`）**：
+- `unverified` 候选产生 `candidate_review` 义务；`pending_record` 候选产生 `record_review` 义务；已有裁决（含 `unresolved` → `needs_validation`）的门视为已结算，不会无限重试烧预算，残余在报告中如实披露。
+- Lead 调用 `spawn_reviewers(gate="auto")`：代码一次只选一个门（先清 `candidate_review` 再清 `record_review`，避免跨门混批和时序竞争），自动组装 `context_fact_ids`（对 `record_verifier` 自动附带候选与初核裁决），按默认 **1 候选 / 复核员**（硬上限 2）切成小批量并行子代理。
+- 每波同步结束后重新从图读取 `open_review_obligations` 回传给 Lead；Lead 的常规工具返回中也附带精简义务计数。若某复核员中途只判了一部分就退出，**剩余义务仍在图投影里**，下一波自动补派（这正是 `run_180233` 中 23 个候选卡在初核后的结构性修复）。
+- `finish` 守卫拒绝仍有未裁决候选的正常结束，并在拒绝结果中返回结构化 `open_review_obligations`。
+
+## 6. 非自证运行时验证（`sandbox/verify.py`）
+
+移植后的 `docker.py` 保留启动前 attestation：`docker create` → `docker inspect` → `verify_attestation`（runtime、network=none、ro-root、非 root 65532、cap-drop ALL、no-new-privileges、Pids/Mem/CPU/nofile、tmpfs `noexec,nosuid,nodev`、日志上限、精确 `/repo:ro` + `/work:rw` 挂载集合、无 docker.sock/设备/端口、镜像 sha256 digest）→ 全部通过才 `start` → 超时 `kill` → `logs` → `finally rm -f`。清理失败、日志拉取失败、输出截断均不允许通过。`pull_policy` 恒为 `never`，沙箱不可用只产生 fail-closed 结论，**没有宿主执行回退**。
+
+在此基础上，`verify.py` 把“证明容器跑了脚本”升级为“证明目标漏洞行为被差分触发”：
+
+1. **前置校验（失败不耗 Docker 预算）**：候选须已过初核（`pending_record`/`confirmed`）且与验证者不同作者；引用文件均为 `.py`；`fixed_files` 非空（≤5 个、总 ≤200KB）、路径安全、存在于快照、内容有改动、通过 `ast.parse`；PoC 入口脚本必须在 `test_files` 中或 `/repo` 内（拒绝 `-c`/`-m`）。
+2. **统一执行包装**：将命令包装为 `python3 /work/_graph_trace_runner.py <script> ...`，在容器内用 `sys.settrace` 记录 `/repo` 下文件执行到的行号区间（区间压缩后写 stderr 尾行，stdout 完全留给业务 marker）。trace 放 stderr 且要求 `not receipt.truncated`，因此大段 stdout marker 或 stderr 截断不会伪造 trace。
+3. **三重交叉判定**：
+   - 漏洞版：attestation/清理/非超时非 OOM/未截断通过 + `expected_exit_code` 与 `expected_stdout_contains` 匹配 + **trace 命中候选每一个引用区间**（至少重叠一行）。
+   - 修复负对照版（`fixed_files` 覆盖到临时复制的快照，绝不改冻结快照）：同一 PoC 同一 argv → 不满足正样本预期 + stderr **无 `Traceback`**（拒绝未捕获异常崩溃充当“修复”）+ 退出码 `0..125` + 无超时/OOM + **trace 仍覆盖引用邻域（±15 行窗口）**（拒绝通过破坏 import 或绕开目标函数制造失败）。
+4. **裁决枚举**：`validated`（唯一置 `runtime_validated=true`）、`not_reproduced`、`not_discriminative`、`invalid_negative_control`、`sandbox_unavailable`、`attestation_failed`、`error`。
+5. **落图与防挑樱桃**：结果写入 `runtime_verification` 事实，`meta` 绑定 `policy_digest`、bundle SHA、`fixed_files_sha256`（补丁前后哈希与全文在 artifact 中）、`result_artifact` 与 trace 命中布尔值，并向候选连 `supports`/`refutes` 语义边。报告对每个候选**只取 `seq` 最大（最新）的一次运行时事实**，且要求 `author_role=='reproducer'` 且作者不等于候选作者——事后一次失败复测会如实把 `runtime_validated` 打回 `false`，不能靠多跑几次挑一次通过。
+6. **证据可核验**：每个 run 的 `artifacts/` 目录存内容寻址对象（完整 PoC 文件与内容、负对照补丁内容、stdout/stderr 原文、receipt JSON、trace JSON、result JSON）。HTTP `GET /api/runs/{id}/artifact/{sha256}` 读取时重新校验 SHA-256。
+
+### 诚实边界
+- trace 运行在 PoC 同一个 Python 解释器进程内（`in-process trace`），主要防“脚本只 print marker 不走目标代码”的惰性/自证假复现；它不是防恶意对抗进程篡改 tracing 的沙箱外硬件测量。
+- `fixed_files` 补丁内容由模型或作业提交者提供，代码约束了“非空改动、语法有效、目标邻域仍执行、无异常栈退出”，并完整公开补丁内容与哈希供复核；最高保证等级仍需人工审定补丁或独立外部 oracle。
+- v1 trace 差分仅支持 Python 目标文件（`.py`）。非 Python 目标目前只能做静态双门确认（`runtime_validated=false`）。
+- `runc` 是共享内核容器边界，不抗内核级逃逸；要更高隔离等级可配置已注册的 `runsc` 等 runtime，attestation 会核对 `HostConfig.Runtime` 与 daemon 登记运行时，绝不静默回落 `runc`。
+
+## 7. 安全与本机部署边界
+
+- HTTP 服务默认绑 `127.0.0.1`，无登录认证；所有写接口拒绝跨源 `Origin`（403）与非 `application/json` 正文（415），防本机网页跨站触发。
+- `OpenAIBackend` 的 `api_key` 不落盘；当请求显式传入的 `base_url` origin 与配置环境 origin 不一致时，**不自动附带环境变量 API Key**，防止通过 `base_url` 外泄环境密钥；非本机地址绝不回退 `magpie` 默认 key。
+- `FrozenSource` 跳过所有文件/目录符号链接，引用 `code` 除末尾换行外逐字严格比对（不再做首尾空白 `strip` 放宽）。
+
+## 8. 测试分层
+
+- `make test`（默认离线）：59 个测试，56 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
+- `make test-docker`（`AGENTLOOP_DOCKER_TESTS=1`）：在真实 Docker 上运行 shipped `sqli_diff.json` CLI、直接差分三反例（有效 PoC / 自印 marker / 崩溃补丁）以及完整 scripted 静态审计 + reproducer 角色运行时验证闭环，并断言无残留 `agentloop-sbx` 容器。

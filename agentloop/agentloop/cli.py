@@ -1,0 +1,152 @@
+"""CLI entry: python3 -m agentloop run|serve|sandbox-doctor|verify-sandbox"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import uuid
+
+from .runtime import AgentLoopRunner
+
+
+def _cmd_sandbox_doctor(args: argparse.Namespace) -> int:
+    from .sandbox import SandboxPolicy, doctor
+    from .sandbox.probe import run_isolation_probe
+
+    policy = SandboxPolicy(image=args.image, runtime=args.runtime, timeout_seconds=20)
+    report = doctor(policy)
+    if args.probe:
+        report["active_probe"] = run_isolation_probe(policy=policy, docker_bin=args.docker_bin)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    ok = bool(report.get("checks", {}).get("daemon") and report.get("checks", {}).get("image_present") and report.get("checks", {}).get("runtime_available"))
+    if args.probe:
+        probe = report["active_probe"]
+        ok = ok and bool(probe.get("ok"))
+    return 0 if ok else 1
+
+
+def _cmd_verify_sandbox(args: argparse.Namespace) -> int:
+    from .sandbox.verify import VerificationInputError, run_differential_verification
+
+    job_path = Path(args.job).resolve()
+    try:
+        raw = json.loads(job_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(json.dumps({"ok": False, "error": f"cannot read job JSON: {exc}"}, ensure_ascii=False), file=sys.stderr)
+        return 2
+    base = job_path.parent
+    snap_raw = Path(str(raw.get("snapshot") or ""))
+    snap = snap_raw.resolve() if snap_raw.is_absolute() else (base / snap_raw).resolve()
+    candidate = dict(raw.get("candidate") or {"title": job_path.stem})
+    candidate.setdefault("id", f"job_{job_path.stem}")
+    artifacts_dir = Path(args.artifacts_dir).resolve() if args.artifacts_dir else (Path.cwd() / ".sandbox-artifacts")
+    try:
+        res = run_differential_verification(
+            candidate=candidate,
+            test_files=raw.get("test_files"),
+            command=raw.get("command"),
+            expected_exit_code=raw.get("expected_exit_code", 0),
+            expected_stdout_contains=raw.get("expected_stdout_contains"),
+            fixed_files=raw.get("fixed_files"),
+            snapshot_dir=snap,
+            artifact_dir=artifacts_dir,
+            timeout_seconds=int(raw.get("timeout_seconds") or 30),
+        )
+    except VerificationInputError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
+    if args.output:
+        Path(args.output).write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+    compact = {k: v for k, v in res.items() if k != "runs"}
+    compact["runs"] = [
+        {
+            "variant": r["variant"], "error": r["error"], "passed_reproduction": r["passed_reproduction"],
+            "exit_code": (r.get("receipt") or {}).get("exit_code"),
+            "trace_coverage": r.get("trace_coverage"), "negative_control": r.get("negative_control"),
+        }
+        for r in res["runs"]
+    ]
+    print(json.dumps(compact, ensure_ascii=False, indent=2))
+    return 0 if res.get("runtime_validated") else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="agentloop", description="Graph Agent: recursive subagent-loop audit runtime over an evidence graph")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_serve = sub.add_parser("serve", help="Start HTTP server and graph workbench UI")
+    p_serve.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    p_serve.add_argument("--port", type=int, default=int(os.environ.get("PORT", "7100")))
+    p_serve.add_argument("--runs-root", default=None)
+    p_serve.add_argument("--target", default=None)
+    p_serve.add_argument("--auth", action="store_true", help="enable single-admin login (also AGENTLOOP_AUTH=1)")
+
+    p_run = sub.add_parser("run", help="Run one audit in the foreground and print the report")
+    p_run.add_argument("--target", default=str(Path(__file__).resolve().parent.parent / "examples" / "sample_target"))
+    p_run.add_argument("--goal", default="对目标源码执行多子代理安全审计并输出可核验结论。")
+    p_run.add_argument("--backend", default="scripted", choices=["scripted", "openai", "anthropic"])
+    p_run.add_argument("--model", default=None, help="模型名（openai 后端默认 kimi/k3.2-flash，可用 OPENAI_MODEL 覆盖）")
+    p_run.add_argument("--base-url", default=None, help="OpenAI 兼容 Base URL（默认 http://127.0.0.1:3425/v1）")
+    p_run.add_argument("--api-key", default=None, help="API Key（仅内存，绝不落盘；默认取环境变量或本机网关 magpie）")
+    p_run.add_argument("--runs-root", default=None)
+    p_run.add_argument("--delay-ms", type=int, default=0)
+    p_run.add_argument("--format", default="json", choices=["json", "markdown"])
+    p_run.add_argument("--config", default=None, help="RunConfig overrides as JSON string, e.g. '{\"max_agents\":20}'")
+
+    p_doc = sub.add_parser("sandbox-doctor", help="Read-only Docker sandbox doctor (+ optional active container isolation probe)")
+    p_doc.add_argument("--image", default="python:3.12-slim-bookworm")
+    p_doc.add_argument("--runtime", default="runc")
+    p_doc.add_argument("--docker-bin", default="docker")
+    p_doc.add_argument("--probe", action="store_true", help="Also run active in-container isolation probe (creates one throwaway container)")
+
+    p_vs = sub.add_parser("verify-sandbox", help="Run a standalone non-self-proving differential sandbox job JSON")
+    p_vs.add_argument("--job", required=True, help="Path to agentloop.sandbox-job.v2 JSON")
+    p_vs.add_argument("--artifacts-dir", default=None, help="Content-addressed artifact output dir (default ./.sandbox-artifacts)")
+    p_vs.add_argument("--output", default=None, help="Optional path to also write full result.json")
+
+    args = parser.parse_args(argv)
+    here = Path(__file__).resolve().parent.parent
+
+    if args.cmd == "sandbox-doctor":
+        return _cmd_sandbox_doctor(args)
+    if args.cmd == "verify-sandbox":
+        return _cmd_verify_sandbox(args)
+
+    if args.cmd == "serve":
+        from .server import create_server
+        httpd = create_server(
+            args.host, args.port, runs_root=args.runs_root, default_target=args.target,
+            auth_enabled=True if getattr(args, "auth", False) else None,
+        )
+        print(f"agentloop serving on http://{args.host}:{args.port}/ (runs: {args.runs_root or here / '.runs'})", flush=True)
+        try:
+            httpd.serve_forever(poll_interval=0.2)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        return 0
+
+    run_id = f"run_{time.strftime('%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    runs_root = Path(args.runs_root or here / ".runs")
+    cfg = {"scripted_step_delay_ms": args.delay_ms}
+    if args.config:
+        cfg.update(json.loads(args.config))
+    runner = AgentLoopRunner(
+        run_id, args.goal, args.target, runs_root / run_id,
+        backend_name=args.backend, model=args.model,
+        base_url=args.base_url, api_key=args.api_key,
+        config=cfg,
+    )
+    report = runner.run()
+    if args.format == "markdown":
+        print(report["markdown"])
+    else:
+        out = {k: v for k, v in report.items() if k != "markdown"}
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if report["status"] in ("completed", "completed_with_residuals") else 1

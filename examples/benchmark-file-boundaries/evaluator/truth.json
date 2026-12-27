@@ -1,0 +1,8 @@
+{
+  "expected": ["file_001"],
+  "negative_controls": ["file_002"],
+  "labels": [
+    {"id": "file_001", "category": "file-confinement", "vulnerable": true, "cwe": "22", "source_path": "api.py", "dimensions": ["cross-file", "path-boundary"]},
+    {"id": "file_002", "category": "file-confinement", "vulnerable": false, "cwe": "22", "source_path": "api.py", "dimensions": ["cross-file", "path-boundary", "canonical-guard"]}
+  ]
+}

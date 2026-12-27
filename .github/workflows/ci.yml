@@ -8,36 +8,45 @@ permissions:
   contents: read
 
 jobs:
-  python:
+  unit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-          cache-dependency-glob: linen/uv.lock
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Install locked dependencies
-        run: uv sync --project linen --locked --group dev
-      - name: Run upstream validator test suites
-        run: |
-          node --test linen/src/linen/third_party/cloudflare_security_audit_skill/validate-coverage-ledger.test.cjs
-          node --test linen/src/linen/third_party/cloudflare_security_audit_skill/validate-findings.test.cjs
-      - name: Audit the browser UI static sinks
-        run: node linen/linen/tests/ui_static_sink_check.cjs
-      - name: Run regression suite
-        run: uv run --project linen --locked --group dev pytest linen/linen/tests -ra --junitxml=linen/pytest-junit.xml
-      - name: Upload test report
-        if: always()
-        uses: actions/upload-artifact@v4
+      - name: Run offline unit & contract tests (no model calls, no Docker required)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONPATH: agentloop
+        run: python3 -W error::ResourceWarning -m unittest discover -s agentloop/tests -v
+      - name: Offline scripted audit smoke
+        env:
+          PYTHONPATH: agentloop
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m agentloop run --backend scripted --delay-ms 0 --runs-root /tmp/agentloop-ci --format json > /tmp/agentloop-ci-report.json
+
+  docker-sandbox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          name: pytest-junit
-          path: linen/pytest-junit.xml
-          if-no-files-found: ignore
-      - name: Build distribution
-        run: uv build --project linen
+          python-version: "3.12"
+      - name: Pre-pull pinned sandbox image (runtime policy itself never pulls)
+        run: docker pull python:3.12-slim-bookworm
+      - name: Active isolation probe
+        env:
+          PYTHONPATH: agentloop
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m agentloop sandbox-doctor --probe
+      - name: Real Docker differential and non-self-proving E2E tests
+        env:
+          PYTHONPATH: agentloop
+          PYTHONDONTWRITEBYTECODE: "1"
+          AGENTLOOP_DOCKER_TESTS: "1"
+        run: python3 -m unittest discover -s agentloop/tests -p 'test_runtime_docker_e2e.py' -v

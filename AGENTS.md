@@ -1,42 +1,49 @@
-# Repository Guidelines
+# Repository Guidelines — Graph Agent (`agentloop`)
 
 ## Project Structure & Module Organization
 
-The Python 3.12+ package is named `linen` and lives under `linen/`.
-- `linen/src/linen/server/`: FastAPI routes, Pydantic models, SQLite persistence, and services. Browser assets live in `server/static/`, including bundled vendor scripts.
-- `linen/src/linen/dispatcher/`: scheduling, task execution, runtime management, worker adapters, protocol client, and Markdown prompt groups.
-- `linen/linen/tests/`: regression tests and shared helpers in `conftest.py`.
-- `docs/specs/` and `docs/REVIEW-MODES.md`: protocol, dispatcher design, and review behavior.
-- Root `dispatch.*.example.yaml` files: configuration templates.
+The repository has converged on **one trunk**: `agentloop/`, a Python 3.11+ pure-stdlib Graph Agent runtime (package name `agentloop`). There is **no Dispatcher process, no intent claim/lease queue, and no third-party runtime dependency**.
 
-Keep graph consistency in the server and scheduling in the dispatcher. Preserve the dispatcher's role as the sole protocol writer for workers.
+- `agentloop/agentloop/graph.py`: SQLite event-sourced store (`events` append-only with UPDATE/DELETE-blocking triggers; `nodes`/`edges` projections) and bounded `subgraph()` traversal.
+- `agentloop/agentloop/gates.py`: pure review-gate projections (`evaluate_candidate`, `review_obligations`, `obligations_brief`). Never derive review state from model prose.
+- `agentloop/agentloop/runtime.py`: recursive `AgentLoopRunner` loops, role tool schemas, tool permission gates, `spawn_reviewers` obligation dispatch, `verify_runtime` role wrapper, budgets and cancellation.
+- `agentloop/agentloop/sandbox/`: fail-closed Docker sandbox (`policy.py`, `docker.py` create→inspect attestation→start→logs→finally rm -f, `receipt.py`, `probe.py`) plus `verify.py` (non-self-proving trace + fixed negative-control differential) and `artifacts.py` (content-addressed SHA-256 store per run).
+- `agentloop/agentloop/backends.py`: `scripted` (offline deterministic scenario), `openai` and `anthropic` tool-use backends.
+- `agentloop/agentloop/harness.py`: nonce-tagged untrusted tool-output frames + capture-once truncation with artifact spill (ported harness mechanisms; never touches facts/gates).
+- `agentloop/agentloop/capabilities.py`: read-only tool catalog derived from `runtime.build_tool_schemas` (roles/handlers/schema fixed in code) + SQLite overlay for model-facing description/scalar defaults applied at runner assembly for new runs; `SkillStore` confined `agentloop/skills/<name>/` SKILL.md library with CRUD + append-only audit; `GET/PUT/POST /api/tools[...]`, `GET/POST/PUT/DELETE /api/skills[...]`, `GET /api/capabilities/audit`.
+- `agentloop/skills/`: agentskills-style SKILL.md reference playbooks (`codeaudit`, `evidence-gates`, `sandbox-runtime-verification`); editable from console, NOT yet wired into the runtime as a Skill meta-tool.
+- `agentloop/agentloop/process_view.py`, `report.py`, `server.py`, `static/`: radial process/replay projection, immutable report projection, local HTTP API; unified console `static/index.html`+`shell.css`+`app.js`+`views/` (grouped sidebar, global search, overview, merged project workbench `#/workbench` with CRUD/start audit/native radial graph, `/runs/:id` detail tabs overview/session/findings/graph/events/report, findings explorer, settings). `views/radial.js` mounts `LinenAuditRadial` natively and renders fact/agent drawers; legacy `/workbench[?run=|?project=]` 302-redirects into console routes (`workbench.html` retired, backup in trash). Forward event pager: `GET /api/runs/{id}/events?since_seq=&limit=`.
+- `agentloop/agentloop/auth.py`: optional single-admin auth (`--auth` or `AGENTLOOP_AUTH=1`, off by default); scrypt password, HS256 JWT, setup token, per-IP rate limit; `runs_root/_auth/` (jwt.key, auth.sqlite3, setup-token.txt) is 0600 and never served; gated endpoints return 401 `{"detail":"authentication required"}`.
+- `agentloop/tests/`: `unittest` suite. `test_runtime_docker_e2e.py` is opt-in real Docker E2E; `fake_docker.py` tests the real Docker CLI runner without a daemon.
+- `agentloop/examples/sample_target/`, `agentloop/examples/sandbox_jobs/sqli_diff.json`: benchmark target and shipped differential job.
 
-## Build, Test, and Development Commands
+## Commands (from repository root)
 
-Run these commands from the repository root:
+Always unset WorkBuddy's injected `PYTHONPATH` when running locally:
 
-- `uv sync --project linen --group dev`: install application and test dependencies.
-- `uv run --project linen linen serve`: start the API and browser UI at `http://127.0.0.1:9000`.
-- `cp dispatch.local.example.yaml dispatch.yaml`: create local configuration; edit worker settings before starting.
-- `uv run --project linen linen dispatch --config dispatch.yaml`: run the dispatcher.
-- Add `--startup-healthcheck-only` to check configured worker CLIs and exit.
-- `uv run --project linen --group dev pytest linen/linen/tests`: run the regression suite.
-- `uv build --project linen`: build distribution artifacts.
+- Offline unit & contract tests: `make test` (59 tests: 56 pass + 3 real-Docker tests skipped by default).
+- Real Docker tests (Docker daemon + local `python:3.12-slim-bookworm` required): `make test-docker`.
+- Sandbox doctor + active isolation probe: `make sandbox-doctor`.
+- Standalone differential PoC verification: `make demo-sandbox` (exit 0 only when `runtime_validated=true`).
+- Offline scripted demo: `make demo` (exits 0 with `completed_with_residuals` when the target's unproven-HMAC candidate stays in `needs_validation`; that is honest residual reporting, not a test failure).
+- Web UI: `make serve` or `(cd agentloop && python3 -m agentloop serve --port 8790)`.
 
-Use `linen`, the entry point declared in `pyproject.toml`, in all commands and examples.
+CI (`.github/workflows/ci.yml`) runs the same unittest commands directly on Python 3.12 with Node 22 installed for radial-model tests; do not reintroduce `linen`/`uv`/`pytest`/`dispatch.yaml` assumptions.
 
-## Coding Style & Naming Conventions
+## Coding & Architecture Rules
 
-Follow existing Python style: four-space indentation, snake_case modules/functions, PascalCase classes, and UPPER_SNAKE_CASE constants. Use type annotations for new interfaces and Pydantic models for validated contracts. No formatter or linter is configured; keep changes consistent with surrounding code and avoid unrelated reformatting.
+- Python stdlib only for runtime and tests. Four-space indentation, snake_case functions/modules, PascalCase classes, UPPER_SNAKE_CASE constants, type annotations on new interfaces.
+- **Events are the truth**: never UPDATE/DELETE `events`. New fact types must be added to `FACT_TYPES` and mapped in `process_view.py` (`radial_fact_type`, `STAGE_FACT_TYPES`).
+- **Models never assert their own clearance**: `verdict` is restricted to `verifier`/`record_verifier`; only Lead can spawn review gates or `reproducer`; `reproducer` cannot call `report_fact`; `runtime_verification` facts are written only by code in `_tool_verify_runtime`. `runtime_validated` in reports must stay derived from the latest code-written `runtime_verification` fact (never model `meta_extra`, never hardcoded to pass).
+- **Non-self-proving sandbox rule**: `runtime_validated=true` requires all of container attestation, cleanup, non-timeout/OOM, non-truncated output, expected exit+marker on vulnerable, trace hit on EVERY candidate citation range on vulnerable, and a non-empty AST-valid `fixed_files` negative control that does not reproduce, has no `Traceback`, exits 0..125 and still executes the cited neighborhoods (±15 lines). Never add a host-execution fallback. Never relax `pull_policy='never'`, `network='none'`, read-only root/snapshot, non-root UID, or `cap-drop=ALL`.
+- **Key hygiene**: `api_key` only lives in memory on backend instances; never write it into `projects.json`, SQLite, events, artifacts or reports. Env keys must never be attached to an unrelated explicit `base_url` origin.
+- **Capability overlay boundaries**: tool `key`/handler/role matrix/schema structure (`type`, `required`, names) stay code-owned in `runtime.py`; console overrides may only change model-facing description and scalar parameter defaults, never grant a role a new tool or change a handler. Skill files stay confined under the skills root (validated names, no `..`/absolute/symlink paths, SKILL.md cannot be deleted alone). Every override/reset/skill mutation appends to `runs_root/_settings/capabilities.sqlite3` audit.
 
 ## Testing Guidelines
 
-Use pytest with `test_*.py` files and `test_<behavior>` functions. Reuse shared fakes, temporary paths, and mocked worker responses; regression tests should not require real LLM endpoints. Cover changed behavior, failure paths, and backward compatibility for API or database changes. No coverage threshold is configured. Append `-k review` to the test command for focused review tests.
+Use stdlib `unittest` with `test_*.py` / `test_<behavior>`. Offline tests must never call real LLM endpoints and must not require Docker (use deterministic `runner` stubs or `tests/fake_docker.py`). Real Docker tests must clean up their containers and be guarded by `AGENTLOOP_DOCKER_TESTS=1`. Always run tests with `PYTHONDONTWRITEBYTECODE=1` and `env -u PYTHONPATH` so WorkBuddy shims do not pollute filesystem semantics. Run with `-W error::ResourceWarning` (`make test` does this).
 
-## Commit & Pull Request Guidelines
+## Configuration Hygiene & Git
 
-Git history is unavailable in this snapshot. Use imperative subjects, such as `Fix review mode fallback`. Keep changes focused. PRs should describe the problem, resulting behavior, related issues, and validation; include screenshots for UI changes and update documentation when contracts or configuration change.
-
-## Configuration Hygiene
-
-Keep credentials, generated databases, and worker workspaces out of commits. `dispatch.yaml` is ignored; share portable settings through example files. Local workers inherit host permissions, so use a dedicated workspace and authorized targets.
+- `api_key` and `.env` stay out of git; `agentloop/.runs/` and `.sandbox-artifacts/` are ignored.
+- Historical `linen/`, `agentcore/`, `app/`, `dispatch*.yaml`, `deploy.sh` and old benchmark scripts are retired; do not reintroduce cross-imports from them into `agentloop`.

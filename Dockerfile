@@ -1,0 +1,21 @@
+# agentloop Graph Agent workbench image (pure stdlib, no third-party Python dependencies).
+# Note: this container runs the evidence graph + Agent Loop workbench. Sandbox PoC
+# verification requires a Docker daemon on the host (run agentloop on the host or via
+# its CLI for `verify-sandbox`); do NOT mount /var/run/docker.sock into this web container.
+FROM python:3.12-slim-bookworm
+
+WORKDIR /app
+ENV PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+
+COPY agentloop/agentloop ./agentloop
+COPY agentloop/examples ./examples
+
+RUN mkdir -p /data/runs
+
+EXPOSE 7100
+VOLUME /data
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
+  CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7100/api/health', timeout=3)" || exit 1
+
+CMD ["python3", "-m", "agentloop", "serve", "--host", "0.0.0.0", "--port", "7100", "--runs-root", "/data/runs"]

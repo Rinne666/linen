@@ -1,0 +1,1223 @@
+"""Recursive Agent Loop runtime: Lead loop spawns subagent loops directly.
+
+There is NO Dispatcher process and NO intent/claim queue. The only coordination
+primitives are:
+- tools called by the parent agent loop (spawn_subagent / spawn_subagents)
+- a shared SQLite event-sourced graph written through narrow validated functions
+- code-enforced tool policies (citation gate, role-scoped verdict permission,
+  budget reservation, spawn depth caps, independent-verification finish guard).
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, asdict
+import json
+from pathlib import Path
+import threading
+import time
+
+from .backends import BackendError, build_backend
+from .capabilities import apply_tool_overrides, load_tool_overrides
+from .gates import (
+    candidate_review_pair, evaluate_candidate, obligations_brief, review_obligations,
+)
+from .graph import GraphStore, new_id
+from .harness import capture_once, make_nonce, nonce_instruction, wrap_untrusted_output
+from .sandbox import SandboxError, SandboxPolicy
+from .sandbox.artifacts import ArtifactStore
+from .sandbox.verify import VerificationInputError, run_differential_verification
+from .source import CitationError, FrozenSource, SourceAccessError
+
+CODE_EXTS = {
+    ".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".go", ".java", ".kt",
+    ".rb", ".php", ".c", ".h", ".cc", ".cpp", ".rs", ".cs", ".swift", ".sh", ".sql",
+}
+
+SPAWNABLE_ROLES = ("recon", "hunter", "trace", "verifier", "record_verifier", "critic", "reproducer")
+
+ROLE_DESCRIPTIONS = {
+    "lead": "主控编排循环：通过 spawn_subagent / spawn_subagents 发放子 agent，读取共享图，决定补查与收敛。",
+    "recon": "侦察子代理（轻量定位，禁止通读全文）：先用 list_files 和 grep_source 定位入口、路由/Handler、危险 sink 与已有防护分布，再对少量关键片段用 read_code_slice 抽查（每段 20–60 行，单轮不超过 3 段）；用 report_fact(fact_type='observation', citations 非空且逐字) 记录关键攻击面观察，不下漏洞结论；全程控制在 6 个工具轮以内完成并立即 finish_subagent。",
+    "hunter": "猎查子代理（边查边报，禁止攒到最后）：围绕指定漏洞方向先用 grep_source 定位 sink/数据源与行号，再用 read_code_slice 精读小片段（每段 20–60 行，单轮最多 3 段）；每核实 1–2 条候选立即调用 report_fact(fact_type='candidate', severity, cwe, citations 非空且逐字) 落库（附具体触发链说明，citations 每条 1–6 行核心代码），不要等所有文件读完再提交；聚焦 3–6 条证据最充分、互不重复的高置信候选，不要凑数；全程控制在 10 个工具轮以内完成并 finish_subagent。你没有签发 verdict 的权限。",
+    "trace": "追踪子代理：跨文件用 grep_source / read_code_slice 追踪符号定义、调用点与数据流，用 report_fact(fact_type='observation', citations 非空且逐字) 产出事实供上级汇总。",
+    "verifier": "候选复核门子代理（candidate_review）：全新上下文。先用 query_graph(only_unverified=true) 或使命附带的上下文定位待复核 candidate，再用 read_code_slice 独立重读其引用代码与周边防护，然后对每个 candidate 调用 report_fact(fact_type='verdict', target_fact_id=候选fact_id, decision='supported'|'rejected'|'unresolved', citations=[你从read_code_slice复制的逐字代码行])。",
+    "record_verifier": "记录复核门子代理（record_review，第二道独立复核门，你有权签发终审 verdict）。先用 query_graph(needs_record_review=true) 或使命附带的上下文定位已过初核(pending_record)的 candidate，用 read_code_slice 核对候选引用原文与初核裁决证据链是否一致充分，然后对每个候选调用 report_fact(fact_type='verdict', target_fact_id=候选fact_id, decision='supported'|'rejected'|'unresolved', citations=[你从read_code_slice复制的逐字代码行])。只有你的 supported 才使其成为 confirmed；rejected 判误报归档；证据不足判 unresolved。",
+    "critic": "覆盖批判子代理：最多调用一次 coverage_status 加一次 query_graph(fact_type='candidate') 即可看清覆盖与候选分布，立即 report_fact(fact_type='coverage', title=..., detail=..., citations=[]) 提交 1 条覆盖评估结论并调用 finish_subagent（附可选 suggested_followups）。严禁逐个 get_fact 或逐文件通读，全程控制在 4 个工具轮以内。",
+    "reproducer": "运行时复现子代理（只验证、不签静态 verdict）：围绕使命给定的 candidate_fact_id 编写最小 Python PoC 脚本（通过 read_code_slice 先确认真实接口），调用 verify_runtime 在 Docker 沙箱中做漏洞版/修复版差分验证。verify_runtime 强制要求 fixed_files 非空负对照补丁（.py 目标文件且 AST 可解析）；只有 PoC 在漏洞版执行 trace 命中全部候选引用区间并触发预期、且在修复版不触发预期、无未捕获异常栈且仍执行到引用邻域时，代码才会写入 runtime_validated=true 的 runtime_verification 事实。你不能自行报告 runtime_validated=true，不能签发 verdict。",
+}
+
+SYSTEM_BASE = """你是 agentloop 中的 {role_name}（ROLE: {role}）。{role_desc}
+
+工作规则：
+1. 你没有预置结论，必须调用工具检查冻结快照中的真实代码后再下判断。
+2. 引用铁律：report_fact 的 citations 是必填非空数组（coverage 类型除外），每一项带 file、line_start、line_end、code；code 必须逐字等于 read_code_slice 返回的对应行 lines[].code（从工具结果原样复制，禁止凭记忆编造行号、空格或代码；单行代码也必须逐字一致）。每条引用只贴 1–6 行核心代码即可（不要整段贴 20–40 行，防止参数 JSON 过长被截断）。不匹配会被门禁拒绝，收到 code_mismatch 后重新 read_code_slice 修正再提交。
+3. 裁决权限与双门：verdict 只能由 role='verifier'（初核门 candidate_review）或 role='record_verifier'（终核门 record_review）通过 report_fact(fact_type='verdict', decision=..., target_fact_id=..., citations=...) 签发。supported 表示静态源码证据支持；rejected 表示存在具体防护或反证使其不成立；unresolved 表示证据不足（写明缺失观察）。candidate 只有先获初核 supported 再获终核 supported 才成为 confirmed。
+4. 工具节奏与上下文纪律：read_code_slice 单次最多返回 100 行、单轮最多执行 4 个片段（超出的请求会被 read_batch_too_large 拒绝）；必须先 grep_source 拿准确行号再读 20–60 行窄片段，单轮 read_code_slice 建议 2–3 段，禁止一轮读上千行原文导致上下文膨胀。边核实边用 report_fact 落库（每 2–3 轮提交一批已核实发现或裁决，可同轮并行多条），不要等全部文件读完再一次性提交。严禁只写「接下来我将提交/现在签发…」之类的预告文字而不调用工具——必须在本轮真正发起工具调用。完成使命后调用 finish_subagent 返回简洁结构化交接（summary + 可选 suggested_followups）。父代理只拿到你的 summary 与图上 Fact，因此结论必须尽量通过 report_fact 落库到共享图，summary 准确概括 fact_ids 与关键结论。
+5. 图语义与分工纪律：图上的事实与语义边（supports/refutes/derived_from/traces_to/covers）是共享记忆；需要理解某候选的证据链时用 query_subgraph(root_fact_ids=[...], depth=2) 拉取邻域子图，不要反复全量拉取。report_fact 可用 links=[{{"target_fact_id": ..., "relation": ...}}] 显式声明当前事实与已有事实的语义关系。除 hunter 可少量发放 trace/hunter 外，其余子代理一律亲手执行、禁止转包。复核门（verifier/record_verifier）与运行时复现（reproducer）只能由 Lead 发放，hunter 严禁自行发放或替代复核。reproducer 也不能签发 verdict 或自行声称 runtime_validated=true。
+"""
+
+LEAD_PLAYBOOK = """
+Graph Agent 主控编排指引（共享证据图 + 双门复核义务 + 可选非自证沙箱差分）：
+1. 侦察与猎查同批并行（严禁 Lead 亲自通读全库）：用 list_files 看文件清单后，立即用 spawn_subagents 并行发放 1 个轻量 role='recon'（只定位入口/路由/危险 sink/防护分布，grep 为主、小片段抽查，6 轮内 finish_subagent）与 2–3 个按代码漏洞方向分工的 role='hunter'（按鉴权/越权、注入/命令执行、路径/文件/反序列化/SSRF/并发等业务实际分配）。Lead 主要用 query_subgraph 查看候选邻域与证据关系，主动 read_code_slice 全程控制在 4 次以内。
+2. 复核义务由代码保证（用 spawn_reviewers，不要手工拼大批 verifier）：hunter 一落候选，图上就产生确定性的 candidate_review / record_review 复核义务（每次工具返回里的 open_review_obligations 会如实显示剩余数量）。调用 spawn_reviewers(gate='auto') 即可由代码自动优先派发初核（初核清零后自动派发终核）、自动补齐 context_fact_ids、按默认每个复核员 1 个候选的小批量并行发放。同步波次结束后检查 open_review_obligations，若仍有 unverified_count 或 pending_record_count > 0 就继续调用 spawn_reviewers，直到两者都为 0。严禁把 critic 与复核员混在同一批。
+3. 覆盖复盘与图补查：复核义务清零后发放 1 个 role='critic' 检查真实读码账本与覆盖缺口；若确需补查，发放定向 hunter 后对其新产生的候选再次调用 spawn_reviewers 直到清零。可用 query_subgraph 核对关键候选是否已有 supports/refutes 证据与双门裁决。
+4. 可选动态运行时验证（Docker 沙箱差分，非自证）：对静态 confirmed 中的高价值 Python 候选，可发放 role='reproducer' 子代理（一次 1 个候选，用 context_fact_ids 传入候选 fact_id），让它编写 PoC 和真正的修复补丁负对照并调用 verify_runtime。代码会在加固容器（断网、只读快照、attestation）里验证 PoC trace 真实命中引用代码区间，并在修复版负对照上不触发、无异常栈；只有全过才由代码写入 runtime_validated=true 的 runtime_verification 事实。沙箱不可用会 fail-closed 记录原因，绝不回退宿主执行，也不改变静态 confirmed 口径。
+5. 收口：确认 open_review_obligations 的 unverified_count 与 pending_record_count 均为 0 后调用 finish(summary=中文总结)。needs_validation 残余或动态未验证项会被报告如实披露；若 finish 因未完成双门拒绝而你决定保留未复核残余，必须显式传 residual_risk=true 披露风险。
+"""
+
+
+def _fn(name: str, description: str, props: dict, required: list[str]) -> dict:
+    return {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": props, "required": required},
+    }
+
+
+def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, allow_nested: bool) -> list[dict]:
+    schemas = [
+        _fn("list_files", "List files in the frozen snapshot matching a glob pattern.", {"pattern": {"type": "string"}}, []),
+        _fn("query_subgraph", "Traverse the semantic evidence graph around root_fact_ids (or latest facts of fact_type). Follows derived_from/supports/refutes/traces_to/covers/assesses/references edges with bounded depth and node count; returns candidate derived statuses and compact edges.", {
+            "root_fact_ids": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
+            "fact_type": {"type": "string", "enum": ["observation", "candidate", "verdict", "coverage", "coverage_unit", "runtime_verification"]},
+            "depth": {"type": "integer", "minimum": 1, "maximum": 3},
+            "max_nodes": {"type": "integer", "minimum": 1, "maximum": 80},
+            "edge_types": {"type": "array", "maxItems": 8, "items": {"type": "string", "enum": ["derived_from", "supports", "refutes", "traces_to", "covers", "assesses", "references"]}},
+        }, []),
+        _fn("read_code_slice", "Read a line range from a snapshot file (returns at most 100 lines per call; max 4 slice calls per turn). Returns exact line numbers and verbatim code. Use grep_source to locate lines first, then read narrow 20-60 line windows.", {
+            "file": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"},
+        }, ["file"]),
+        _fn("grep_source", "Regex search across frozen snapshot files. Returns file, line and code preview.", {
+            "pattern": {"type": "string"}, "file_glob": {"type": "string"}, "max_results": {"type": "integer"},
+        }, ["pattern"]),
+        _fn("query_graph", "Query shared graph facts. Candidate facts include derived status (unverified/pending_record/confirmed/rejected/needs_validation).", {
+            "fact_type": {"type": "string", "enum": ["observation", "candidate", "verdict", "coverage", "note", "coverage_unit", "runtime_verification"]},
+            "only_unverified": {"type": "boolean", "description": "Only candidates still awaiting candidate_review gate."},
+            "needs_record_review": {"type": "boolean", "description": "Only candidates that passed candidate_review and await record_review gate."},
+        }, []),
+        _fn("get_fact", "Get full detail of one fact node by fact_id, including its latest verdict.", {
+            "fact_id": {"type": "string"},
+        }, ["fact_id"]),
+        _fn("coverage_status", "Get real file-coverage status computed from actual read_code_slice tool execution logs.", {}, []),
+    ]
+
+    if role != "lead" and role != "reproducer":
+        citation_schema = {
+            "type": "array", "maxItems": 8,
+            "description": "1-6 条最关键证据行（每条 1-3 行即可，禁止贴大段代码），逐字复制 read_code_slice 返回的 lines[].code。放在 JSON 最后生成。",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string"}, "line_start": {"type": "integer"},
+                    "line_end": {"type": "integer"}, "code": {"type": "string"},
+                },
+                "required": ["file", "line_start", "line_end", "code"],
+            },
+        }
+        schemas.append(_fn("report_fact", "Submit a validated fact/candidate/verdict to the shared graph. Citations (1-6 concise verbatim items) are verified verbatim against snapshot. Keep detail concise.", {
+            "fact_type": {"type": "string", "enum": ["observation", "candidate", "verdict", "coverage", "note"]},
+            "title": {"type": "string"}, "detail": {"type": "string"},
+            "target_fact_id": {"type": "string"},
+            "decision": {"type": "string", "enum": ["supported", "rejected", "unresolved"]},
+            "severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"]},
+            "cwe": {"type": "string"},
+            "citations": citation_schema,
+            "meta_extra": {"type": "object"},
+            "context_fact_ids": {"type": "array", "items": {"type": "string"}},
+            "links": {
+                "type": "array", "maxItems": 8,
+                "description": "语义边：当前事实 --relation--> 目标事实。例如一条佐证证据 links=[{target_fact_id: 候选ID, relation: 'supports'}]，或结论 links=[{target_fact_id: 依据ID, relation: 'derived_from'}]。",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "target_fact_id": {"type": "string"},
+                        "relation": {"type": "string", "enum": ["supports", "refutes", "derived_from", "traces_to"]},
+                    },
+                    "required": ["target_fact_id", "relation"],
+                },
+            },
+        }, ["fact_type", "title", "detail", "citations"]))
+    if role != "lead":
+        schemas.append(_fn("finish_subagent", "Conclude this subagent mission and return a structured handoff to the parent loop.", {
+            "summary": {"type": "string"},
+            "suggested_followups": {"type": "array", "items": {"type": "string"}},
+        }, ["summary"]))
+    if role == "reproducer":
+        fixed_item = {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"],
+        }
+        schemas.append(_fn("verify_runtime", "Run an attested, offline Docker sandbox differential PoC verification on a candidate that passed initial static review. Writes a code-authored runtime_verification Fact. runtime_validated=true requires BOTH: (a) vulnerable run triggers expected exit/marker AND execution trace hits EVERY candidate citation range; (b) fixed_files negative-control patch (non-empty .py overlay, AST-valid) does NOT trigger it, exits cleanly without Traceback, and still executes the cited neighborhoods.", {
+            "candidate_fact_id": {"type": "string"},
+            "test_files": {"type": "array", "minItems": 1, "maxItems": 8, "items": fixed_item},
+            "command": {"type": "array", "minItems": 2, "maxItems": 16, "items": {"type": "string"}, "description": "例如 ['python3', 'poc.py']（不支持 -c/-m）"},
+            "expected_exit_code": {"type": "integer", "minimum": 0, "maximum": 255},
+            "expected_stdout_contains": {"type": "string", "minLength": 1, "maxLength": 500},
+            "fixed_files": {"type": "array", "minItems": 1, "maxItems": 5, "items": fixed_item, "description": "必填非空负对照：要覆盖快照中对应 .py 文件的修复后完整内容（参数化查询、shlex/白名单、realpath 边界校验等）"},
+            "summary": {"type": "string", "description": "PoC 与修复负对照的简要说明"},
+        }, ["candidate_fact_id", "test_files", "command", "expected_stdout_contains", "fixed_files", "summary"]))
+
+    can_spawn = (depth < max_depth) and (is_root or (allow_nested and role == "hunter")) and max_depth >= 1
+    if can_spawn:
+        role_enum = list(SPAWNABLE_ROLES) if is_root else ["trace", "hunter"]
+        task_schema = {
+            "type": "object",
+            "properties": {
+                "role": {"type": "string", "enum": role_enum},
+                "mission": {"type": "string", "description": "Self-contained bounded mission for one fresh subagent."},
+                "context_fact_ids": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["role", "mission"],
+        }
+        schemas.append(_fn("spawn_subagent", "Spawn one fresh subagent loop and wait for its structured report.", {
+            "role": task_schema["properties"]["role"],
+            "mission": task_schema["properties"]["mission"],
+            "context_fact_ids": task_schema["properties"]["context_fact_ids"],
+        }, ["role", "mission"]))
+        schemas.append(_fn("spawn_subagents", "Spawn a parallel batch of fresh subagent loops and return their reports in order.", {
+            "tasks": {"type": "array", "items": task_schema, "minItems": 1, "maxItems": 8},
+        }, ["tasks"]))
+
+    if is_root and can_spawn:
+        schemas.append(_fn("spawn_reviewers", "Graph-obligation review dispatch: code reads open review obligations from the graph, picks one gate per wave (candidate_review before record_review when gate='auto'), auto-attaches exact context_fact_ids, and dispatches small independent reviewer batches (default 1 candidate per reviewer, hard cap 2). Returns fresh open_review_obligations after the wave finishes. Call again until both counts reach zero.", {
+            "gate": {"type": "string", "enum": ["auto", "candidate_review", "record_review"]},
+            "max_tasks": {"type": "integer", "minimum": 1, "maximum": 8},
+            "candidates_per_task": {"type": "integer", "minimum": 1, "maximum": 2},
+        }, []))
+    if is_root:
+        schemas.append(_fn("finish", "Finish the whole audit run. Refused if unverified candidates remain unless residual_risk=true.", {
+            "summary": {"type": "string"}, "residual_risk": {"type": "boolean"},
+        }, ["summary"]))
+    return schemas
+
+
+# evaluate_candidate / candidate_review_pair are imported from .gates and re-exported here
+# so existing callers (`from agentloop.runtime import evaluate_candidate`) keep working.
+
+
+@dataclass
+class RunConfig:
+    max_depth: int = 3
+    max_agents: int = 40
+    max_parallel_batch: int = 4
+    max_steps_lead: int = 24
+    max_steps_subagent: int = 14
+    max_steps_critic: int = 6
+    max_spawn_tasks_per_call: int = 8
+    timeout_seconds: float = 1500.0
+    agent_timeout_seconds: float = 420.0
+    max_tokens_total: int = 0
+    max_tokens_per_agent: int = 0
+    per_api_call_timeout: float = 180.0
+    max_slice_lines: int = 100
+    max_slices_per_turn: int = 4
+    max_tool_result_chars: int = 24000  # capture-once cap for model-facing tool output
+    review_candidates_per_task: int = 1
+    max_runtime_verifications: int = 6
+    sandbox_timeout_seconds: int = 45
+    sandbox_image: str = "python:3.12-slim-bookworm"
+    sandbox_runtime: str = "runc"
+    require_independent_verification: bool = True
+    require_record_review: bool = True
+    allow_nested_spawn: bool = True
+    scripted_step_delay_ms: int = 350
+    inject_citation_error: bool = True
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "RunConfig":
+        d = dict(d or {})
+        fields = cls.__dataclass_fields__
+        return cls(**{k: v for k, v in d.items() if k in fields})
+
+
+class TokenLedger:
+    def __init__(self, limit: int = 0):
+        self.limit = limit
+        self.used = 0
+        self._lock = threading.Lock()
+
+    def add(self, usage: dict) -> None:
+        with self._lock:
+            self.used += int(usage.get("total") or 0)
+
+    def exhausted(self) -> bool:
+        with self._lock:
+            return self.limit > 0 and self.used >= self.limit
+
+
+class AgentLoopRunner:
+    def __init__(
+        self, run_id: str, goal: str, target_dir: str | Path, run_dir: str | Path,
+        backend_name: str = "scripted", model: str | None = None, config: dict | RunConfig | None = None,
+        cancel_event: threading.Event | None = None, backend=None,
+        api_key: str | None = None, base_url: str | None = None,
+        sandbox_runner=None,
+    ):
+        self.run_id = run_id
+        self.goal = goal
+        self.target_dir = str(Path(target_dir).resolve())
+        self.run_dir = Path(run_dir)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        # Console tool-catalog overrides (description + scalar parameter defaults only;
+        # loaded once per run from runs_root/_settings; never changes handlers/roles).
+        self._tool_overrides = load_tool_overrides(self.run_dir.parent)
+        self.cfg = config if isinstance(config, RunConfig) else RunConfig.from_dict(config if isinstance(config, dict) else None)
+        self.backend_name = backend_name
+        self.cancel_event = cancel_event or threading.Event()
+        self._spawn_lock = threading.Lock()
+        self.lead_agent_id = f"lead_{run_id[-6:]}"
+        self.backend = backend or build_backend(
+            backend_name, model=model,
+            scripted_step_delay_ms=self.cfg.scripted_step_delay_ms,
+            inject_citation_error=self.cfg.inject_citation_error,
+            api_key=api_key, base_url=base_url,
+        )
+        self.model = model or getattr(self.backend, "model", backend_name)
+        self.store = GraphStore(self.run_dir / "graph.sqlite3")
+        self.source: FrozenSource | None = None
+        self.tokens = TokenLedger(self.cfg.max_tokens_total)
+        self._started_monotonic = time.monotonic()
+        self._run_deadline = self._started_monotonic + self.cfg.timeout_seconds
+        self._finish_summary = ""
+        self._residual_risk = False
+        self._prepared = False
+        self.sandbox_runner = sandbox_runner
+        self._runtime_lock = threading.Lock()
+        self._runtime_reserved = 0
+        # Harness boundaries: per-run nonce for untrusted tool output frames and
+        # content-addressed spill storage for capture-once truncation.
+        self._tool_nonce = make_nonce()
+        self._artifact_store = ArtifactStore(self.run_dir / "artifacts")
+
+    def _remaining_run_time(self) -> float:
+        return self._run_deadline - time.monotonic()
+
+    def stop(self, reason: str = "cancelled_by_user") -> None:
+        self.cancel_event.set()
+        self.store.mark_stopped(self.run_id, reason)
+
+    def prepare(self) -> None:
+        """Freeze source snapshot and persist run + root Lead node synchronously."""
+        if self._prepared:
+            return
+        self.source = FrozenSource.build(self.target_dir, self.run_dir / "snapshot")
+        (self.run_dir / "snapshot_manifest.json").write_text(
+            json.dumps({"source_digest": self.source.source_digest, "files": self.source.manifest}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self.store.create_run(
+            self.run_id, self.goal, self.target_dir, str(self.source.snapshot_dir), self.source.source_digest,
+            self.source.manifest, self.backend_name, self.model, asdict(self.cfg), self.lead_agent_id,
+        )
+        self.store.add_fact(
+            self.run_id, self.lead_agent_id, "source_snapshot",
+            f"源码冻结快照 · {len(self.source.manifest)} 个文件",
+            f"源码已冻结并计算 SHA-256 清单；source_digest={self.source.source_digest[:16]}。后续所有引用按该快照逐字核验。",
+            [], {"source_digest": self.source.source_digest, "file_count": len(self.source.manifest)},
+        )
+        self._prepared = True
+
+    def run(self) -> dict:
+        from .report import build_report
+
+        self.prepare()
+        try:
+            root_result = self._run_agent_loop(
+                agent_id=self.lead_agent_id, role="lead", mission=self.goal,
+                depth=0, parent_id=None, context_fact_ids=[], is_root=True,
+            )
+            time.sleep(0.05)  # allow parallel child threads to finish teardown writes
+
+            cancelled = self.cancel_event.is_set()
+            rstate = root_result.get("state")
+            if cancelled:
+                status, reason = "stopped", "cancelled_by_user"
+            elif rstate == "timeout":
+                status, reason = "incomplete", "wall_clock_deadline_exceeded"
+            elif rstate == "failed":
+                status, reason = "incomplete", root_result.get("error") or "lead_loop_failed"
+            elif self._residual_risk or self._has_open_residuals():
+                status, reason = "completed_with_residuals", ("lead_declared_residual_risk" if self._residual_risk else "unverified_or_unresolved_items_remain")
+            else:
+                status, reason = "completed", None
+
+            report_summary = self._finish_summary or root_result.get("summary") or ""
+            self.store.add_fact(
+                self.run_id, self.lead_agent_id, "summary",
+                f"审计报告摘要 · {status}", report_summary, [],
+                {"run_status": status, "stop_reason": reason or ""},
+            )
+            report = build_report(self.store, self.run_id, status, reason, report_summary)
+            self.store.finish_run(self.run_id, status, reason, report)
+            (self.run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+            (self.run_dir / "report.md").write_text(report["markdown"], encoding="utf-8")
+            return report
+        finally:
+            self.store.close()
+
+    def _all_facts(self) -> list[dict]:
+        return self.store.list_nodes(self.run_id, "fact")
+
+    def _candidate_st(self, candidate: dict, all_facts: list[dict] | None = None) -> str:
+        facts = all_facts if all_facts is not None else self._all_facts()
+        return evaluate_candidate(candidate, facts, self.cfg.require_record_review)
+
+    def _has_open_residuals(self) -> bool:
+        facts = self._all_facts()
+        for f in facts:
+            if f.get("fact_type") == "candidate":
+                st = evaluate_candidate(f, facts, self.cfg.require_record_review)
+                if st in ("unverified", "pending_record", "needs_validation"):
+                    return True
+        return False
+
+    # ---------------------------------------------------------- agent loop
+
+    def _run_agent_loop(
+        self, agent_id: str, role: str, mission: str, depth: int,
+        parent_id: str | None, context_fact_ids: list[str], is_root: bool,
+    ) -> dict:
+        max_steps = self.cfg.max_steps_lead if is_root else (min(self.cfg.max_steps_subagent, self.cfg.max_steps_critic) if role == "critic" else self.cfg.max_steps_subagent)
+        agent_deadline = self._run_deadline if is_root else min(self._run_deadline, time.monotonic() + self.cfg.agent_timeout_seconds)
+        tools = apply_tool_overrides(
+            build_tool_schemas(role, depth, is_root, self.cfg.max_depth, self.cfg.allow_nested_spawn),
+            self._tool_overrides,
+        )
+        role_desc = ROLE_DESCRIPTIONS.get(role, ROLE_DESCRIPTIONS["hunter"])
+        sys_prompt = SYSTEM_BASE.format(role_name=role, role=role, role_desc=role_desc)
+        sys_prompt += "\n" + nonce_instruction(self._tool_nonce)
+
+        ctx_nodes = []
+        for fid in (context_fact_ids or [])[:8]:
+            n = self.store.get_node(self.run_id, fid)
+            if n and n["kind"] == "fact":
+                ctx_nodes.append({
+                    "fact_id": n["id"], "fact_type": n["fact_type"], "title": n["title"],
+                    "detail": n["detail"], "citations": n["citations"], "meta": n["meta"],
+                })
+        user_prompt = f"MISSION:\n{mission}\n"
+        if is_root and self.backend_name != "scripted":
+            user_prompt += LEAD_PLAYBOOK
+        if ctx_nodes:
+            user_prompt += "\n父代理交接给你的上下文事实（独立核验，不要盲信结论）：\nCONTEXT_FACTS_JSON:\n" + json.dumps(ctx_nodes, ensure_ascii=False) + "\n"
+        can_prompt_spawn = depth < self.cfg.max_depth and self.cfg.max_depth >= 1 and (is_root or (self.cfg.allow_nested_spawn and role == "hunter"))
+        if can_prompt_spawn:
+            user_prompt += f"\n你当前委派深度 depth={depth}，最大深度 {self.cfg.max_depth}；" + ("可通过 spawn_subagent 并行发放子 agent 分工。" if is_root else "仅在跨文件追符号或极独立子域确有必要时可少量发放 trace/hunter，否则请直接亲手完成。") + "\n"
+        else:
+            user_prompt += "\n你是一次性叶子执行子代理，不能继续发放子 agent；请亲手用工具完成本使命、report_fact 落库并 finish_subagent。\n"
+
+        messages: list[dict] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        produced_fact_ids: list[str] = []
+        local_tokens = 0
+        final_summary = ""
+        api_retries = 0
+        text_nudges = 0
+
+        for step_no in range(1, max_steps + 1):
+            remaining = agent_deadline - time.monotonic()
+            if self.cancel_event.is_set():
+                self.store.finish_agent(self.run_id, agent_id, "cancelled", summary="用户停止运行", error="cancelled")
+                return {"ok": False, "agent_id": agent_id, "state": "cancelled", "summary": "已取消", "fact_ids": produced_fact_ids}
+            if remaining <= 0 or self._remaining_run_time() <= 0:
+                summary = f"达到墙钟截止时间，已记录 {len(produced_fact_ids)} 条已验证事实。"
+                self.store.finish_agent(self.run_id, agent_id, "timeout", summary=summary, error="deadline_exceeded")
+                return {"ok": False, "agent_id": agent_id, "state": "timeout", "summary": summary, "fact_ids": produced_fact_ids}
+            if self.tokens.exhausted() or (self.cfg.max_tokens_per_agent > 0 and local_tokens >= self.cfg.max_tokens_per_agent):
+                summary = f"token 预算触顶强制收口；已记录 {len(produced_fact_ids)} 条已验证事实。"
+                self.store.finish_agent(self.run_id, agent_id, "completed", summary=summary, error="token_budget_reached")
+                return {"ok": True, "agent_id": agent_id, "state": "completed", "summary": summary, "fact_ids": produced_fact_ids}
+
+            call_timeout = min(self.cfg.per_api_call_timeout, remaining)
+            try:
+                reply = self.backend.chat(messages, tools, timeout=call_timeout, allow_tools=True)
+                api_retries = 0
+            except BackendError as exc:
+                self.store.record_step(self.run_id, agent_id, step_no, "api_error", text=str(exc))
+                if exc.kind in ("rate_limited", "transport", "server", "timeout") and api_retries < 2 and agent_deadline - time.monotonic() > 2:
+                    api_retries += 1
+                    time.sleep(min(2.0, 0.5 * api_retries))
+                    continue
+                err = f"{exc.kind}: {exc}"
+                self.store.finish_agent(self.run_id, agent_id, "failed", summary="", error=err)
+                return {"ok": False, "agent_id": agent_id, "state": "failed", "error": err, "summary": "", "fact_ids": produced_fact_ids}
+            except Exception as exc:  # custom backends in tests
+                err = f"backend_exception: {type(exc).__name__}: {exc}"
+                self.store.finish_agent(self.run_id, agent_id, "failed", error=err)
+                return {"ok": False, "agent_id": agent_id, "state": "failed", "error": err, "summary": "", "fact_ids": produced_fact_ids}
+
+            usage = reply.get("usage") or {}
+            local_tokens += int(usage.get("total") or 0)
+            self.tokens.add(usage)
+            calls = reply.get("tool_calls") or []
+            self.store.update_agent_progress(self.run_id, agent_id, usage=usage, step_delta=1, tool_delta=len(calls))
+
+            asst_msg: dict = {
+                "role": "assistant",
+                "content": reply.get("content") or "",
+            }
+            if calls:
+                asst_msg["tool_calls"] = [
+                    {
+                        "id": c["id"], "type": "function",
+                        "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)},
+                    }
+                    for c in calls
+                ]
+            messages.append(asst_msg)
+
+            if not calls:
+                # Natural text termination: route through finish policy.
+                content = reply.get("content") or ""
+                if is_root:
+                    fin_res = self._exec_finish(agent_id, content, residual_risk=False)
+                    if not fin_res.get("accepted"):
+                        self.store.record_step(self.run_id, agent_id, step_no, "assistant_text_refused", text=content)
+                        messages.append({"role": "user", "content": f"不能直接结束：{fin_res.get('detail')}"})
+                        continue
+                    final_summary = content
+                    break
+                if text_nudges < 1 and role in ("hunter", "verifier", "record_verifier"):
+                    import re as _re
+                    intent_hint = bool(_re.search(r"(now (issuing|submitting|reading|checking|reporting)|going to|i will |let me |接下来|下一步|即将|马上|现在(提交|读取|签发|核对))", content, _re.I))
+                    if not produced_fact_ids or intent_hint:
+                        text_nudges += 1
+                        nudge = (
+                            "你这一轮只输出了文字、没有调用任何工具，但使命尚未通过 finish_subagent 正式收口（图上你的 Fact 记录不足或你的文字显示还打算继续执行）。"
+                            "请立即实际发起工具调用：未落库的候选/裁决现在就用 report_fact 提交（可多条并行），已提交完就调用 finish_subagent(summary=...)。禁止再次只回复文字预告。"
+                        )
+                        self.store.record_step(self.run_id, agent_id, step_no, "assistant_text_nudge", text=content)
+                        messages.append({"role": "user", "content": nudge})
+                        continue
+                final_summary = content.strip() or f"{role} 返回文本结论（未调用 finish_subagent）。"
+                self.store.record_step(self.run_id, agent_id, step_no, "assistant_text", text=content)
+                break
+
+            step_results = []
+            raw_results = []
+            turn_state: dict = {}
+            for tc in calls:
+                name, args = tc["name"], tc["arguments"]
+                if self.cancel_event.is_set():
+                    result = {"ok": False, "error": "cancelled"}
+                else:
+                    result = self._exec_tool(agent_id, role, depth, is_root, name, args, produced_fact_ids, turn_state=turn_state)
+                raw_results.append(result if isinstance(result, dict) else {"value": result})
+                wire_result = {k: v for k, v in raw_results[-1].items() if not k.startswith("_")}
+                if is_root and name in ("query_graph", "query_subgraph", "get_fact", "spawn_subagent", "spawn_subagents", "spawn_reviewers", "coverage_status"):
+                    wire_result.setdefault("open_review_obligations", obligations_brief(self._all_facts(), self.cfg.require_record_review))
+                wire_json = json.dumps(wire_result, ensure_ascii=False, default=str)
+                step_results.append({"name": name, "content": wire_json})
+                # Model-facing tool output goes through capture-once (single
+                # truncation point + artifact spill) and the nonce-tagged
+                # untrusted-data frame. Recorded step output stays unwrapped
+                # for the process view; neither path can alter graph facts.
+                captured = capture_once(
+                    wire_json, max_chars=self.cfg.max_tool_result_chars,
+                    artifact_store=self._artifact_store,
+                )
+                messages.append({
+                    "role": "tool", "tool_call_id": tc["id"], "name": name,
+                    "content": wrap_untrusted_output(captured.text, self._tool_nonce),
+                })
+            self.store.record_step(self.run_id, agent_id, step_no, "tool_turn", text=reply.get("content") or "", tool_calls=calls, results=step_results)
+
+            finish_accepted = any(
+                tc["name"] == "finish" and r.get("accepted")
+                for tc, r in zip(calls, raw_results)
+            )
+            if finish_accepted:
+                final_summary = self._finish_summary
+                break
+            sub_done = next(
+                (r for tc, r in zip(calls, raw_results) if tc["name"] == "finish_subagent" and r.get("_stop_subagent")),
+                None,
+            )
+            if sub_done is not None:
+                final_summary = sub_done.get("summary") or ""
+                break
+
+        else:
+            # Step budget exhausted: one forced no-tools conclusion attempt.
+            forced_text = ""
+            remaining = agent_deadline - time.monotonic()
+            if remaining > 0 and not self.cancel_event.is_set():
+                try:
+                    messages.append({"role": "user", "content": "工具步数已达上限，禁止再调用工具，请立即用一段简洁文字总结当前结论与已提交的 fact_ids。"})
+                    reply = self.backend.chat(messages, tools, timeout=min(self.cfg.per_api_call_timeout, remaining), allow_tools=False)
+                    self.tokens.add(reply.get("usage") or {})
+                    forced_text = reply.get("content") or ""
+                except Exception:
+                    forced_text = ""
+            final_summary = forced_text or f"达到步数上限（{max_steps}），已提交 {len(produced_fact_ids)} 条通过门禁验证的事实。"
+
+        final_state = "completed"
+        summary_out = (self._finish_summary or final_summary) if is_root else (final_summary or f"{role} 完成使命。")
+        self.store.finish_agent(self.run_id, agent_id, final_state, summary=summary_out)
+        # Refresh fact_ids discovered for this agent from graph.
+        all_agent_facts = [
+            n["id"] for n in self.store.list_nodes(self.run_id, "fact")
+            if n.get("author_agent_id") == agent_id
+        ]
+        merged_ids = list(dict.fromkeys(produced_fact_ids + all_agent_facts))
+        suggestions: list[str] = []
+        for m in messages[::-1]:
+            if m.get("role") == "assistant":
+                # look at last finish_subagent args from tool_calls
+                for tc in m.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    if fn.get("name") == "finish_subagent":
+                        try:
+                            suggestions = json.loads(fn.get("arguments") or "{}").get("suggested_followups") or []
+                        except json.JSONDecodeError:
+                            suggestions = []
+                if suggestions:
+                    break
+        return {
+            "ok": True, "agent_id": agent_id, "role": role, "state": final_state,
+            "summary": summary_out[:3000], "fact_ids": merged_ids, "suggested_followups": suggestions[:5],
+        }
+
+    # ---------------------------------------------------------- tool router
+
+    def _exec_tool(
+        self, agent_id: str, role: str, depth: int, is_root: bool,
+        name: str, args: dict, produced_fact_ids: list[str], turn_state: dict | None = None,
+    ) -> dict:
+        args = args if isinstance(args, dict) else {}
+        try:
+            if name == "list_files":
+                files = self.source.list_files(str(args.get("pattern") or "*"))
+                return {"ok": True, "count": len(files), "files": files[:400]}
+            if name == "read_code_slice":
+                is_live_llm = self.backend_name != "scripted"
+                max_lines = max(10, int(self.cfg.max_slice_lines or 100)) if is_live_llm else 200
+                if is_live_llm and turn_state is not None:
+                    max_per_turn = max(1, int(self.cfg.max_slices_per_turn or 4))
+                    used = int(turn_state.get("slice_calls") or 0)
+                    if used >= max_per_turn:
+                        return {
+                            "ok": False, "error": "read_batch_too_large",
+                            "detail": f"单轮最多执行 {max_per_turn} 个 read_code_slice 片段以保护上下文窗口。请下一轮按需继续（先用 grep_source 定位行号、每段读 20–60 行），并及时用 report_fact 提交已核实结论。",
+                        }
+                    turn_state["slice_calls"] = used + 1
+                res = self.source.read_slice(args.get("file", ""), args.get("start_line", 1), args.get("end_line"), max_lines=max_lines)
+                if res.get("ok"):
+                    self.store.record_file_access(self.run_id, agent_id, [res["file"]], "read")
+                return res
+            if name == "grep_source":
+                try:
+                    max_hits = max(1, min(200, int(args.get("max_results") or 30)))
+                except (TypeError, ValueError):
+                    max_hits = 30
+                res = self.source.grep(str(args.get("pattern") or ""), args.get("file_glob"), max_hits)
+                if res.get("ok"):
+                    hit_files = sorted({h["file"] for h in res.get("hits") or []})
+                    self.store.record_file_access(self.run_id, agent_id, hit_files, "grep")
+                return res
+            if name == "coverage_status":
+                return self._tool_coverage_status()
+            if name == "query_graph":
+                return self._tool_query_graph(args)
+            if name == "query_subgraph":
+                return self._tool_query_subgraph(args)
+            if name == "get_fact":
+                return self._tool_get_fact(str(args.get("fact_id") or ""))
+            if name == "report_fact":
+                if is_root:
+                    return {"ok": False, "error": "role_forbidden", "detail": "Lead 负责编排分工，请通过 spawn_subagent 让子代理提交事实。"}
+                return self._tool_report_fact(agent_id, role, args, produced_fact_ids)
+            if name in ("spawn_subagent", "spawn_subagents"):
+                return self._tool_spawn(agent_id, role, depth, is_root, name, args)
+            if name == "spawn_reviewers":
+                if not is_root:
+                    return {"ok": False, "error": "role_forbidden", "detail": "只有 Lead 可以调用 spawn_reviewers 派发复核门。"}
+                return self._tool_spawn_reviewers(agent_id, role, depth, is_root, args)
+            if name == "verify_runtime":
+                return self._tool_verify_runtime(agent_id, role, args, produced_fact_ids)
+            if name == "finish":
+                return self._exec_finish(agent_id, str(args.get("summary") or ""), bool(args.get("residual_risk", False)))
+            if name == "finish_subagent":
+                summary = str(args.get("summary") or "")[:3000]
+                return {
+                    "ok": True, "_stop_subagent": True, "summary": summary,
+                    "fact_ids": list(produced_fact_ids),
+                    "suggested_followups": [str(s)[:300] for s in (args.get("suggested_followups") or [])[:5]],
+                }
+            return {"ok": False, "error": "unknown_tool", "detail": name}
+        except SourceAccessError as exc:
+            return {"ok": False, "error": "source_access_error", "detail": str(exc)}
+        except Exception as exc:
+            return {"ok": False, "error": "tool_exception", "detail": f"{type(exc).__name__}: {exc}"}
+
+    # ------------------------------------------------------------ tool impls
+
+    def _tool_coverage_status(self) -> dict:
+        read_files, touched_files = self.store.coverage_files(self.run_id)
+        code_files = sorted(
+            rel for rel in self.source.manifest if Path(rel).suffix.lower() in CODE_EXTS
+        )
+        unread = [f for f in code_files if f not in read_files]
+        grep_only = sorted(f for f in touched_files - read_files if f in code_files)
+        return {
+            "ok": True, "code_files": code_files, "read_files": sorted(read_files & set(code_files)),
+            "unread_code_files": unread, "grep_only_files": grep_only,
+            "total_code_count": len(code_files), "read_count": len(code_files) - len(unread),
+            "note": "read_files 仅统计实际执行过 read_code_slice 的文件，不信任模型自述。",
+        }
+
+    def _tool_query_graph(self, args: dict) -> dict:
+        ft = args.get("fact_type")
+        only_unverified = bool(args.get("only_unverified"))
+        needs_record_review = bool(args.get("needs_record_review"))
+        all_facts = self._all_facts()
+        facts = []
+        for n in all_facts:
+            if ft and n.get("fact_type") != ft:
+                continue
+            item = {
+                "fact_id": n["id"], "fact_type": n["fact_type"], "title": n["title"],
+                "author_role": n.get("author_role"), "author_agent_id": n.get("author_agent_id"),
+            }
+            if n["fact_type"] == "candidate":
+                st = evaluate_candidate(n, all_facts, self.cfg.require_record_review)
+                item["status"] = st
+                item["severity"] = (n.get("meta") or {}).get("severity")
+                item["cwe"] = (n.get("meta") or {}).get("cwe")
+                if only_unverified and st != "unverified":
+                    continue
+                if needs_record_review and st != "pending_record":
+                    continue
+            facts.append(item)
+        return {"ok": True, "count": len(facts), "facts": facts[-60:]}
+
+    def _tool_query_subgraph(self, args: dict) -> dict:
+        def _int_arg(key: str, default: int) -> int:
+            try:
+                return int(args.get(key) or default)
+            except (TypeError, ValueError):
+                return default
+
+        out = self.store.subgraph(
+            self.run_id,
+            root_fact_ids=args.get("root_fact_ids") if isinstance(args.get("root_fact_ids"), list) else None,
+            fact_type=str(args.get("fact_type")) if args.get("fact_type") else None,
+            depth=_int_arg("depth", 1),
+            edge_types=args.get("edge_types") if isinstance(args.get("edge_types"), list) else None,
+            max_nodes=_int_arg("max_nodes", 40),
+            require_record_review=self.cfg.require_record_review,
+        )
+        if not out["seed_ids"] and not out["missing_fact_ids"]:
+            out["hint"] = "提供 root_fact_ids（已知 fact_id 列表）或 fact_type 作为子图起点。"
+        return out
+
+    def _tool_get_fact(self, fact_id: str) -> dict:
+        n = self.store.get_node(self.run_id, fact_id)
+        if not n or n["kind"] != "fact":
+            return {"ok": False, "error": "fact_not_found", "detail": fact_id}
+        out = dict(n)
+        out["fact_id"] = n["id"]
+        verdicts = []
+        for v in self._all_facts():
+            if v.get("fact_type") == "verdict" and (v.get("meta") or {}).get("target_fact_id") == fact_id:
+                gate = (v.get("meta") or {}).get("gate", "candidate_review")
+                verdicts.append({"fact_id": v["id"], "gate": gate, "decision": v["meta"]["decision"], "title": v["title"], "detail": v["detail"]})
+        out["verdicts"] = verdicts
+        if n.get("fact_type") == "candidate":
+            out["status"] = evaluate_candidate(n, self._all_facts(), self.cfg.require_record_review)
+        return {"ok": True, "fact": out}
+
+    def _tool_report_fact(self, agent_id: str, role: str, args: dict, produced_fact_ids: list[str]) -> dict:
+        if role == "reproducer":
+            return {
+                "ok": False, "error": "role_forbidden",
+                "detail": "reproducer 只能调用 verify_runtime，由代码写入 runtime_verification 事实；不能自行 report_fact 或签发 verdict。",
+            }
+        allowed_types = {
+            "recon": {"observation", "note"},
+            "hunter": {"candidate", "observation", "note"},
+            "trace": {"observation", "note"},
+            "verifier": {"verdict", "observation", "note"},
+            "record_verifier": {"verdict", "observation", "note"},
+            "critic": {"coverage", "observation", "note"},
+        }.get(role, {"observation", "note"})
+
+        if not isinstance(args, dict) or "__invalid_json__" in args:
+            self.store.record_fact_rejection(self.run_id, agent_id, "invalid_arguments_json", "report_fact arguments truncated or invalid JSON")
+            return {
+                "ok": False, "error": "invalid_arguments_json",
+                "detail": "report_fact 的 JSON 参数不完整或转义有误（通常是 citations 贴得过长被输出上限截断）。请重试：citations 只放 1–4 条核心行（每条 1–3 行），code 内双引号用 \\\" 转义，先写 fact_type/title/detail 再写 citations，确保 JSON 完整闭合。",
+            }
+
+        ft_arg = args.get("fact_type")
+        if ft_arg is None or not str(ft_arg).strip():
+            if role == "hunter" and (args.get("severity") or args.get("cwe")):
+                ft = "candidate"
+            elif role in ("verifier", "record_verifier") and args.get("decision") and (args.get("target_fact_id") or (args.get("meta_extra") or {}).get("target_fact_id")):
+                ft = "verdict"
+            elif role in ("recon", "trace") and args.get("citations"):
+                ft = "observation"
+            else:
+                ft = ""
+        else:
+            ft = str(ft_arg).strip()
+        title = str(args.get("title") or "").strip()
+        detail = str(args.get("detail") or "").strip()
+        if not title or not detail:
+            return {"ok": False, "error": "invalid_fact", "detail": "title 和 detail 均不能为空（若你写了但收到此错，说明 JSON 后半段被截断，请精简 citations）"}
+        if not ft:
+            self.store.record_fact_rejection(self.run_id, agent_id, "missing_fact_type", "report_fact missing fact_type")
+            return {"ok": False, "error": "missing_fact_type", "detail": f"缺少必填参数 fact_type；当前角色 {role} 可用 fact_type: {sorted(allowed_types)}"}
+
+        if ft == "verdict" and role not in ("verifier", "record_verifier"):
+            self.store.record_fact_rejection(self.run_id, agent_id, "role_forbidden", f"role {role} cannot emit verdict")
+            return {
+                "ok": False, "error": "role_forbidden",
+                "detail": f"角色 {role} 无权签发 verdict；请提交 candidate 并由父代理发放独立 verifier / record_verifier 复核。",
+            }
+        if ft not in allowed_types:
+            self.store.record_fact_rejection(self.run_id, agent_id, "role_forbidden_type", f"role {role} cannot emit fact_type={ft!r}")
+            return {"ok": False, "error": "role_forbidden_type", "detail": f"角色 {role} 允许的 fact_type: {sorted(allowed_types)}"}
+
+        raw_citations = args.get("citations")
+        try:
+            if ft in ("observation", "candidate", "verdict"):
+                citations = self.source.verify_citations(raw_citations)
+            else:
+                citations = self.source.verify_citations(raw_citations) if raw_citations else []
+        except CitationError as exc:
+            self.store.record_fact_rejection(self.run_id, agent_id, exc.reason, exc.detail)
+            return {
+                "ok": False, "error": exc.reason, "detail": exc.detail,
+                "hint": "调用 read_code_slice 读取准确行号区间，逐字复制返回的 lines[].code 作为 code 字段后重试。",
+            }
+
+        meta_extra = args.get("meta_extra") if isinstance(args.get("meta_extra"), dict) else {}
+        meta = {k: v for k, v in meta_extra.items() if k not in ("target_fact_id", "decision", "runtime_validated")}
+        meta["runtime_validated"] = False  # v1 static review never claims runtime validation
+
+        if ft == "candidate":
+            sev = args.get("severity")
+            if sev in ("critical", "high", "medium", "low", "info"):
+                meta["severity"] = sev
+            if args.get("cwe"):
+                meta["cwe"] = str(args["cwe"])[:20]
+        elif ft == "verdict":
+            decision = str(args.get("decision") or meta_extra.get("decision") or "")
+            target = str(args.get("target_fact_id") or meta_extra.get("target_fact_id") or "")
+            if decision not in ("supported", "rejected", "unresolved"):
+                self.store.record_fact_rejection(self.run_id, agent_id, "invalid_decision", decision)
+                return {"ok": False, "error": "invalid_decision", "detail": "verdict 必须提供 decision=supported|rejected|unresolved"}
+            if not target:
+                return {"ok": False, "error": "missing_target_fact_id", "detail": "verdict 必须提供 target_fact_id（candidate 的 fact_id）"}
+            if decision == "unresolved":
+                meta.pop("severity", None)  # unresolved findings carry no inflated severity
+            meta["decision"] = decision
+            meta["target_fact_id"] = target
+            meta["gate"] = "record_review" if role == "record_verifier" else "candidate_review"
+
+        ctx_ids = [str(x) for x in (args.get("context_fact_ids") or [])][:8]
+        raw_links = args.get("links") if isinstance(args.get("links"), list) else []
+        links = list(raw_links)
+        # Auto-link produced conclusions to the context facts this subagent was spawned with.
+        if ft != "verdict":
+            seen_pairs = {
+                (str(l.get("target_fact_id")), str(l.get("relation")))
+                for l in links if isinstance(l, dict)
+            }
+            for basis_id in self.store.agent_context_ids(self.run_id, agent_id)[:4]:
+                pair = (basis_id, "derived_from")
+                if pair not in seen_pairs and basis_id:
+                    links.append({"target_fact_id": basis_id, "relation": "derived_from"})
+                    seen_pairs.add(pair)
+        try:
+            node, created = self.store.add_fact(
+                self.run_id, agent_id, ft, title, detail, citations, meta, ctx_ids, links=links,
+            )
+        except ValueError as exc:
+            self.store.record_fact_rejection(self.run_id, agent_id, "invalid_fact_graph", str(exc))
+            return {"ok": False, "error": "invalid_fact_graph", "detail": str(exc)}
+
+        if created:
+            produced_fact_ids.append(node["id"])
+        return {
+            "ok": True, "fact_id": node["id"], "created": created, "fact_type": ft,
+            "citations_verified": len(citations),
+        }
+
+    def _exec_finish(self, agent_id: str, summary: str, residual_risk: bool) -> dict:
+        summary = summary.strip() or "Lead 结束审计。"
+        if self.cfg.require_independent_verification and not residual_risk:
+            all_facts = self._all_facts()
+            unverified, pending_rec = [], []
+            for n in all_facts:
+                if n.get("fact_type") != "candidate":
+                    continue
+                st = evaluate_candidate(n, all_facts, self.cfg.require_record_review)
+                if st == "unverified":
+                    unverified.append(n["id"])
+                elif st == "pending_record":
+                    pending_rec.append(n["id"])
+            if unverified or pending_rec:
+                parts = []
+                if unverified:
+                    parts.append(f"{len(unverified)} 个候选未经候选复核门裁决（fact_ids: {', '.join(unverified[:6])}），请发放 role='verifier'")
+                if pending_rec:
+                    parts.append(f"{len(pending_rec)} 个候选已过初核但未过记录复核门（fact_ids: {', '.join(pending_rec[:6])}），请发放 role='record_verifier'")
+                detail = (
+                    "；".join(parts)
+                    + "。可直接调用 spawn_reviewers（代码自动按门补齐 context_fact_ids 并小批量派发）完成闭环；若确认不再复核，需显式传 residual_risk=true 将其披露为未验证残余。"
+                )
+                self.store.record_step(self.run_id, agent_id, 0, "finish_refused", text=detail)
+                return {
+                    "ok": False, "accepted": False, "error": "unverified_candidates_remain", "detail": detail,
+                    "open_review_obligations": obligations_brief(all_facts, self.cfg.require_record_review),
+                }
+        self._finish_summary = summary
+        self._residual_risk = bool(residual_risk)
+        return {"ok": True, "accepted": True, "summary": summary, "residual_risk": self._residual_risk}
+
+    def _tool_spawn_reviewers(self, agent_id: str, role: str, depth: int, is_root: bool, args: dict) -> dict:
+        all_facts = self._all_facts()
+        obs = review_obligations(all_facts, self.cfg.require_record_review)
+        gate_arg = str(args.get("gate") or "auto").strip()
+        if gate_arg not in ("auto", "candidate_review", "record_review"):
+            return {"ok": False, "error": "invalid_gate", "detail": "gate 必须是 auto | candidate_review | record_review"}
+
+        if not obs["candidate_review"] and not obs["record_review"]:
+            return {
+                "ok": True, "spawned": 0, "gate": gate_arg,
+                "message": "图上没有待完成的复核义务（unverified=0，pending_record=0）。",
+                "open_review_obligations": obligations_brief(all_facts, self.cfg.require_record_review),
+            }
+        active_gate = gate_arg
+        if gate_arg == "auto":
+            active_gate = "candidate_review" if obs["candidate_review"] else "record_review"
+        pool = obs[active_gate]
+        if not pool:
+            return {
+                "ok": True, "spawned": 0, "gate": active_gate,
+                "message": f"{active_gate} 当前没有待复核候选。",
+                "open_review_obligations": obligations_brief(all_facts, self.cfg.require_record_review),
+            }
+
+        def _clamped_int(val, default: int, lo: int, hi: int) -> int:
+            try:
+                v = int(val if val is not None else default)
+            except (TypeError, ValueError):
+                v = default
+            return max(lo, min(hi, v))
+
+        per_task = _clamped_int(args.get("candidates_per_task"), self.cfg.review_candidates_per_task, 1, 2)
+        max_tasks = _clamped_int(args.get("max_tasks"), 6, 1, max(1, int(self.cfg.max_spawn_tasks_per_call)))
+        selected = pool[: max_tasks * per_task]
+        chunks = [selected[i : i + per_task] for i in range(0, len(selected), per_task)]
+
+        tasks = []
+        for group in chunks:
+            ids = [g["candidate_fact_id"] for g in group]
+            titles = "；".join(f"{g['candidate_fact_id']}《{g['title']}》" for g in group)
+            if active_gate == "candidate_review":
+                mission = (
+                    f"图义务自动派发 · 初核门 candidate_review：独立复核候选 {titles}（fact_id={ids}）。"
+                    "先用 query_subgraph(root_fact_ids=这些候选ID, depth=1) 看已有证据边，再用 read_code_slice 独立重读引用代码与周边防护；"
+                    "每核实完 1 个候选立即用 report_fact(fact_type='verdict', target_fact_id=..., decision='supported'|'rejected'|'unresolved', citations=[逐字代码行]) 签发裁决，"
+                    "全部处理完立即 finish_subagent，不要积攒到最后一轮。"
+                )
+            else:
+                mission = (
+                    f"图义务自动派发 · 终核门 record_review：独立终审已过初核的候选 {titles}（fact_id={ids}）。"
+                    "使命上下文已附候选与初核裁决；请用 read_code_slice 核对引用原文、触发链与初核理由是否一致充分，"
+                    "每个候选核对后立即 report_fact(fact_type='verdict', target_fact_id=..., decision='supported'|'rejected'|'unresolved', citations=[逐字代码行])，"
+                    "完成即 finish_subagent。你的 supported 才使其成为 confirmed。"
+                )
+            tasks.append({"role": "verifier" if active_gate == "candidate_review" else "record_verifier", "mission": mission, "context_fact_ids": ids})
+
+        res = self._tool_spawn(agent_id, role, depth, is_root, "spawn_subagents", {"tasks": tasks})
+        if isinstance(res, dict):
+            fresh = self._all_facts()
+            res["gate"] = active_gate
+            res["requested_candidates"] = len(selected)
+            res["unassigned_in_this_call"] = max(0, len(pool) - len(selected))
+            res["open_review_obligations"] = obligations_brief(fresh, self.cfg.require_record_review)
+        return res
+
+    def _tool_verify_runtime(self, agent_id: str, role: str, args: dict, produced_fact_ids: list[str]) -> dict:
+        if role != "reproducer":
+            return {"ok": False, "error": "role_forbidden", "detail": "只有独立的 reproducer 子代理可以调用 verify_runtime。"}
+        if self.cancel_event.is_set():
+            return {"ok": False, "error": "cancelled"}
+        cid = str(args.get("candidate_fact_id") or "").strip()
+        cand = self.store.get_node(self.run_id, cid) if cid else None
+        if not cand or cand.get("kind") != "fact" or cand.get("fact_type") != "candidate":
+            return {"ok": False, "error": "candidate_not_found", "detail": f"候选 fact 不存在: {cid!r}"}
+        if cand.get("author_agent_id") == agent_id:
+            return {"ok": False, "error": "author_cannot_self_verify", "detail": "候选作者不能作为自己的运行时验证者。"}
+        facts = self._all_facts()
+        st = evaluate_candidate(cand, facts, self.cfg.require_record_review)
+        if st not in ("pending_record", "confirmed"):
+            return {
+                "ok": False, "error": "candidate_not_reviewed",
+                "detail": f"候选当前静态状态为 {st}；须先通过初核门 candidate_review（pending_record/confirmed）再申请运行时验证。",
+            }
+        if self.source is None:
+            return {"ok": False, "error": "snapshot_not_ready", "detail": "冻结源码快照尚未就绪"}
+
+        try:
+            timeout_s = max(1, min(180, int(self.cfg.sandbox_timeout_seconds or 45)))
+            policy = SandboxPolicy(
+                image=str(self.cfg.sandbox_image or "python:3.12-slim-bookworm"),
+                runtime=str(self.cfg.sandbox_runtime or "runc"),
+                timeout_seconds=timeout_s,
+            )
+        except SandboxError as exc:
+            return {"ok": False, "error": "sandbox_policy_invalid", "detail": str(exc)}
+
+        max_rt = max(0, int(self.cfg.max_runtime_verifications or 0))
+        with self._runtime_lock:
+            if self._runtime_reserved >= max_rt:
+                return {
+                    "ok": False, "error": "max_runtime_verifications_reached",
+                    "detail": f"运行时验证预算已用尽（max_runtime_verifications={max_rt}），本次未执行；候选保持 runtime_validated=false。",
+                }
+            self._runtime_reserved += 1
+
+        try:
+            res = run_differential_verification(
+                candidate=cand,
+                test_files=args.get("test_files"),
+                command=args.get("command"),
+                expected_exit_code=args.get("expected_exit_code", 0),
+                expected_stdout_contains=args.get("expected_stdout_contains"),
+                fixed_files=args.get("fixed_files"),
+                snapshot_dir=self.source.snapshot_dir,
+                artifact_dir=self.run_dir / "artifacts",
+                policy=policy,
+                runner=self.sandbox_runner,
+                timeout_seconds=policy.timeout_seconds,
+            )
+        except VerificationInputError as exc:
+            with self._runtime_lock:
+                self._runtime_reserved = max(0, self._runtime_reserved - 1)
+            return {"ok": False, "error": "sandbox_input_invalid", "detail": str(exc), "budget_charged": False}
+        except Exception as exc:
+            # Unexpected pre-run failure: release reservation, fail closed without host fallback.
+            with self._runtime_lock:
+                self._runtime_reserved = max(0, self._runtime_reserved - 1)
+            return {"ok": False, "error": "sandbox_runtime_error", "detail": f"{type(exc).__name__}: {exc}"[:500]}
+
+        validated = bool(res.get("runtime_validated")) and res.get("verdict") == "validated"
+        trace_hit_v = None
+        trace_hit_f = None
+        for r in res.get("runs") or []:
+            cov = r.get("trace_coverage") or {}
+            if r.get("variant") == "vulnerable":
+                trace_hit_v = cov.get("all_citation_ranges_hit")
+            elif r.get("variant") == "fixed":
+                trace_hit_f = (r.get("negative_control") or {}).get("target_neighborhood_executed")
+        meta = {
+            "target_fact_id": cid,
+            "runtime_validated": validated,
+            "verdict": res["verdict"],
+            "execution_id": res["execution_id"],
+            "result_artifact": res.get("result_artifact"),
+            "job_artifact": res.get("job_artifact"),
+            "test_bundle_sha256": res.get("test_bundle_sha256"),
+            "fixed_files_sha256": res.get("fixed_files_sha256"),
+            "policy_digest": (res.get("policy") or {}).get("digest"),
+            "runtime": (res.get("policy") or {}).get("runtime"),
+            "isolation_class": (res.get("policy") or {}).get("isolation_class"),
+            "trace_ranges_hit_vulnerable": trace_hit_v,
+            "trace_ranges_hit_fixed": trace_hit_f,
+        }
+        title = f"运行时差分验证：{res['verdict']} · {str(cand.get('title') or '')[:48]}"
+        detail = " ".join(res.get("reasons") or [])
+        patch_desc = ", ".join(f"{c['path']} ({c['before_sha256'][:8]}→{c['after_sha256'][:8]})" for c in (res.get("fixed_patch_files") or []))
+        if patch_desc:
+            detail += f" 负对照补丁：{patch_desc}。"
+        try:
+            node, created = self.store.add_fact(
+                self.run_id, agent_id, "runtime_verification", title, detail[:1800],
+                cand.get("citations") or [], meta, [cid],
+                links=[{"target_fact_id": cid, "relation": "supports" if validated else "refutes"}],
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": "runtime_fact_write_failed", "detail": str(exc)}
+        if created and node["id"] not in produced_fact_ids:
+            produced_fact_ids.append(node["id"])
+        return {
+            "ok": True,
+            "verdict": res["verdict"],
+            "runtime_validated": validated,
+            "reasons": res.get("reasons"),
+            "fact_id": node["id"],
+            "execution_id": res["execution_id"],
+            "result_artifact": res.get("result_artifact"),
+            "trace_ranges_hit_vulnerable": trace_hit_v,
+            "trace_ranges_hit_fixed": trace_hit_f,
+            "policy": res.get("policy"),
+            "note": "运行时结论已作为代码校验的 runtime_verification 事实落图；报告只认该事实，不认模型自述的 runtime_validated。",
+        }
+
+    def _tool_spawn(self, parent_agent_id: str, role: str, depth: int, is_root: bool, tool_name: str, args: dict) -> dict:
+        can_spawn = (depth < self.cfg.max_depth) and (is_root or (self.cfg.allow_nested_spawn and role == "hunter")) and self.cfg.max_depth >= 1
+        if not can_spawn:
+            return {"ok": False, "error": "spawn_depth_limit", "detail": f"当前角色 {role}（depth={depth}）不允许继续发放子 agent（叶子执行层须亲手完成本使命并落库 Fact）。"}
+        if self.cancel_event.is_set():
+            return {"ok": False, "error": "cancelled"}
+
+        if tool_name == "spawn_subagent":
+            raw_tasks = [{
+                "role": args.get("role"), "mission": args.get("mission"),
+                "context_fact_ids": args.get("context_fact_ids"),
+            }]
+        else:
+            raw_tasks = list(args.get("tasks") or [])[: self.cfg.max_spawn_tasks_per_call]
+            if not raw_tasks:
+                return {"ok": False, "error": "empty_tasks", "detail": "spawn_subagents 需要至少 1 个 task"}
+
+        if not is_root:
+            bad_roles = sorted({str((t or {}).get("role") or "") for t in raw_tasks if isinstance(t, dict) and str(t.get("role") or "") not in ("trace", "hunter")})
+            if bad_roles:
+                return {
+                    "ok": False, "error": "spawn_role_forbidden",
+                    "detail": f"hunter 嵌套发放仅允许 role='trace'（跨文件追符号）或聚焦的 'hunter'；角色 {bad_roles} 不允许由 hunter 发放（复核门必须由 Lead 独立发放）。请亲手完成本方向取证并 report_fact(candidate)。",
+                }
+
+        all_facts = self._all_facts()
+        clean_tasks = []
+        dropped_ctx: list[str] = []
+        invalid_tasks: list[dict] = []
+        for idx, t in enumerate(raw_tasks):
+            if not isinstance(t, dict):
+                invalid_tasks.append({"index": idx, "reason": "task must be an object with role and mission"})
+                continue
+            r = str(t.get("role") or "").strip()
+            m = str(t.get("mission") or "").strip()
+            if r not in SPAWNABLE_ROLES:
+                invalid_tasks.append({"index": idx, "reason": f"invalid or non-spawnable role {r!r}; allowed: {list(SPAWNABLE_ROLES)}"})
+                continue
+            if not m:
+                invalid_tasks.append({"index": idx, "reason": "mission is missing or empty"})
+                continue
+            ctx_valid = []
+            for fid in (t.get("context_fact_ids") or [])[:8]:
+                node = self.store.get_node(self.run_id, str(fid))
+                if node and node["kind"] == "fact":
+                    if node["id"] not in ctx_valid:
+                        ctx_valid.append(node["id"])
+                else:
+                    dropped_ctx.append(str(fid))
+            # record_verifier automatically also receives candidate facts + prior tier-1 verdict for the context
+            if r == "record_verifier":
+                for cid in list(ctx_valid):
+                    n = self.store.get_node(self.run_id, cid)
+                    if n and n.get("fact_type") == "verdict" and (n.get("meta") or {}).get("target_fact_id"):
+                        cand_id = n["meta"]["target_fact_id"]
+                        if cand_id not in ctx_valid:
+                            ctx_valid.append(cand_id)
+                        cand = self.store.get_node(self.run_id, cand_id)
+                        for f in all_facts:
+                            if f.get("fact_type") == "verdict" and (f.get("meta") or {}).get("target_fact_id") == cand_id and f["id"] not in ctx_valid:
+                                ctx_valid.append(f["id"])
+                    elif n and n.get("fact_type") == "candidate":
+                        for f in all_facts:
+                            if f.get("fact_type") == "verdict" and (f.get("meta") or {}).get("target_fact_id") == cid and f["id"] not in ctx_valid:
+                                ctx_valid.append(f["id"])
+            clean_tasks.append({"role": r, "mission": m[:1500], "context_fact_ids": ctx_valid[:8]})
+
+        if not clean_tasks:
+            return {
+                "ok": False, "error": "invalid_tasks",
+                "detail": f"没有可执行的合法子任务（{len(invalid_tasks)} 个任务不合法：需 role 属于 {list(SPAWNABLE_ROLES)} 且 mission 非空）。请修正 role 与 mission 后重新调用 spawn_subagents。",
+                "dropped_invalid_tasks": len(invalid_tasks),
+                "invalid_task_details": invalid_tasks[:5],
+            }
+
+        with self._spawn_lock:
+            existing_agents = self.store.count_agents(self.run_id)
+            slots = max(0, self.cfg.max_agents - existing_agents)
+            allowed = clean_tasks[:slots]
+            overflow = len(clean_tasks) - len(allowed)
+            spawned_nodes = []
+            for t in allowed:
+                aid = new_id("ag")
+                node = self.store.spawn_agent(
+                    self.run_id, aid, parent_agent_id, t["role"], t["mission"],
+                    depth + 1, t["context_fact_ids"],
+                )
+                spawned_nodes.append((node, t))
+
+        if not spawned_nodes:
+            return {"ok": False, "error": "max_agents_reached", "detail": f"已达到子代理总数上限 max_agents={self.cfg.max_agents}（requested {len(clean_tasks)}）。"}
+
+        results: list[dict | None] = [None] * len(spawned_nodes)
+
+        def run_one(idx: int, node: dict, t: dict):
+            if self.cancel_event.is_set():
+                self.store.finish_agent(self.run_id, node["id"], "cancelled", summary="派发前已取消", error="cancelled")
+                results[idx] = {"ok": False, "agent_id": node["id"], "state": "cancelled", "summary": "已取消", "fact_ids": []}
+                return
+            try:
+                results[idx] = self._run_agent_loop(
+                    node["id"], t["role"], t["mission"], depth + 1,
+                    parent_agent_id, t["context_fact_ids"], is_root=False,
+                )
+                # Auto-record unforgeable per-agent coverage ledger from actual tool read logs.
+                if t["role"] == "hunter" and not self.cancel_event.is_set():
+                    read_files = self.store.agent_read_files(self.run_id, node["id"])
+                    produced_cands = [
+                        fid for fid in (results[idx] or {}).get("fact_ids") or []
+                        if (self.store.get_node(self.run_id, fid) or {}).get("fact_type") == "candidate"
+                    ]
+                    self.store.add_fact(
+                        self.run_id, node["id"], "coverage_unit",
+                        f"猎查覆盖账本 · 精读 {len(read_files)} 个文件",
+                        f"依据工具账本，该猎查实际调用 read_code_slice 精读了 {len(read_files)} 个文件，提交 {len(produced_cands)} 个候选。",
+                        [], {"coverage_id": node["id"], "reviewed_paths": read_files, "disposition": "covered" if read_files else "partial", "candidate_count": len(produced_cands)},
+                        links=[{"target_fact_id": fid, "relation": "covers"} for fid in produced_cands[:8]],
+                    )
+            except Exception as exc:
+                self.store.finish_agent(self.run_id, node["id"], "failed", error=f"{type(exc).__name__}: {exc}")
+                results[idx] = {"ok": False, "agent_id": node["id"], "state": "failed", "error": str(exc), "summary": "", "fact_ids": []}
+
+        workers = min(self.cfg.max_parallel_batch, len(spawned_nodes))
+        if workers <= 1:
+            for i, (node, t) in enumerate(spawned_nodes):
+                run_one(i, node, t)
+        else:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"sub-{self.run_id[-4:]}") as ex:
+                futs = [ex.submit(run_one, i, n, t) for i, (n, t) in enumerate(spawned_nodes)]
+                for f in futs:
+                    f.result()
+
+        out = []
+        for (node, t), res in zip(spawned_nodes, results):
+            res = res or {"ok": False, "agent_id": node["id"], "state": "failed", "summary": "no result"}
+            out.append({
+                "ok": res.get("ok", False), "agent_id": node["id"], "role": t["role"],
+                "state": res.get("state"), "summary": res.get("summary", ""),
+                "fact_ids": res.get("fact_ids", []), "suggested_followups": res.get("suggested_followups", []),
+                **({"error": res["error"]} if res.get("error") else {}),
+            })
+
+        payload: dict = {"ok": True, "results": out}
+        if overflow:
+            payload["dropped_by_budget"] = overflow
+        if dropped_ctx:
+            payload["dropped_unknown_context_fact_ids"] = dropped_ctx[:10]
+        if invalid_tasks:
+            payload["dropped_invalid_tasks"] = len(invalid_tasks)
+            payload["invalid_task_details"] = invalid_tasks[:5]
+        if tool_name == "spawn_subagent" and len(out) == 1:
+            single = dict(out[0])
+            if overflow:
+                single["dropped_by_budget"] = overflow
+            if invalid_tasks:
+                single["dropped_invalid_tasks"] = len(invalid_tasks)
+                single["invalid_task_details"] = invalid_tasks[:5]
+            return single
+        return payload

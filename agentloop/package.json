@@ -1,0 +1,12 @@
+{
+  "name": "agentloop-audit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Graph Agent: recursive subagent-loop audit runtime over a shared evidence graph (no Dispatcher)",
+  "scripts": {
+    "dev": "python3 -m agentloop serve",
+    "start": "python3 -m agentloop serve",
+    "test": "python3 -m unittest discover -s tests",
+    "test:docker": "AGENTLOOP_DOCKER_TESTS=1 python3 -m unittest discover -s tests -p 'test_runtime_docker_e2e.py'"
+  }
+}

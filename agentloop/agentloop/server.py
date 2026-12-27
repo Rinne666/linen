@@ -1,0 +1,921 @@
+"""Zero-dependency HTTP server + live graph API for agentloop (stdlib only)."""
+
+from __future__ import annotations
+
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+import urllib.parse
+
+from .auth import AuthError, AuthManager, COOKIE_NAME
+from .backends import DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL
+from .capabilities import (
+    CapabilityError, CapabilityStore, SkillStore, build_tool_catalog, catalog_roles,
+    effective_tool_entry, validate_tool_override,
+)
+from .fs_picker import FsPickerError, list_directories, pick_directory_native
+from .git_source import GitSourceError, clone_github_repo
+from .graph import GraphStore
+from .process_view import build_process_payload, build_replay_payload
+from .projects import ProjectRegistry, RUN_MAP_UNGROUPED
+from .runtime import AgentLoopRunner, CODE_EXTS, evaluate_candidate
+
+DEFAULT_GOAL = "对示例商城源码执行一次多子代理安全审计：侦察、分线猎查、独立复核、覆盖复盘与缺口补查，输出证据可核验的结论。"
+
+
+class RunManager:
+    def __init__(self, runs_root: str | Path, default_target: str | Path):
+        self.runs_root = Path(runs_root)
+        self.runs_root.mkdir(parents=True, exist_ok=True)
+        self.repos_root = self.runs_root / "_repos"
+        self.default_target = str(Path(default_target).resolve())
+        self._lock = threading.Lock()
+        self._runners: dict[str, AgentLoopRunner] = {}
+        self._threads: dict[str, threading.Thread] = {}
+        self.registry = ProjectRegistry(self.runs_root, self.default_target, DEFAULT_GOAL)
+        self._stats_cache: dict[str, tuple[float, dict]] = {}
+        self._stats_lock = threading.Lock()
+
+    def start_run(self, payload: dict) -> str:
+        explicit_pid = str(payload.get("project_id") or "").strip() or None
+        proj = None
+        if payload.get("create_project") or payload.get("project_title") or isinstance(payload.get("project"), dict):
+            pbody = dict(payload.get("project") or {}) if isinstance(payload.get("project"), dict) else {}
+            if payload.get("project_title") and "title" not in pbody:
+                pbody["title"] = payload.get("project_title")
+            for k in ("target_dir", "goal", "backend", "model", "base_url"):
+                if k in payload and k not in pbody:
+                    pbody[k] = payload[k]
+            if isinstance(payload.get("config"), dict) and "settings" not in pbody:
+                pbody["settings"] = payload["config"]
+            proj = self.registry.create_project(pbody)
+            explicit_pid = proj["id"]
+        elif explicit_pid and explicit_pid != RUN_MAP_UNGROUPED:
+            proj = self.registry.get(explicit_pid)
+            if proj is None:
+                raise ValueError(f"project not found: {explicit_pid}")
+
+        backend = str(payload.get("backend") or (proj or {}).get("backend") or "scripted")
+        if backend not in ("scripted", "openai", "anthropic"):
+            raise ValueError("backend must be scripted | openai | anthropic")
+        target_dir = str(payload.get("target_dir") or (proj or {}).get("target_dir") or self.default_target)
+        if not Path(target_dir).is_dir():
+            raise ValueError(f"target_dir does not exist: {target_dir}")
+        goal = str(payload.get("goal") or (proj or {}).get("goal") or DEFAULT_GOAL).strip() or DEFAULT_GOAL
+        run_id = f"run_{time.strftime('%H%M%S', time.localtime())}_{_short_token()}"
+        run_dir = self.runs_root / run_id
+
+        cfg = dict((proj or {}).get("settings") or {})
+        cfg.update(dict(payload.get("config") or {}))
+        if "scripted_step_delay_ms" in payload and "scripted_step_delay_ms" not in (payload.get("config") or {}):
+            cfg["scripted_step_delay_ms"] = int(payload["scripted_step_delay_ms"])
+        if "inject_citation_error" in payload and "inject_citation_error" not in (payload.get("config") or {}):
+            cfg["inject_citation_error"] = bool(payload["inject_citation_error"])
+        if backend == "scripted":
+            cfg.setdefault("scripted_step_delay_ms", 320)
+
+        model = payload.get("model") or (proj or {}).get("model") or None
+        cancel_event = threading.Event()
+        api_key = str(payload.get("api_key") or "").strip() or None
+        base_url = str(payload.get("base_url") or (proj or {}).get("base_url") or "").strip() or None
+        runner = AgentLoopRunner(
+            run_id, goal, target_dir, run_dir, backend_name=backend, model=model,
+            config=cfg, cancel_event=cancel_event,
+            api_key=api_key, base_url=base_url,
+        )
+        runner.prepare()
+        self.registry.assign_new_run(
+            run_id,
+            {"target_dir": target_dir, "goal": goal, "backend": backend, "model": model or "", "base_url": base_url or "", "settings": cfg},
+            explicit_pid=explicit_pid,
+        )
+        with self._lock:
+            self._runners[run_id] = runner
+
+        def work():
+            try:
+                runner.run()
+            except Exception as exc:
+                # Best-effort persistence of infrastructure failure.
+                try:
+                    from .report import build_report
+                    store = GraphStore(run_dir / "graph.sqlite3")
+                    if store.get_run(run_id) is not None:
+                        report = build_report(store, run_id, "incomplete", f"runtime_exception:{type(exc).__name__}: {exc}", "")
+                        store.finish_run(run_id, "incomplete", f"runtime_exception:{type(exc).__name__}", report)
+                        (run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                        (run_dir / "report.md").write_text(report["markdown"], encoding="utf-8")
+                    store.close()
+                except Exception:
+                    pass
+            finally:
+                with self._lock:
+                    self._runners.pop(run_id, None)
+
+        t = threading.Thread(target=work, name=f"agentloop-{run_id}", daemon=True)
+        with self._lock:
+            self._threads[run_id] = t
+        t.start()
+        return run_id
+
+    def stop_run(self, run_id: str) -> dict:
+        with self._lock:
+            runner = self._runners.get(run_id)
+        if runner is not None:
+            runner.stop("cancelled_by_user")
+            return {"ok": True, "run_id": run_id, "status": "stopping"}
+        db_path = self.runs_root / run_id / "graph.sqlite3"
+        if db_path.exists():
+            store = GraphStore(db_path)
+            try:
+                store.mark_stopped(run_id, "cancelled_by_user")
+                r = store.get_run(run_id)
+                return {"ok": True, "run_id": run_id, "status": r["status"] if r else "unknown"}
+            finally:
+                store.close()
+        return {"ok": False, "error": "run_not_found"}
+
+    def list_runs(self) -> list[dict]:
+        active_ids = set()
+        with self._lock:
+            active_ids = set(self._runners.keys())
+        runs_by_id: dict[str, dict] = {}
+        for sub in sorted(self.runs_root.iterdir() if self.runs_root.exists() else [], key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)[:80]:
+            db_path = sub / "graph.sqlite3"
+            if not db_path.is_file():
+                continue
+            store = GraphStore(db_path)
+            try:
+                for r in store.list_runs(limit=1):
+                    if r["run_id"] not in runs_by_id:
+                        if r["status"] == "running" and r["run_id"] not in active_ids:
+                            r["status"] = "stopped"
+                            r["stop_reason"] = "server_restart_or_orphaned"
+                        runs_by_id[r["run_id"]] = r
+            finally:
+                store.close()
+        out = sorted(runs_by_id.values(), key=lambda r: r["created_at"], reverse=True)
+        for r in out:
+            r["project_id"] = self.registry.project_id_for(r["run_id"])
+        return out
+
+    def _run_stats(self, run_id: str) -> dict:
+        now = time.time()
+        with self._stats_lock:
+            hit = self._stats_cache.get(run_id)
+            if hit and now - hit[0] < 1.5:
+                return dict(hit[1])
+        db_path = self.runs_root / run_id / "graph.sqlite3"
+        empty = {"confirmed": 0, "rejected": 0, "unverified": 0, "needs_validation": 0, "candidates": 0, "coverage_pct": 0.0, "agents": 0, "tokens": 0}
+        if not db_path.exists():
+            return empty
+        store = GraphStore(db_path)
+        try:
+            r = store.get_run(run_id) or {}
+            st = r.get("status")
+            rep = r.get("report") if isinstance(r.get("report"), dict) else None
+            if rep and st != "running":
+                cc = (rep.get("metrics") or {}).get("candidate_counts") or {}
+                cov = (rep.get("metrics") or {}).get("coverage") or {}
+                tk = (rep.get("metrics") or {}).get("tokens") or {}
+                stats = {
+                    "confirmed": int(cc.get("confirmed") or 0), "rejected": int(cc.get("rejected") or 0),
+                    "unverified": int(cc.get("unverified") or 0), "needs_validation": int(cc.get("needs_validation") or 0),
+                    "candidates": sum(int(v or 0) for v in cc.values()),
+                    "coverage_pct": float(cov.get("coverage_pct") or 0),
+                    "agents": int((rep.get("metrics") or {}).get("agents_total") or 0),
+                    "tokens": int(tk.get("total") or 0),
+                }
+            else:
+                facts = store.list_nodes(run_id, "fact")
+                cands = [f for f in facts if f.get("fact_type") == "candidate"]
+                req_rec = bool((r.get("config") or {}).get("require_record_review", True))
+                counts = {"confirmed": 0, "rejected": 0, "unverified": 0, "needs_validation": 0}
+                for c in cands:
+                    s = evaluate_candidate(c, facts, req_rec)
+                    counts["unverified" if s == "pending_record" else s] = counts.get("unverified" if s == "pending_record" else s, 0) + 1
+                read_files, _ = store.coverage_files(run_id)
+                manifest = r.get("manifest") or {}
+                code_files = [k for k in manifest if Path(k).suffix.lower() in CODE_EXTS]
+                cov_pct = round(100.0 * len(set(code_files) & read_files) / len(code_files), 2) if code_files else 0.0
+                agents = store.list_nodes(run_id, "agent")
+                toks = sum(int((a.get("tokens") or {}).get("total") or 0) for a in agents)
+                stats = {
+                    **counts, "candidates": len(cands), "coverage_pct": cov_pct,
+                    "agents": len(agents), "tokens": toks,
+                }
+        finally:
+            store.close()
+        with self._stats_lock:
+            self._stats_cache[run_id] = (now, dict(stats))
+        return stats
+
+    def list_projects(self) -> list[dict]:
+        return self.registry.list_projects(self.list_runs(), self._run_stats)
+
+    def get_project(self, pid: str) -> dict | None:
+        for p in self.list_projects():
+            if p["id"] == pid:
+                return p
+        return None
+
+    def graph(self, run_id: str, since_seq: int = 0) -> dict | None:
+        db_path = self.runs_root / run_id / "graph.sqlite3"
+        if not db_path.exists():
+            return None
+        store = GraphStore(db_path)
+        try:
+            snap = store.snapshot(run_id, since_seq=since_seq)
+            if snap is not None:
+                snap["run"].pop("report", None)  # keep graph polling payload lean
+            return snap
+        finally:
+            store.close()
+
+    def events(self, run_id: str, since_seq: int = 0, limit: int = 500) -> dict | None:
+        """Forward-paged raw event ledger for transcript/log views (incremental, no truncation gap)."""
+        db_path = self.runs_root / run_id / "graph.sqlite3"
+        if not db_path.exists():
+            return None
+        store = GraphStore(db_path)
+        try:
+            limit = max(1, min(int(limit), 1000))
+            ev = store.events_since(run_id, since_seq)
+            return {"events": ev[:limit], "latest_seq": store.latest_seq(), "has_more": len(ev) > limit}
+        finally:
+            store.close()
+
+    def report(self, run_id: str) -> dict | None:
+        db_path = self.runs_root / run_id / "graph.sqlite3"
+        if not db_path.exists():
+            return None
+        store = GraphStore(db_path)
+        try:
+            r = store.get_run(run_id)
+            return r.get("report") if r else None
+        finally:
+            store.close()
+
+    def process(self, run_id: str) -> dict | None:
+        db_path = self.runs_root / run_id / "graph.sqlite3"
+        if not db_path.exists():
+            return None
+        store = GraphStore(db_path)
+        try:
+            return build_process_payload(store, run_id)
+        finally:
+            store.close()
+
+    def replay(self, run_id: str) -> dict | None:
+        db_path = self.runs_root / run_id / "graph.sqlite3"
+        if not db_path.exists():
+            return None
+        store = GraphStore(db_path)
+        try:
+            return build_replay_payload(store, run_id)
+        finally:
+            store.close()
+
+    def artifact(self, run_id: str, sha256: str) -> bytes | None:
+        import re as _re
+        if not _re.match(r"^[A-Za-z0-9_-]{1,80}$", str(run_id or "")):
+            return None
+        if not (self.runs_root / run_id / "graph.sqlite3").is_file():
+            return None
+        from .sandbox.artifacts import ArtifactError, ArtifactStore
+        try:
+            return ArtifactStore(self.runs_root / run_id / "artifacts").get_bytes(sha256)
+        except ArtifactError:
+            return None
+
+
+def _short_token() -> str:
+    import uuid
+    return uuid.uuid4().hex[:6]
+
+
+STATIC_FILES = {
+    "/static/audit-radial.js": ("audit-radial.js", "text/javascript; charset=utf-8"),
+    "/static/shell.css": ("shell.css", "text/css; charset=utf-8"),
+    "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/static/views/auth.js": ("views/auth.js", "text/javascript; charset=utf-8"),
+    "/static/views/overview.js": ("views/overview.js", "text/javascript; charset=utf-8"),
+    "/static/views/radial.js": ("views/radial.js", "text/javascript; charset=utf-8"),
+    "/static/views/workbench.js": ("views/workbench.js", "text/javascript; charset=utf-8"),
+    "/static/views/run.js": ("views/run.js", "text/javascript; charset=utf-8"),
+    "/static/views/findings.js": ("views/findings.js", "text/javascript; charset=utf-8"),
+    "/static/views/settings.js": ("views/settings.js", "text/javascript; charset=utf-8"),
+    "/static/views/tools.js": ("views/tools.js", "text/javascript; charset=utf-8"),
+    "/static/views/skills.js": ("views/skills.js", "text/javascript; charset=utf-8"),
+    "/static/demo/audit-radial-sim-a.json": ("demo/audit-radial-sim-a.json", "application/json; charset=utf-8"),
+    "/static/demo/audit-radial-sim-b.json": ("demo/audit-radial-sim-b.json", "application/json; charset=utf-8"),
+    "/static/demo/audit-radial-sim-c.json": ("demo/audit-radial-sim-c.json", "application/json; charset=utf-8"),
+}
+
+
+def _prepare_project_body(raw_body: dict, manager: RunManager) -> dict:
+    body = dict(raw_body or {}) if isinstance(raw_body, dict) else {}
+    gh = str(body.pop("github_url", "") or "").strip()
+    if gh:
+        cloned = clone_github_repo(gh, manager.repos_root)
+        body["target_dir"] = cloned["target_dir"]
+        body["repo_url"] = cloned["repo_url"]
+        if not str(body.get("title") or "").strip():
+            body["title"] = cloned["title"]
+    return body
+
+
+def make_handler(
+    manager: RunManager, auth: AuthManager | None = None,
+    cap_store: CapabilityStore | None = None, skill_store: SkillStore | None = None,
+):
+    static_root = Path(__file__).resolve().parent / "static"
+    static_index = static_root / "index.html"
+    auth_mgr = auth or AuthManager(manager.runs_root, enabled=False)
+    cap_store = cap_store or CapabilityStore(manager.runs_root)
+    skill_store = skill_store or SkillStore(Path(__file__).resolve().parent.parent / "skills")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        # ---- auth helpers ----
+        def _session_token(self) -> str | None:
+            authz = (self.headers.get("Authorization") or "").strip()
+            if authz.lower().startswith("bearer "):
+                tok = authz[7:].strip()
+                if tok:
+                    return tok
+            raw_cookie = self.headers.get("Cookie") or ""
+            if raw_cookie:
+                try:
+                    jar = SimpleCookie()
+                    jar.load(raw_cookie)
+                    if COOKIE_NAME in jar:
+                        return jar[COOKIE_NAME].value
+                except Exception:
+                    return None
+            return None
+
+        def _claims(self) -> dict | None:
+            if not auth_mgr.enabled:
+                return {"sub": "admin", "enabled": False}
+            return auth_mgr.verify_token(self._session_token())
+
+        def _gate_api(self, path: str) -> bool:
+            if not auth_mgr.enabled:
+                return True
+            if path in ("/api/health", "/api/auth/status", "/api/auth/init", "/api/auth/login"):
+                return True
+            if self._claims() is None:
+                self._json(401, {"detail": "authentication required"})
+                return False
+            return True
+
+        def _cookie_header(self, token: str | None, max_age: int = 0) -> str:
+            base = f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" if not token else (
+                f"{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={int(max_age)}"
+            )
+            return base
+
+        def _serve_html(self, fp: Path) -> None:
+            if not fp.is_file():
+                self._json(404, {"detail": "not found"})
+                return
+            data = fp.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _json(self, code: int, obj, headers: dict | None = None) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(min(length, 1_000_000))
+            return json.loads(raw.decode("utf-8"))
+
+        def _guard_mutation(self) -> bool:
+            """Block cross-site browser CSRF and non-JSON simple-request bodies."""
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                op = urllib.parse.urlparse(origin)
+                host_hdr = (self.headers.get("Host") or "").strip().lower()
+                if op.scheme not in ("http", "https") or (op.netloc or "").lower() != host_hdr:
+                    self._json(403, {"detail": "cross-origin mutation rejected"})
+                    return False
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length > 0 and "application/json" not in (self.headers.get("Content-Type") or "").lower():
+                self._json(415, {"detail": "Content-Type must be application/json"})
+                return False
+            return True
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if path in ("/", "/index.html"):
+                self._serve_html(static_index)
+                return
+            if path in ("/workbench", "/workbench.html"):
+                # Workbench merged into the single console shell: legacy links redirect
+                # to the matching in-console route (deep links preserved).
+                if auth_mgr.enabled and auth_mgr.initialized and self._claims() is None:
+                    target = "/#/login"
+                elif (qs.get("run") or [""])[0].strip():
+                    target = "/#/runs/" + urllib.parse.quote((qs.get("run") or [""])[0].strip(), safe="") + "?tab=graph"
+                elif (qs.get("project") or [""])[0].strip():
+                    target = "/#/workbench?project=" + urllib.parse.quote((qs.get("project") or [""])[0].strip(), safe="") + "&tab=graph"
+                else:
+                    target = "/#/workbench"
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path in STATIC_FILES:
+                rel, ctype = STATIC_FILES[path]
+                fp = static_root / rel
+                data = fp.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if path.startswith("/api/") and not self._gate_api(path):
+                return
+            if path == "/api/auth/status":
+                self._json(200, {"auth": auth_mgr.status(self._claims())})
+                return
+            if path == "/api/agents":
+                from .runtime import ROLE_DESCRIPTIONS, SPAWNABLE_ROLES, SYSTEM_BASE
+                self._json(200, {
+                    "roles": [
+                        {"role": k, "description": v, "spawnable": k in SPAWNABLE_ROLES}
+                        for k, v in ROLE_DESCRIPTIONS.items()
+                    ],
+                    "spawnable_roles": list(SPAWNABLE_ROLES),
+                    "system_base": SYSTEM_BASE,
+                    "editable": False,
+                    "note": "Roles and tool policies are code-defined in runtime.py; the console is read-only.",
+                })
+                return
+            if path == "/api/tools":
+                catalog = build_tool_catalog()
+                overrides = cap_store.tool_overrides()
+                self._json(200, {
+                    "tools": [effective_tool_entry(t, overrides) for t in catalog],
+                    "roles": catalog_roles(),
+                    "editable": ["description", "params.description", "params.default (scalar only)"],
+                    "note": "key/handler/role matrix/schema structure are fixed in runtime.py; edits apply to newly started runs.",
+                })
+                return
+            if path == "/api/capabilities/audit":
+                try:
+                    limit = int((qs.get("limit") or ["50"])[0])
+                except ValueError:
+                    self._json(400, {"detail": "limit must be an integer"})
+                    return
+                self._json(200, {"events": cap_store.audit(limit)})
+                return
+            if path == "/api/skills":
+                self._json(200, {"skills": skill_store.list_skills(), "missing": []})
+                return
+            if path == "/api/skills/missing":
+                self._json(200, {"missing": []})
+                return
+            if path.startswith("/api/skills/"):
+                parts = [urllib.parse.unquote(x) for x in path[len("/api/skills/"):].split("/")]
+                name = parts[0] if parts else ""
+                try:
+                    if len(parts) == 2 and parts[1] == "files":
+                        self._json(200, {"files": skill_store.list_files(name)})
+                    elif len(parts) >= 3 and parts[1] == "files":
+                        rel = "/".join(parts[2:])
+                        self._json(200, skill_store.read_file(name, rel))
+                    else:
+                        self._json(404, {"detail": "not found"})
+                except CapabilityError as exc:
+                    self._json(exc.status, {"detail": exc.detail})
+                return
+            if path == "/api/health":
+                self._json(200, {"ok": True})
+                return
+            if path == "/api/sandbox/doctor":
+                from .sandbox import doctor
+                try:
+                    rep = doctor()
+                    self._json(200, rep)
+                except Exception as exc:
+                    self._json(503, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"})
+                return
+            if path == "/api/config":
+                has_openai = bool(__import__("os").environ.get("OPENAI_API_KEY") or __import__("os").environ.get("HARNESS_API_KEY"))
+                has_anthropic = bool(__import__("os").environ.get("ANTHROPIC_API_KEY"))
+                default_openai_model = __import__("os").environ.get("OPENAI_MODEL") or __import__("os").environ.get("HARNESS_MODEL") or DEFAULT_OPENAI_MODEL
+                self._json(200, {
+                    "default_goal": DEFAULT_GOAL,
+                    "default_target": manager.default_target,
+                    "openai_base_url": __import__("os").environ.get("OPENAI_BASE_URL") or __import__("os").environ.get("HARNESS_BASE_URL") or DEFAULT_OPENAI_BASE_URL,
+                    "default_openai_model": default_openai_model,
+                    "openai_env_key_present": has_openai,
+                    "model_presets": [
+                        {"id": "kimi-magpie", "label": "kimi/k3.2-flash · magpie 网关", "backend": "openai", "model": "kimi/k3.2-flash", "base_url": DEFAULT_OPENAI_BASE_URL},
+                    ],
+                    "backends": [
+                        {"id": "scripted", "label": "离线模拟（无需 Key）", "available": True},
+                        {"id": "openai", "label": "OpenAI 兼容 API", "available": True, "env_key_present": has_openai},
+                        {"id": "anthropic", "label": "Anthropic API", "available": True, "env_key_present": has_anthropic},
+                    ],
+                })
+                return
+            if path == "/api/runs":
+                self._json(200, {"runs": manager.list_runs()})
+                return
+            if path == "/api/projects":
+                self._json(200, {"projects": manager.list_projects()})
+                return
+            if path == "/api/fs/list":
+                try:
+                    raw_dir = (qs.get("path") or [""])[0]
+                    show_hidden = (qs.get("show_hidden") or ["0"])[0] in ("1", "true", "True")
+                    data = list_directories(raw_dir, manager.default_target, show_hidden=show_hidden)
+                    data["default_target"] = manager.default_target
+                    self._json(200, data)
+                except FsPickerError as exc:
+                    self._json(exc.status, {"detail": exc.message, "fallback": exc.fallback})
+                except Exception as exc:
+                    self._json(500, {"detail": f"{type(exc).__name__}: {exc}"})
+                return
+            if path.startswith("/api/projects/"):
+                parts = path.strip("/").split("/")
+                pid = parts[2] if len(parts) >= 3 else ""
+                if len(parts) == 3:
+                    p = manager.get_project(pid)
+                    self._json(200 if p is not None else 404, {"project": p} if p is not None else {"detail": "project not found"})
+                    return
+            if path.startswith("/api/runs/"):
+                parts = path.strip("/").split("/")
+                run_id = parts[2] if len(parts) >= 3 else ""
+                if len(parts) == 4 and parts[3] == "graph":
+                    since_seq = int((qs.get("since_seq") or ["0"])[0])
+                    snap = manager.graph(run_id, since_seq)
+                    if snap is None:
+                        self._json(404, {"detail": "run not found"})
+                    else:
+                        self._json(200, snap)
+                    return
+                if len(parts) == 4 and parts[3] == "report":
+                    rep = manager.report(run_id)
+                    if rep is None:
+                        self._json(404, {"detail": "report not ready"})
+                    else:
+                        self._json(200, rep)
+                    return
+                if len(parts) == 4 and parts[3] == "events":
+                    try:
+                        since_seq = int((qs.get("since_seq") or ["0"])[0])
+                        limit = int((qs.get("limit") or ["500"])[0])
+                    except ValueError:
+                        self._json(400, {"detail": "since_seq and limit must be integers"})
+                        return
+                    data = manager.events(run_id, since_seq=since_seq, limit=limit)
+                    if data is None:
+                        self._json(404, {"detail": "run not found"})
+                    else:
+                        self._json(200, data)
+                    return
+                if len(parts) == 4 and parts[3] == "process":
+                    proc = manager.process(run_id)
+                    if proc is None:
+                        self._json(404, {"detail": "run not found"})
+                    else:
+                        self._json(200, proc)
+                    return
+                if len(parts) == 4 and parts[3] == "replay":
+                    rep = manager.replay(run_id)
+                    if rep is None:
+                        self._json(404, {"detail": "run not found"})
+                    else:
+                        self._json(200, rep)
+                    return
+                if len(parts) == 5 and parts[3] == "artifact":
+                    data = manager.artifact(run_id, parts[4])
+                    if data is None:
+                        self._json(404, {"detail": "artifact not found"})
+                        return
+                    ctype = "application/octet-stream"
+                    try:
+                        text = data.decode("utf-8")
+                        json.loads(text)
+                        ctype = "application/json; charset=utf-8"
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        try:
+                            data.decode("utf-8")
+                            ctype = "text/plain; charset=utf-8"
+                        except UnicodeDecodeError:
+                            pass
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+            self._json(404, {"detail": "not found"})
+
+        def do_POST(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if not self._guard_mutation():
+                return
+            if path.startswith("/api/auth/"):
+                try:
+                    if path == "/api/auth/init":
+                        body = self._read_json()
+                        res = auth_mgr.init_password(str(body.get("token") or ""), body.get("password"))
+                        self._json(200, res)
+                        return
+                    if path == "/api/auth/login":
+                        body = self._read_json()
+                        ip = self.client_address[0] if self.client_address else ""
+                        res = auth_mgr.login(body.get("password"), ip=ip, username=str(body.get("username") or "admin"))
+                        self._json(200, {"ok": True, **res}, headers={"Set-Cookie": self._cookie_header(res["token"], res.get("expires_at", 0) and max(0, int(res["expires_at"] - time.time())))})
+                        return
+                    if path == "/api/auth/logout":
+                        auth_mgr.logout(self._session_token())
+                        self._json(200, {"ok": True}, headers={"Set-Cookie": self._cookie_header(None)})
+                        return
+                    if path == "/api/auth/change-password":
+                        body = self._read_json()
+                        ip = self.client_address[0] if self.client_address else ""
+                        res = auth_mgr.change_password(
+                            self._session_token(), body.get("current_password"), body.get("new_password"), ip=ip,
+                        )
+                        self._json(200, {"ok": True, **res}, headers={"Set-Cookie": self._cookie_header(res["token"], max(0, int(res["expires_at"] - time.time())))})
+                        return
+                    self._json(404, {"detail": "not found"})
+                    return
+                except AuthError as exc:
+                    self._json(exc.status, {"detail": exc.detail})
+                    return
+                except json.JSONDecodeError:
+                    self._json(400, {"detail": "invalid JSON body"})
+                    return
+            if path.startswith("/api/") and not self._gate_api(path):
+                return
+            try:
+                if path == "/api/skills":
+                    body = self._read_json()
+                    if not isinstance(body, dict):
+                        raise CapabilityError(400, "JSON object body required")
+                    mcps = body.get("mcps") or []
+                    if isinstance(mcps, str):
+                        mcps = [x.strip() for x in mcps.split(",") if x.strip()]
+                    res = skill_store.create_skill(
+                        body.get("name"), body.get("description"), body.get("license") or "",
+                        body.get("compatibility") or "", mcps, body.get("instructions") or "",
+                    )
+                    cap_store.record_audit("skill", res["name"], "create", "")
+                    self._json(201, res)
+                    return
+                if path.startswith("/api/tools/") and path.endswith("/reset"):
+                    key = urllib.parse.unquote(path[len("/api/tools/"): -len("/reset")]).strip("/")
+                    base = next((t for t in build_tool_catalog() if t["key"] == key), None)
+                    if base is None:
+                        self._json(404, {"detail": f"tool not found: {key}"})
+                        return
+                    cap_store.reset_tool_override(key)
+                    self._json(200, {"ok": True, "tool": effective_tool_entry(base, cap_store.tool_overrides())})
+                    return
+                if path == "/api/runs":
+                    payload = self._read_json()
+                    run_id = manager.start_run(payload)
+                    self._json(201, {"run_id": run_id, "project_id": manager.registry.project_id_for(run_id), "ok": True})
+                    return
+                if path == "/api/projects":
+                    body = _prepare_project_body(self._read_json(), manager)
+                    proj = manager.registry.create_project(body)
+                    self._json(201, {"project": proj, "ok": True})
+                    return
+                if path == "/api/fs/pick-dir":
+                    try:
+                        body = self._read_json()
+                        res = pick_directory_native(str(body.get("default_path") or ""))
+                        self._json(200, res)
+                    except FsPickerError as exc:
+                        self._json(exc.status, {"detail": exc.message, "fallback": exc.fallback})
+                    except json.JSONDecodeError:
+                        self._json(400, {"detail": "invalid JSON body"})
+                    except Exception as exc:
+                        self._json(500, {"detail": f"{type(exc).__name__}: {exc}"})
+                    return
+                if path.startswith("/api/projects/"):
+                    parts = path.strip("/").split("/")
+                    pid = parts[2] if len(parts) >= 3 else ""
+                    sub = parts[3] if len(parts) >= 4 else ""
+                    if len(parts) == 3:
+                        p = manager.registry.update_project(pid, _prepare_project_body(self._read_json(), manager))
+                        if p is None:
+                            self._json(404, {"detail": "project not found"})
+                        else:
+                            self._json(200, {"project": p, "ok": True})
+                        return
+                    if sub == "runs":
+                        payload = self._read_json()
+                        payload["project_id"] = pid
+                        run_id = manager.start_run(payload)
+                        self._json(201, {"run_id": run_id, "project_id": pid, "ok": True})
+                        return
+                    if sub == "update":
+                        p = manager.registry.update_project(pid, _prepare_project_body(self._read_json(), manager))
+                        if p is None:
+                            self._json(404, {"detail": "project not found"})
+                        else:
+                            self._json(200, {"project": p, "ok": True})
+                        return
+                    if sub == "delete":
+                        ok = manager.registry.delete_project(pid)
+                        self._json(200 if ok else 404, {"ok": ok})
+                        return
+                if path.startswith("/api/runs/") and path.endswith("/stop"):
+                    run_id = path.strip("/").split("/")[2]
+                    res = manager.stop_run(run_id)
+                    self._json(200 if res.get("ok") else 404, res)
+                    return
+                self._json(404, {"detail": "not found"})
+            except GitSourceError as exc:
+                self._json(exc.status, {"detail": exc.message})
+            except CapabilityError as exc:
+                self._json(exc.status, {"detail": exc.detail})
+            except ValueError as exc:
+                self._json(400, {"detail": str(exc)})
+            except Exception as exc:
+                self._json(500, {"detail": f"{type(exc).__name__}: {exc}"})
+
+        def do_PUT(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if not self._guard_mutation():
+                return
+            if path.startswith("/api/") and not self._gate_api(path):
+                return
+            try:
+                if path.startswith("/api/tools/"):
+                    key = urllib.parse.unquote(path[len("/api/tools/"):]).strip("/")
+                    if not key or "/" in key:
+                        self._json(404, {"detail": "not found"})
+                        return
+                    base = next((t for t in build_tool_catalog() if t["key"] == key), None)
+                    if base is None:
+                        self._json(404, {"detail": f"tool not found: {key}"})
+                        return
+                    body = self._read_json()
+                    if not isinstance(body, dict):
+                        raise CapabilityError(400, "JSON object body required")
+                    desc_in = body["description"] if "description" in body else base["description"]
+                    params_in = body.get("params") if "params" in body else {}
+                    desc, params = validate_tool_override(base, desc_in, params_in)
+                    cap_store.save_tool_override(key, desc, params)
+                    self._json(200, {"ok": True, "tool": effective_tool_entry(base, cap_store.tool_overrides())})
+                    return
+                if path.startswith("/api/skills/"):
+                    parts = [urllib.parse.unquote(x) for x in path[len("/api/skills/"):].split("/")]
+                    name = parts[0] if parts else ""
+                    if len(parts) == 2 and parts[1] == "meta":
+                        body = self._read_json()
+                        if not isinstance(body, dict):
+                            raise CapabilityError(400, "JSON object body required")
+                        res = skill_store.update_meta(name, body)
+                        cap_store.record_audit("skill", name, "meta", ",".join(sorted(body.keys())))
+                        self._json(200, res)
+                        return
+                    if len(parts) >= 3 and parts[1] == "files":
+                        rel = "/".join(parts[2:])
+                        body = self._read_json()
+                        if not isinstance(body, dict):
+                            raise CapabilityError(400, "JSON object body required")
+                        res = skill_store.write_file(name, rel, body.get("content"))
+                        cap_store.record_audit("skill", name, "write_file", rel)
+                        self._json(200, res)
+                        return
+                    self._json(404, {"detail": "not found"})
+                    return
+                self._json(404, {"detail": "not found"})
+            except CapabilityError as exc:
+                self._json(exc.status, {"detail": exc.detail})
+            except json.JSONDecodeError:
+                self._json(400, {"detail": "invalid JSON body"})
+            except ValueError as exc:
+                self._json(400, {"detail": str(exc)})
+
+        def do_PATCH(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if not self._guard_mutation():
+                return
+            if path.startswith("/api/") and not self._gate_api(path):
+                return
+            try:
+                if path.startswith("/api/projects/"):
+                    parts = path.strip("/").split("/")
+                    if len(parts) == 3:
+                        p = manager.registry.update_project(parts[2], _prepare_project_body(self._read_json(), manager))
+                        if p is None:
+                            self._json(404, {"detail": "project not found"})
+                        else:
+                            self._json(200, {"project": p, "ok": True})
+                        return
+                self._json(404, {"detail": "not found"})
+            except GitSourceError as exc:
+                self._json(exc.status, {"detail": exc.message})
+            except ValueError as exc:
+                self._json(400, {"detail": str(exc)})
+
+        def do_DELETE(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            if not self._guard_mutation():
+                return
+            if path.startswith("/api/") and not self._gate_api(path):
+                return
+            if path.startswith("/api/skills/"):
+                parts = [urllib.parse.unquote(x) for x in path[len("/api/skills/"):].split("/")]
+                name = parts[0] if parts else ""
+                try:
+                    if len(parts) == 1:
+                        res = skill_store.delete_skill(name)
+                        cap_store.record_audit("skill", name, "delete", "")
+                        self._json(200, res)
+                    elif len(parts) >= 3 and parts[1] == "files":
+                        rel = "/".join(parts[2:])
+                        res = skill_store.delete_file(name, rel)
+                        cap_store.record_audit("skill", name, "delete_file", rel)
+                        self._json(200, res)
+                    else:
+                        self._json(404, {"detail": "not found"})
+                except CapabilityError as exc:
+                    self._json(exc.status, {"detail": exc.detail})
+                return
+            if path.startswith("/api/projects/"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 3:
+                    ok = manager.registry.delete_project(parts[2])
+                    self._json(200 if ok else 404, {"ok": ok})
+                    return
+            self._json(404, {"detail": "not found"})
+
+    return Handler
+
+
+def create_server(
+    host: str = "127.0.0.1", port: int = 8790,
+    runs_root: str | Path | None = None, default_target: str | Path | None = None,
+    auth_enabled: bool | None = None, skills_root: str | Path | None = None,
+) -> ThreadingHTTPServer:
+    here = Path(__file__).resolve().parent.parent
+    target = default_target or str(here / "examples" / "sample_target")
+    root = runs_root or str(here / ".runs")
+    if auth_enabled is None:
+        auth_enabled = str(os.environ.get("AGENTLOOP_AUTH", "")).strip().lower() in ("1", "true", "yes", "on")
+    manager = RunManager(root, target)
+    auth = AuthManager(root, enabled=bool(auth_enabled))
+    cap_store = CapabilityStore(root)
+    skill_store = SkillStore(Path(skills_root) if skills_root else here / "skills")
+    if auth.enabled and not auth.initialized:
+        print(
+            f"[agentloop] auth enabled; first-run setup token: {auth.setup_token()} "
+            f"(stored at {auth.setup_token_path})",
+            file=sys.stderr, flush=True,
+        )
+    httpd = ThreadingHTTPServer((host, port), make_handler(manager, auth=auth, cap_store=cap_store, skill_store=skill_store))
+    httpd.daemon_threads = True
+    httpd.manager = manager  # type: ignore[attr-defined]
+    httpd.auth = auth  # type: ignore[attr-defined]
+    httpd.capabilities = cap_store  # type: ignore[attr-defined]
+    httpd.skills = skill_store  # type: ignore[attr-defined]
+    return httpd
