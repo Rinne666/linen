@@ -151,6 +151,7 @@ agentloop/                 唯一运行时主干（Python 包 + 测试 + 示例 
   examples/                sample_target / sandbox_jobs/sqli_diff.json
   tests/                   unittest 测试（含 fake_docker 与可选真实 Docker E2E）
 docs/ARCHITECTURE.md       架构、图模型、门禁与沙箱证明的完整说明
+docs/BENCHMARK-RESULTS.md  真实模型微基准结果与已知缺口（2026-12-27）
 DESIGN.md / PRODUCT.md     当前过程网 UI 的设计令牌与产品规范
 Makefile                   一键测试、演示、沙箱体检与差分演示
 ```

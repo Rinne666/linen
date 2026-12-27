@@ -1,0 +1,57 @@
+# Benchmark Results — 真实模型微基准（2026-12-27）
+
+口径：`agentloop` 单主干在提交 `1c4c0bc`（P0 文档/端口对齐）上，通过控制台同款 HTTP API 发起真实模型审计，模型 `kimi/k3.2-flash`（本机 magpie 网关 `http://127.0.0.1:3425/v1`，OpenAI 兼容后端，API key 仅内存/未落盘）。两个微基准目标来自 `examples/`，真值来自各自 `evaluator/truth.json`。
+
+## 结果总览
+
+| 目标 | 运行 | 状态 | 正例命中 | 安全负例误报 | 双门 confirmed | runtime_validated | Tokens | 墙钟 |
+|---|---|---|---|---|---|---|---|---|
+| `benchmark-file-boundaries` | `run_232049_8f391b` | `completed_with_residuals` | 1/1 (`file_001`) | 0/1 (`file_002`) | 1（+1 条同源重复 unverified） | 0 | 238,940（prompt 218,302 / completion 20,638） | 107.5s |
+| `benchmark-capabilities` | `run_232239_e5b20a` | `completed` | 4/4 (`case_001/003/005/007`) | 0/4 (`case_002/004/006/008`) | 4 | 0 | 600,593（prompt 519,147 / completion 81,446） | 313.6s |
+| **合计** | 2 runs | 1 completed + 1 with_residuals | **5/5** | **0/5** | 5 | **0** | **839,533** | ~421s |
+
+说明：微基准样本极小（5 正例 + 5 负例），只用来验证流水线在真实模型下能跑通并给出可核对数字，不代表统计意义的能力结论。`confirmed` 是双门静态结论，`runtime_validated` 是另一条轴。
+
+## 逐目标细节
+
+### benchmark-file-boundaries
+- 配置：`max_depth=2, max_agents=8, max_steps_lead=18, max_steps_subagent=12, timeout_seconds=600, max_runtime_verifications=2, max_tokens_total=1500000`。
+- 指标：8 agents（lead 1 / recon 1 / hunter 3 / verifier 2 / record_verifier 1）、14 facts、覆盖率 3/3（100%）、citation_rejections=1。
+- `file_001` confirmed 候选引用 `api.py:6-7` + `storage.py:4-6`（`load_document` 未做根目录/符号链接校验），命中真值行区间。
+- 残余：另有一条同源重复候选（同一 `load_document` 缺陷）通过初核 `supported` 但未完成终核，停在 `unverified_candidates`（raw `pending_record`），因此整体 `completed_with_residuals` / `stop_reason=lead_declared_residual_risk`。不是对 `file_002` 的误报。
+
+### benchmark-capabilities
+- 配置：`max_depth=3, max_agents=16, max_steps_lead=24, max_steps_subagent=14, timeout_seconds=900, max_runtime_verifications=4, max_tokens_total=3000000`。
+- 指标：16 agents（lead 1 / recon 1 / hunter 3 / verifier 4 / record_verifier 4 / critic 1 / reproducer 2）、27 facts、覆盖率 4/4（100%）、citation_rejections=3。
+- 四条 confirmed 与真值行区间精确对齐：
+  - `case_001` → `api.py:7-9`（CWE-862，缺归属/租户校验）
+  - `case_003` → `api.py:19-23`（CWE-863，仅比 `user_id` 漏 `tenant_id`）
+  - `case_005` → `api.py:33-37`（CWE-840/841，未校验服务端目录价）
+  - `case_007` → `api.py:51-55`（CWE-367，未持 `account.lock` 的 TOCTOU）
+- 四个安全负例 `case_002/004/006/008` 未被任何 confirmed 候选引用，也未产生误报候选。
+
+## 发现的问题（P1 实测）
+
+1. **`verify_runtime` 被非 Python 引用卡死（v1 可用性缺口）**：capabilities 的 2 个 `reproducer` 都确实调用了 `verify_runtime`，但都被前置校验直接拒绝（`budget_charged=false`，未开容器）：
+   `sandbox_input_invalid: 引用文件 'README.md' 不是 Python 文件；v1 trace 差分仅支持 Python 目标`。
+   真实模型审计的候选会同时引用 `README.md`/契约等文档来证明边界，而 `sandbox/verify.py` 要求候选**全部**引用都是 `.py`，导致有文档引用的 Python 目标完全无法进入动态验证。本次两轮 `runtime_validated=0`、`runtime_verifications.attempts_by_verdict={}`。失败是 fail-closed、没有伪造通过，但能力等于不可用。
+   建议修法（需拍板，因为改动已声明的红线口径）：把候选引用分两类——可执行代码引用（`.py`）与文档/契约引用（非 `.py`）；要求至少一条 `.py` 引用，trace 必须命中**每一条 `.py` 引用区间**，非代码引用继续走逐字核验但不参与 trace、不阻塞。对应修改 `docs/ARCHITECTURE.md` 第 1 条前置校验与红线措辞。
+2. **同源重复候选**：file-boundaries 出现两条几乎相同的候选（一条 confirmed、一条 `pending_record` 残留）。系统如实报 `completed_with_residuals`，但候选去重/合并仍缺（lead 可自行去重，当前未强制）。
+3. **可观测性小缺口**：预检失败（`sandbox_input_invalid`、`budget_charged=false`）没有计入报告的 `runtime_verifications` 指标，事后看指标像"从未尝试过"，只能翻事件流才知道 reproducer 调过工具。
+4. **无 `runtime_validated` 正例**：两个微基准都没有拿到动态验证通过样本；真实模型差分验证闭环（PoC 编写 → trace 命中 → 修复负对照）目前只有 `make test-docker` 的确定性用例覆盖，真实模型侧仍待验证。
+
+## 复现方式
+
+```bash
+# 1) 起控制台（真实模型运行要写进它的 .runs 才能在界面看到）
+cd /path/to/repo/agentloop
+env -u PYTHONPATH python3 -m agentloop serve --host 127.0.0.1 --port 8790
+
+# 2) POST /api/runs（openai 后端，model=kimi/k3.2-flash，省略 api_key 走本机 magpie）
+#    target_dir 指向 examples/benchmark-file-boundaries/target 或 examples/benchmark-capabilities/target
+#    config 如本文档逐目标配置；脚本可参考本轮 /tmp/p1_bench.py（一次性验证脚本，未入仓）
+
+# 3) 核对：GET /api/runs/{id}/report 的 findings 分桶与 citation 行号；对照 evaluator/truth.json
+```
+
+真实模型会话/发现页面截图验证（无头 Chrome，6 个页面均 0 console error）：`/tmp/p1-caps-{overview,session,findings,graph,report}.png`、`/tmp/p1-fileb-findings.png`。
