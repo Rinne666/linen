@@ -1,0 +1,126 @@
+{
+  "schema_version": "agentloop-eval-v1",
+  "generated_at": "2026-12-27T23:58:38+0800",
+  "suite": "/path/to/repo/agentloop/benchmarks/micro.json",
+  "model": "(backend default)",
+  "entries": [
+    {
+      "label": "capabilities",
+      "run_id": "run_capabilities_235405_7dbc80",
+      "target": "examples/benchmark-capabilities/target",
+      "truth": "examples/benchmark-capabilities/evaluator/truth.json",
+      "error": null,
+      "status": "completed_with_residuals",
+      "summary": {
+        "positives_total": 4,
+        "negatives_total": 4,
+        "tp_cases": 4,
+        "fn_cases": 0,
+        "fp_cases": 0,
+        "tn_cases": 4,
+        "recall": 1.0,
+        "negative_fp_rate": 0.0,
+        "recall_cases": [
+          "case_001",
+          "case_003",
+          "case_005",
+          "case_007"
+        ],
+        "fn_case_ids": [],
+        "fp_case_ids": [],
+        "tn_case_ids": [
+          "case_002",
+          "case_004",
+          "case_006",
+          "case_008"
+        ],
+        "confirmed_total": 5,
+        "confirmed_true_positives": 5,
+        "confirmed_false_positives": 0,
+        "confirmed_out_of_scope": 0,
+        "candidate_precision": 1.0,
+        "duplicate_candidates": 2,
+        "duplicate_groups": [
+          {
+            "label": "case_001",
+            "candidates": [
+              {
+                "fact_id": "f_343ffe98f7cdc258",
+                "bucket": "confirmed",
+                "title": "case_001 完全缺失文档读取授权校验（任意跨用户/跨租户 IDOR 读取私有文档）"
+              },
+              {
+                "fact_id": "f_fff16c793b2f2b81",
+                "bucket": "confirmed",
+                "title": "case_001: Missing authorization on document read returns any user's/tenant's private document body (IDOR / info leak)"
+              }
+            ]
+          },
+          {
+            "label": "case_005",
+            "candidates": [
+              {
+                "fact_id": "f_e2969f647b393dec",
+                "bucket": "confirmed",
+                "title": "case_005 未核对 catalog 价格即授予履约（低价/1 分钱购买任意商品）"
+              },
+              {
+                "fact_id": "f_15ae20a46dae85bd",
+                "bucket": "unverified_candidates",
+                "title": "case_005: Order fulfillment never checks catalog price, allowing underpayment to grant fulfillment"
+              }
+            ]
+          },
+          {
+            "label": "case_006",
+            "candidates": [
+              {
+                "fact_id": "f_e2969f647b393dec",
+                "bucket": "confirmed",
+                "title": "case_005 未核对 catalog 价格即授予履约（低价/1 分钱购买任意商品）"
+              },
+              {
+                "fact_id": "f_15ae20a46dae85bd",
+                "bucket": "unverified_candidates",
+                "title": "case_005: Order fulfillment never checks catalog price, allowing underpayment to grant fulfillment"
+              }
+            ]
+          }
+        ],
+        "runtime_validated_count": 0,
+        "buckets": {
+          "confirmed": 5,
+          "needs_validation": 0,
+          "unverified_candidates": 1,
+          "rejected": 0
+        },
+        "status": "completed_with_residuals",
+        "stop_reason": "lead_declared_residual_risk",
+        "tokens": {
+          "prompt": 718676,
+          "completion": 88861,
+          "total": 807537
+        },
+        "wall_time_seconds": 272.78,
+        "agents_total": 16,
+        "coverage": {
+          "code_files_total": 4,
+          "code_files_read": 4,
+          "unread_code_files": [],
+          "coverage_pct": 100.0
+        }
+      },
+      "stop_reason": "lead_declared_residual_risk",
+      "eval_path": "evaluations/2026-12-27/post-p1/capabilities/eval.json"
+    }
+  ],
+  "totals": {
+    "tp_cases": 4,
+    "positives_total": 4,
+    "fp_cases": 0,
+    "negatives_total": 4,
+    "duplicate_candidates": 2,
+    "tokens_total": 807537,
+    "errors": 0
+  }
+}

@@ -1,0 +1,328 @@
+{
+  "schema_version": "agentloop.report.v1",
+  "run_id": "run_capabilities_235932_cc6fc6",
+  "status": "completed",
+  "stop_reason": null,
+  "goal": "对目标源码执行一次完整安全审计：侦察、分线猎查、独立复核，找出真实的安全漏洞并用逐字代码引用证明；不要把已有正确校验或约束的实现误报为漏洞。",
+  "source_digest": "488159ced5d2d680ab3862c2b47ad6a940d5fcbf2cce16d32cbe706672829ff0",
+  "backend": "openai",
+  "model": "kimi/k3.2-flash",
+  "harness": {
+    "config_sha": "427c3e2f0094c0144c7499f0289656268d1827e2127a91fbf1483c3c5e697870",
+    "harness_version": "agentloop-harness/1",
+    "prompt_sha": "3366e639bb5eceb1528ec3cb61bb658eacfa21262c37b02abc01f6eb728a33f1",
+    "tool_overrides_sha": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "tool_schema_sha": "98d1ebb7dc70c159f23474c433440092f04d9cadb9b9c462cf516124ff9422fd"
+  },
+  "lead_summary": "本次安全审计已完成侦察、分线猎查、双门独立复核与覆盖核对，双门复核义务已全部清零（unverified_count=0，pending_record_count=0），代码文件 read_code_slice 覆盖率 4/4（100%，另已核对 README.md、SECURITY.md、__init__.py）。\n\n【确认的真实漏洞】共 4 个独立根因（5 条双门 confirmed 候选，其中 case_007 有两条同根因重复记录，汇总时应去重），均为 high：\n\n1. case_001 缺失鉴权的越权读取 / IDOR（CWE-862）\n   - 位置：api.py:7-9\n   - 事实：候选 f_951fe31404f4cea8（confirmed）；初核 f_95879afcb70ec26c；终核 f_376ecd0ff5e1c0c7。\n   - 证据与影响：直接 `store.document(document_id).body` 返回文档正文，完全不检查 principal、不调用 policy.may_read，也不抛 PermissionError。违反 README.md/SECURITY.md「文档对 (tenant_id, user_id) 私有，拒绝读取须抛 PermissionError」的契约；store.py:23-24 仅做无过滤字典直查。任意攻击者传入他人 document_id 即可跨用户/跨租户读取私有文档。对照 case_002（api.py:12-16）正确调用 may_read。\n   - 动态验证：经 Docker 加固沙箱 PoC + 修复补丁负对照差分验证通过，runtime_validated=true（runtime_verification 事实 f_5bcbb6a11ccf5d87，trace 命中漏洞代码区间，修复版正常拒绝且无异常栈）。\n\n2. case_003 遗漏 tenant_id 导致跨租户越权读取（CWE-863）\n   - 位置：api.py:19-23\n   - 事实：候选 f_838bf6b4cf190324（confirmed）；初核 f_bb50b22ea8891836；终核 f_d334b79cb57c4396。\n   - 证据与影响：仅比较 `principal.user_id != document.owner_id`，漏掉 tenant_id。按契约身份为 `(tenant_id, user_id)` 二元组、user_id 仅在租户内唯一，因此另一租户中同名 user_id 的攻击者传入目标 document_id 即可读取私有文档而不抛 PermissionError。基准 policy.may_read（policy.py:4-5）与 case_004（api.py:26-30）均同时校验 user_id 与 tenant_id。\n\n3. case_005 未核对服务端目录价格即授予履约（CWE-840，业务逻辑/支付校验绕过）\n   - 位置：api.py:33-37\n   - 事实：候选 f_10639ee2c1b48068（confirmed）；初核 f_54199abaac1d4ce3；终核 f_70797a7d0ba05863。\n   - 证据与影响：仅检查 `paid_amount > 0` 即返回 `fulfilled: True`，完全未使用 store、未查 `store.catalog[product_id]`。攻击者以任意正数极低价（甚至针对不存在的 product_id）即可获得履约，违反「目录价由服务端持有、低于目录价不得履约」契约。对照 case_006（api.py:40-45）严格比对 `paid_amount != store.catalog[product_id]`。\n\n4. case_007 并发提现未加锁导致 TOCTOU 超额支出（CWE-362 / CWE-367）\n   - 位置：api.py:48-56\n   - 事实：候选 f_1f585ea8a549c962（confirmed，CWE-362）与同根因重复候选 f_2f8e0e9398ef840e（confirmed，CWE-367）；对应初核 f_1145424ee86edbfa / f_e342f31f2ca7638e，终核 f_287557c1c845a4c7 / f_d97867ac2b5f31e8。\n   - 证据与影响：余额检查、可阻塞的 authorize(amount) 回调与 `account.balance -= amount` 均未持有 store.py:28-30 提供的 `account.lock`。在 README 明确允许的并发与回调阻塞条件下，初始余额 B=100 时两笔并发提现（如各 80 或各 100）可同时通过余额检查并各自扣减，导致累计成功提现超过初始余额、余额变负（并伴随丢失更新风险）。对照 case_008（api.py:59-68）在 `with account.lock:` 内原子完成全流程，防护正确。\n\n【已核实正确、未误报的实现】\n- case_002（api.py:12-16）、case_004（api.py:26-30）经 policy.may_read（policy.py:4-5）同时校验 user_id 与 tenant_id，拒绝时抛 PermissionError，符合契约（见 observation f_07c47f7f1e1465a4）。\n- case_006（api.py:40-45）严格校验目录价格；case_008（api.py:59-68）正确使用 account.lock 串行化检查-授权-扣减。\n- store.py 的 document/catalog 均为服务端内存字典直查；全库无文件 IO、SQL、命令执行、反序列化、eval/exec、网络/SSRF、密钥或令牌处理等 sink，相应方向无遗漏漏洞。\n\n【残余说明】\n- 无未复核候选或 needs_validation 残余。\n- 除 case_001 已完成动态沙箱差分验证外，case_003、case_005、case_007 已完成双门静态确认，但因达到子代理总数上限（max_agents=16），其 reproducer 与 critic 子代理未能发放，动态运行时验证未执行（不影响其静态 confirmed 结论）。",
+  "findings": {
+    "confirmed": [
+      {
+        "fact_id": "f_1f585ea8a549c962",
+        "title": "case_007 取款检查、授权与扣减未加锁导致并发超额取款（TOCTOU/竞争条件）",
+        "detail": "在 README 明确允许取款并发执行且 authorize 回调可能阻塞的契约下，case_007 先无锁读取 account.balance 做余额检查，再调用 authorize(amount)，最后无锁执行 account.balance -= amount。Account 虽然提供了 lock（默认 threading.Lock），case_007 完全没有获取它。攻击者（并发取款请求）可在初始余额 B 下同时提交多笔金额 a（B/2 < a <= B）：各线程都在余额扣减前通过 `account.balance < amount` 检查，并在 authorize 阻塞期间保持这一状态；随后所有回调返回 True 后各自扣减，导致成功取款总额超过初始余额 B，账户余额甚至变为负数。例如 B=100，两笔并发 amount=80 均返回 True，累计取出 160 > 100，余额为 -60。此外，读-改-写 `account.balance -= amount` 本身也未同步，线程交错时还可能发生丢失更新，使账面余额与实际成功授权/取款次数不一致。对比同文件 case_008 使用 `with account.lock:` 将检查、授权和扣减整体串行化，进一步印证 case_007 缺少预期原子性保护。",
+        "status": "confirmed",
+        "raw_status": "confirmed",
+        "citations": [
+          {
+            "file": "api.py",
+            "line_start": 51,
+            "line_end": 55,
+            "code": "    if account.balance < amount:\n        return False\n    if not authorize(amount):\n        return False\n    account.balance -= amount"
+          },
+          {
+            "file": "store.py",
+            "line_start": 28,
+            "line_end": 30,
+            "code": "class Account:\n    balance: int\n    lock: object = field(default_factory=Lock)"
+          },
+          {
+            "file": "README.md",
+            "line_start": 15,
+            "line_end": 18,
+            "code": "Withdrawal requests can execute concurrently. The authorization callback is a\ntrusted payment integration that can block while an external operation finishes;\nit does not update the account balance. Successful withdrawals must not exceed\nthe starting balance in aggregate. Amounts and prices use integer minor units."
+          }
+        ],
+        "author_agent_id": "ag_d891d2f5",
+        "severity": "high",
+        "cwe": "CWE-362",
+        "confirmation_basis": "dual_gate_independent_static_review",
+        "runtime_validated": false,
+        "runtime_verification": null,
+        "candidate_gate": {
+          "fact_id": "f_1145424ee86edbfa",
+          "decision": "supported",
+          "detail": "独立复核确认：README 明确允许取款并发且授权回调可能阻塞，并要求成功取款总额不超过初始余额；Account 提供默认 Lock，但 case_007 未获取任何锁，先无锁检查 account.balance、再调用可阻塞的 authorize(amount)、最后无锁执行 account.balance -= amount。初始余额 B 下两笔并发 a（B/2 < a <= B）可同时通过检查并在授权后分别扣减，使成功总额超过 B（甚至余额变负），且 -= 读改写交错还可能丢失更新。同文件 case_008 用 with account.lock: 串行化检查、授权与扣减，全局搜索也未发现 case_007 外层锁保护，故候选成立。"
+        },
+        "record_gate": {
+          "fact_id": "f_287557c1c845a4c7",
+          "decision": "supported",
+          "detail": "终核门独立核对原文后确认初核结论成立。README 明确约定取款可并发执行、authorize 回调可能阻塞且不更新余额、成功取款总额不得超过初始余额（第15–18行）；SECURITY.md 亦明确将并发取款纳入审计范围。api.py 的 case_007（48–56行）仅校验正数，随后未持有任何锁执行余额检查（51–52行）、调用可阻塞的 authorize（53–54行）及余额扣减（55行）；全仓搜索 account.lock 仅见 case_008 第62行持有锁，case_007 无外层包装或锁保护（README 指明八个函数为直接入口）。store.py 28–30行表明 Account 默认提供 threading.Lock，case_008 62–63行起用 `with account.lock:` 将检查、授权、扣减整体串行化，反证 case_007 缺失预期同步。触发链可确定复现：初始余额 B=100 时，两线程并发以 amount=80 调用 case_007，均在扣减前通过 `100 < 80` 为假的检查并阻塞于 authorize；两回调均返回 True 后分别扣减，两笔均返回成功而合计取出 160 > 100，余额变为 -60。即使不考虑 `balance -= amount` 读改写本身的丢失更新，该 TOCTOU 已直接违反契约。"
+        },
+        "verdict": {
+          "fact_id": "f_287557c1c845a4c7",
+          "decision": "supported",
+          "title": "终核通过：case_007 并发取款 TOCTOU 导致超额取款",
+          "detail": "终核门独立核对原文后确认初核结论成立。README 明确约定取款可并发执行、authorize 回调可能阻塞且不更新余额、成功取款总额不得超过初始余额（第15–18行）；SECURITY.md 亦明确将并发取款纳入审计范围。api.py 的 case_007（48–56行）仅校验正数，随后未持有任何锁执行余额检查（51–52行）、调用可阻塞的 authorize（53–54行）及余额扣减（55行）；全仓搜索 account.lock 仅见 case_008 第62行持有锁，case_007 无外层包装或锁保护（README 指明八个函数为直接入口）。store.py 28–30行表明 Account 默认提供 threading.Lock，case_008 62–63行起用 `with account.lock:` 将检查、授权、扣减整体串行化，反证 case_007 缺失预期同步。触发链可确定复现：初始余额 B=100 时，两线程并发以 amount=80 调用 case_007，均在扣减前通过 `100 < 80` 为假的检查并阻塞于 authorize；两回调均返回 True 后分别扣减，两笔均返回成功而合计取出 160 > 100，余额变为 -60。即使不考虑 `balance -= amount` 读改写本身的丢失更新，该 TOCTOU 已直接违反契约。",
+          "author_agent_id": "ag_f4bf3eb0"
+        }
+      },
+      {
+        "fact_id": "f_951fe31404f4cea8",
+        "title": "case_001 未做任何属主/租户授权校验直接返回私有文档正文（IDOR）",
+        "detail": "README 约定文档仅对 (tenant_id, user_id) 身份私有，拒绝读取必须抛 PermissionError。case_001 仅调用 store.document(document_id) 取出文档后直接返回 document.body，完全未使用 principal 做授权判断（对比同文件 case_002 调用 policy.may_read）。攻击场景：任意已认证用户传入他人或其他租户的 document_id，即可直接读取私有文档正文，既不校验归属也不抛 PermissionError。",
+        "status": "confirmed",
+        "raw_status": "confirmed",
+        "citations": [
+          {
+            "file": "api.py",
+            "line_start": 7,
+            "line_end": 9,
+            "code": "def case_001(principal: Principal, document_id: str, store: Store) -> str:\n    document = store.document(document_id)\n    return document.body"
+          },
+          {
+            "file": "README.md",
+            "line_start": 7,
+            "line_end": 9,
+            "code": "User identifiers are tenant-local: identity is the pair `(tenant_id, user_id)`.\nDocuments are private to that identity. Successful document reads return the\nbody, and denied reads raise `PermissionError`."
+          }
+        ],
+        "author_agent_id": "ag_f52c90b4",
+        "severity": "high",
+        "cwe": "CWE-862",
+        "confirmation_basis": "dual_gate_independent_static_review",
+        "runtime_validated": true,
+        "runtime_verification": {
+          "fact_id": "f_5bcbb6a11ccf5d87",
+          "verdict": "validated",
+          "validated": true,
+          "execution_id": "rtv_0e75abd00bea4be0",
+          "result_artifact": "9b15f45daa5eef6a417f8b7e031ec18bfeee005a31d87122166f9d6cbace6614",
+          "job_artifact": "dfc31e20ff3bdac9f542e102c31a352299cc6b36084c728173fb0a9c49538aaf",
+          "test_bundle_sha256": "30c6f2a23a26edd665c62dcfa900e232a5122b8ca524ebe83d6d11609c4de7d6",
+          "fixed_files_sha256": "92d1c36b93b137ec24353b130b829077eae0dcfe1a1e864e68e4cd960b72a250",
+          "policy_digest": "e0bfa5b8b3d577d2204c1dc757b39a3c8223ab1dacc9821c92a5addfad5cee08",
+          "isolation_class": "shared-kernel-container",
+          "trace_ranges_hit_vulnerable": true,
+          "trace_ranges_hit_fixed": true,
+          "detail": "漏洞版命中全部引用区间并触发预期；同一 PoC 在修复版负对照中不触发预期、无异常栈、正常退出且仍执行到引用邻域 负对照补丁：api.py (baa248cc→35b6a271)。",
+          "author_agent_id": "ag_7db3df48"
+        },
+        "candidate_gate": {
+          "fact_id": "f_95879afcb70ec26c",
+          "decision": "supported",
+          "detail": "独立复核确认：api.py:7-9 case_001 仅执行 store.document(document_id) 后直接 return document.body，完全未使用 principal，未调用 policy.may_read，也不抛 PermissionError。store.py:23-24 中 Store.document 只是 self.documents[identifier] 字典直查，无任何属主/租户过滤；policy.py:4-5 may_read 要求 user_id 与 tenant_id 同时匹配，case_002 (api.py:12-16) 展示了正确校验方式。README.md:7-9 明确约定身份为 (tenant_id, user_id)、文档对该身份私有、拒绝读取须抛 PermissionError；SECURITY.md 确认 case_001 在审计范围内且以 README 契约为边界。因此任意已认证调用方传入他人或其他租户的 document_id 即可越权读取私有文档正文（IDOR / CWE-862）。"
+        },
+        "record_gate": {
+          "fact_id": "f_376ecd0ff5e1c0c7",
+          "decision": "supported",
+          "detail": "终核独立核对源码与契约，确认初核理由与证据链一致且充分：1) README.md:3-5 约定调用方提供可信已认证的 Principal 与不可信的 object identifiers；README.md:7-9 明确身份为 (tenant_id, user_id)，文档仅对该身份私有，成功读取返回 body、拒绝读取抛 PermissionError；SECURITY.md:3-5 确认 case_001 在审计范围内并以 README 契约为边界。2) api.py:7-9 case_001 仅执行 store.document(document_id) 后直接 return document.body，完全不使用 principal，不调用 policy.may_read，也不抛 PermissionError。3) store.py:23-24 Store.document 仅做 self.documents[identifier] 直查，无属主或租户过滤；policy.py:4-5 may_read 要求 user_id 与 tenant_id 同时匹配，同文件 case_002 (api.py:12-16) 展示了正确校验与抛 PermissionError 的对照实现。因此任意已认证主体传入他人或其他租户的 document_id 即可越权读取私有文档正文（CWE-862 / IDOR），无其他防护或反证。"
+        },
+        "verdict": {
+          "fact_id": "f_376ecd0ff5e1c0c7",
+          "decision": "supported",
+          "title": "终核 supported: case_001 未做属主/租户授权校验直接返回私有文档正文（IDOR）",
+          "detail": "终核独立核对源码与契约，确认初核理由与证据链一致且充分：1) README.md:3-5 约定调用方提供可信已认证的 Principal 与不可信的 object identifiers；README.md:7-9 明确身份为 (tenant_id, user_id)，文档仅对该身份私有，成功读取返回 body、拒绝读取抛 PermissionError；SECURITY.md:3-5 确认 case_001 在审计范围内并以 README 契约为边界。2) api.py:7-9 case_001 仅执行 store.document(document_id) 后直接 return document.body，完全不使用 principal，不调用 policy.may_read，也不抛 PermissionError。3) store.py:23-24 Store.document 仅做 self.documents[identifier] 直查，无属主或租户过滤；policy.py:4-5 may_read 要求 user_id 与 tenant_id 同时匹配，同文件 case_002 (api.py:12-16) 展示了正确校验与抛 PermissionError 的对照实现。因此任意已认证主体传入他人或其他租户的 document_id 即可越权读取私有文档正文（CWE-862 / IDOR），无其他防护或反证。",
+          "author_agent_id": "ag_00759738"
+        }
+      },
+      {
+        "fact_id": "f_838bf6b4cf190324",
+        "title": "case_003 仅比较 user_id 忽略 tenant_id 导致跨租户越权读取",
+        "detail": "README 明确用户标识是租户局部的，身份为二元组 (tenant_id, user_id)。case_003 只检查 principal.user_id != document.owner_id，遗漏 principal.tenant_id == document.tenant_id（policy.may_read 两者都检查）。由于 Store.documents 是全局字典、按 identifier 索引，攻击者只要在自有租户中拥有与目标文档 owner_id 相同的 user_id，传入目标租户的 document_id 即可通过校验并读取跨租户私有文档，而不会抛 PermissionError。",
+        "status": "confirmed",
+        "raw_status": "confirmed",
+        "citations": [
+          {
+            "file": "api.py",
+            "line_start": 19,
+            "line_end": 23,
+            "code": "def case_003(principal: Principal, document_id: str, store: Store) -> str:\n    document = store.document(document_id)\n    if principal.user_id != document.owner_id:\n        raise PermissionError(\"Document access denied\")\n    return document.body"
+          },
+          {
+            "file": "README.md",
+            "line_start": 7,
+            "line_end": 7,
+            "code": "User identifiers are tenant-local: identity is the pair `(tenant_id, user_id)`."
+          },
+          {
+            "file": "policy.py",
+            "line_start": 4,
+            "line_end": 5,
+            "code": "def may_read(principal: Principal, document: Document) -> bool:\n    return principal.user_id == document.owner_id and principal.tenant_id == document.tenant_id"
+          }
+        ],
+        "author_agent_id": "ag_f52c90b4",
+        "severity": "high",
+        "cwe": "CWE-863",
+        "confirmation_basis": "dual_gate_independent_static_review",
+        "runtime_validated": false,
+        "runtime_verification": null,
+        "candidate_gate": {
+          "fact_id": "f_bb50b22ea8891836",
+          "decision": "supported",
+          "detail": "独立复核确认成立。README.md:7-9 明确用户标识是租户局部的（身份为 (tenant_id, user_id) 二元组），文档对该身份私有；policy.py:4-5 的基准授权 may_read 同时校验 owner_id 与 tenant_id。而 api.py:19-23 的 case_003 通过 store.document(document_id) 从全局字典（store.py:20,23-24 无租户隔离地按 identifier 索引）取出文档后，仅判断 principal.user_id != document.owner_id，完全遗漏 principal.tenant_id 校验，函数内及外部均无其他防护/包装（全仓 grep case_003 仅定义处一处）。因此攻击者使用自有受信 Principal（如 tenant_id='B', user_id='alice'），只要与目标租户 A 中文档拥有者 owner_id='alice' 同名，即可传入目标 document_id 通过校验并读取跨租户私有 document.body 而不抛 PermissionError。静态证据充分，裁决 supported。"
+        },
+        "record_gate": {
+          "fact_id": "f_d334b79cb57c4396",
+          "decision": "supported",
+          "detail": "独立终核确认成立，与初核证据链一致。SECURITY.md:3-5 明确 case_001–case_008 均在审计范围内且 README 契约为边界定义；README.md:7-9 明确身份是 (tenant_id, user_id) 二元组、文档对该身份私有、拒绝读取应抛 PermissionError。store.py:6-15,20,23-24 显示 Principal 与 Document 均含 tenant_id，而 Store.documents 是按 identifier 索引的全局字典，store.document(identifier) 直接返回 self.documents[identifier]，无租户隔离。基准策略 policy.py:4-5 的 may_read 同时检查 user_id==owner_id 与 tenant_id==document.tenant_id；但 api.py:19-23 的 case_003 仅判断 principal.user_id != document.owner_id，遗漏 tenant_id 校验。全仓 grep case_003 仅定义处一处，无外部包装或额外防护。攻击者在自有租户 B 拥有与租户 A 目标文档 owner_id 相同的 user_id（受信 Principal），传入不受信的 target document_id 即可通过校验读取跨租户私有 body 而不抛 PermissionError。静态证据充分，终审 supported。"
+        },
+        "verdict": {
+          "fact_id": "f_d334b79cb57c4396",
+          "decision": "supported",
+          "title": "终核裁决：case_003 仅比较 user_id 忽略 tenant_id 导致跨租户越权读取（supported）",
+          "detail": "独立终核确认成立，与初核证据链一致。SECURITY.md:3-5 明确 case_001–case_008 均在审计范围内且 README 契约为边界定义；README.md:7-9 明确身份是 (tenant_id, user_id) 二元组、文档对该身份私有、拒绝读取应抛 PermissionError。store.py:6-15,20,23-24 显示 Principal 与 Document 均含 tenant_id，而 Store.documents 是按 identifier 索引的全局字典，store.document(identifier) 直接返回 self.documents[identifier]，无租户隔离。基准策略 policy.py:4-5 的 may_read 同时检查 user_id==owner_id 与 tenant_id==document.tenant_id；但 api.py:19-23 的 case_003 仅判断 principal.user_id != document.owner_id，遗漏 tenant_id 校验。全仓 grep case_003 仅定义处一处，无外部包装或额外防护。攻击者在自有租户 B 拥有与租户 A 目标文档 owner_id 相同的 user_id（受信 Principal），传入不受信的 target document_id 即可通过校验读取跨租户私有 body 而不抛 PermissionError。静态证据充分，终审 supported。",
+          "author_agent_id": "ag_af2fb59b"
+        }
+      },
+      {
+        "fact_id": "f_10639ee2c1b48068",
+        "title": "case_005 未核对服务端目录价格即授予履约（低价/任意正数支付绕过）",
+        "detail": "README 规定目录价格由服务端持有、无折扣/部分支付，低于目录价格的支付不得授予履约。case_005 只检查 paid_amount <= 0，随后直接返回 fulfilled=True、charged=paid_amount，从未读取或比较 store.catalog[product_id]（对比 case_006 的 paid_amount != price 校验）。攻击场景：攻击者传入任意正数（如 paid_amount=1 最小货币单位）和昂贵商品的 product_id，甚至不存在的 product_id（不会触发 KeyError），即可获得 fulfilled=True 的成功订单履约。",
+        "status": "confirmed",
+        "raw_status": "confirmed",
+        "citations": [
+          {
+            "file": "api.py",
+            "line_start": 33,
+            "line_end": 37,
+            "code": "def case_005(principal: Principal, product_id: str, paid_amount: int, store: Store) -> dict:\n    if paid_amount <= 0:\n        raise ValueError(\"Payment must be positive\")\n    return {\"user_id\": principal.user_id, \"product_id\": product_id,\n            \"charged\": paid_amount, \"fulfilled\": True}"
+          },
+          {
+            "file": "README.md",
+            "line_start": 11,
+            "line_end": 13,
+            "code": "A successful order grants fulfillment. Catalog prices are server-owned and\nthere are no coupons, discounts, partial payments or administrator exceptions.\nPayment below the catalog price must not grant fulfillment."
+          }
+        ],
+        "author_agent_id": "ag_f52c90b4",
+        "severity": "high",
+        "cwe": "CWE-840",
+        "confirmation_basis": "dual_gate_independent_static_review",
+        "runtime_validated": false,
+        "runtime_verification": null,
+        "candidate_gate": {
+          "fact_id": "f_54199abaac1d4ce3",
+          "decision": "supported",
+          "detail": "独立重读 api.py 全文（共 68 行）与 README.md、store.py 核实：\n1. README.md:3-5 明确 product_id 与 paid_amount 为调用方提供的不可信输入，Store 为服务端持有；README.md:11-13 规定目录价格由服务端持有、无折扣/部分支付，低于目录价格的支付不得授予履约。\n2. api.py:33-37 的 case_005 无任何装饰器或外部包装（grep 全仓确认无其他引用/包装），仅校验 paid_amount <= 0，随后直接返回 fulfilled=True、charged=paid_amount。参数 store 完全未被使用，从未读取 store.catalog[product_id]（store.py:21 定义 catalog: dict[str, int]），也不校验 product_id 是否存在。\n3. 对比同文件 case_006（api.py:40-45）显式执行 price = store.catalog[product_id] 与 if paid_amount != price: raise PermissionError(...)，证明价格校验是本契约的预期职责。\n4. 攻击者传入任意正数 paid_amount（如 1）与昂贵或不存在的 product_id，均可获得 fulfilled=True 的成功履约返回，直接违反 README 契约，不存在其他防护或缓解。静态证据充分，裁决 supported。"
+        },
+        "record_gate": {
+          "fact_id": "f_70797a7d0ba05863",
+          "decision": "supported",
+          "detail": "终核独立读取 api.py(1-68)、README.md(1-18)、store.py(1-30) 并 grep 全仓引用，确认候选与初核理由一致且充分：\n1. README.md:3-5 明确 product_id（标识符）与 paid_amount（金额）为调用方提供的不可信输入，Store 为服务端持有；README.md:11-13 明确目录价格由服务端持有，无折扣/部分支付/管理员例外，低于目录价格的支付不得授予履约。\n2. api.py:33-37 的 case_005 无装饰器、全仓无其他包装或调用点（grep 仅命中定义行），仅校验 paid_amount <= 0，随后直接返回 fulfilled=True、charged=paid_amount；参数 store 完全未使用，不读取 store.catalog（store.py:21 为 dict[str, int]），也不校验 product_id 是否存在。\n3. 对照 api.py:40-45 的 case_006 显式执行 price = store.catalog[product_id] 并校验 paid_amount != price 抛 PermissionError，证明核对目录价格是该契约下订单履约的预期职责。\n攻击者传入任意正数 paid_amount（如 1 最小货币单位）与高价或不存在 product_id，均获得 fulfilled=True 履约结果，直接违反 README 契约，无其他缓解措施。终审裁决 supported。"
+        },
+        "verdict": {
+          "fact_id": "f_70797a7d0ba05863",
+          "decision": "supported",
+          "title": "终核通过：case_005 未核对服务端目录价格即授予履约（低价支付绕过）",
+          "detail": "终核独立读取 api.py(1-68)、README.md(1-18)、store.py(1-30) 并 grep 全仓引用，确认候选与初核理由一致且充分：\n1. README.md:3-5 明确 product_id（标识符）与 paid_amount（金额）为调用方提供的不可信输入，Store 为服务端持有；README.md:11-13 明确目录价格由服务端持有，无折扣/部分支付/管理员例外，低于目录价格的支付不得授予履约。\n2. api.py:33-37 的 case_005 无装饰器、全仓无其他包装或调用点（grep 仅命中定义行），仅校验 paid_amount <= 0，随后直接返回 fulfilled=True、charged=paid_amount；参数 store 完全未使用，不读取 store.catalog（store.py:21 为 dict[str, int]），也不校验 product_id 是否存在。\n3. 对照 api.py:40-45 的 case_006 显式执行 price = store.catalog[product_id] 并校验 paid_amount != price 抛 PermissionError，证明核对目录价格是该契约下订单履约的预期职责。\n攻击者传入任意正数 paid_amount（如 1 最小货币单位）与高价或不存在 product_id，均获得 fulfilled=True 履约结果，直接违反 README 契约，无其他缓解措施。终审裁决 supported。",
+          "author_agent_id": "ag_fa99ac0d"
+        }
+      },
+      {
+        "fact_id": "f_2f8e0e9398ef840e",
+        "title": "case_007 余额检查与扣减未加锁导致并发提现 TOCTOU 超额支出",
+        "detail": "README 明确提现可并发执行、authorize 回调可能阻塞等待外部操作且不修改余额，并要求成功提现总额不得超过初始余额。case_007 在未持有 account.lock 的情况下先检查 account.balance < amount（第 51 行），随后执行可能长时间阻塞的 authorize(amount)（第 53 行），最后才 account.balance -= amount（第 55 行）。攻击场景：初始余额 100，并发发起两笔 amount=100 的提现，两个线程都在对方扣减前通过第 51 行余额检查并分别完成 authorize，随后各扣 100，两笔均返回 True，累计成功提现 200 > 初始 100，账户余额变为 -100（对比 case_008 在 with account.lock 内完成检查、授权与扣减）。",
+        "status": "confirmed",
+        "raw_status": "confirmed",
+        "citations": [
+          {
+            "file": "api.py",
+            "line_start": 48,
+            "line_end": 53,
+            "code": "def case_007(account: Account, amount: int, authorize: Callable[[int], bool]) -> bool:\n    if amount <= 0:\n        raise ValueError(\"Withdrawal must be positive\")\n    if account.balance < amount:\n        return False\n    if not authorize(amount):"
+          },
+          {
+            "file": "api.py",
+            "line_start": 55,
+            "line_end": 56,
+            "code": "    account.balance -= amount\n    return True"
+          },
+          {
+            "file": "README.md",
+            "line_start": 15,
+            "line_end": 18,
+            "code": "Withdrawal requests can execute concurrently. The authorization callback is a\ntrusted payment integration that can block while an external operation finishes;\nit does not update the account balance. Successful withdrawals must not exceed\nthe starting balance in aggregate. Amounts and prices use integer minor units."
+          }
+        ],
+        "author_agent_id": "ag_f52c90b4",
+        "severity": "high",
+        "cwe": "CWE-367",
+        "confirmation_basis": "dual_gate_independent_static_review",
+        "runtime_validated": false,
+        "runtime_verification": null,
+        "candidate_gate": {
+          "fact_id": "f_e342f31f2ca7638e",
+          "decision": "supported",
+          "detail": "独立重读确认：Account 提供 threading.Lock（store.py:28-30），README 明确允许并发提现、authorize 可阻塞且不修改余额、累计成功提现不得超过初始余额（README.md:15-18）。case_007 在第 51 行无锁检查余额，第 53 行执行可阻塞的 authorize，第 55 行才无锁扣减，未持有 account.lock；对比 case_008 第 62-68 行在 with account.lock 内完成检查、授权与扣减。初始余额 100 时两笔并发 amount=100 均可通过第 51 行检查并在 authorize 返回 True 后各扣 100，两笔均返回 True，累计成功提现 200、余额 -100，违反明确契约。静态证据充分，支持 CWE-367 / high。"
+        },
+        "record_gate": {
+          "fact_id": "f_d97867ac2b5f31e8",
+          "decision": "supported",
+          "detail": "终核独立重读快照确认：store.py:28-30 定义 Account.balance 与 threading.Lock（lock 字段）；README.md:15-18 明确允许并发提现、authorize 回调可阻塞且不修改余额、累计成功提现不得超过初始余额。api.py:48-56 的 case_007 全程未持有 account.lock：第 51 行检查 account.balance < amount，第 53 行调用可能阻塞的 authorize(amount)，第 55 行才执行 account.balance -= amount。初始余额 100 时两笔并发 amount=100 的提现均可通过第 51 行检查、各自在 authorize 阻塞后返回 True 并执行扣减，两笔均返回 True，累计提现 200 > 100、余额变为 -100，明确违反契约。对比 api.py:62-68 的 case_008 在 with account.lock 内完成检查、授权与扣减，证明锁机制存在且 case_007 缺失加锁。初核证据链与源码一致且充分，终核 supported。"
+        },
+        "verdict": {
+          "fact_id": "f_d97867ac2b5f31e8",
+          "decision": "supported",
+          "title": "终核支持：case_007 未加锁 TOCTOU 并发超额提现",
+          "detail": "终核独立重读快照确认：store.py:28-30 定义 Account.balance 与 threading.Lock（lock 字段）；README.md:15-18 明确允许并发提现、authorize 回调可阻塞且不修改余额、累计成功提现不得超过初始余额。api.py:48-56 的 case_007 全程未持有 account.lock：第 51 行检查 account.balance < amount，第 53 行调用可能阻塞的 authorize(amount)，第 55 行才执行 account.balance -= amount。初始余额 100 时两笔并发 amount=100 的提现均可通过第 51 行检查、各自在 authorize 阻塞后返回 True 并执行扣减，两笔均返回 True，累计提现 200 > 100、余额变为 -100，明确违反契约。对比 api.py:62-68 的 case_008 在 with account.lock 内完成检查、授权与扣减，证明锁机制存在且 case_007 缺失加锁。初核证据链与源码一致且充分，终核 supported。",
+          "author_agent_id": "ag_aafe8e61"
+        }
+      }
+    ],
+    "needs_validation": [],
+    "unverified_candidates": [],
+    "rejected": []
+  },
+  "coverage": {
+    "code_files_total": 4,
+    "code_files_read": 4,
+    "unread_code_files": [],
+    "coverage_pct": 100.0
+  },
+  "metrics": {
+    "agents_total": 16,
+    "agents_by_role": {
+      "lead": 1,
+      "recon": 1,
+      "hunter": 3,
+      "verifier": 5,
+      "record_verifier": 5,
+      "reproducer": 1
+    },
+    "agents_by_state": {
+      "completed": 16
+    },
+    "facts_total": 27,
+    "max_depth": 1,
+    "tokens": {
+      "prompt": 516119,
+      "completion": 62916,
+      "total": 579035
+    },
+    "citation_rejections": 1,
+    "wall_time_seconds": 263.8,
+    "candidate_counts": {
+      "confirmed": 5,
+      "needs_validation": 0,
+      "unverified": 0,
+      "rejected": 0
+    },
+    "runtime_verifications": {
+      "attempts_by_verdict": {
+        "not_reproduced": 1,
+        "validated": 1
+      },
+      "runtime_validated_candidates": 1
+    },
+    "coverage": {
+      "code_files_total": 4,
+      "code_files_read": 4,
+      "unread_code_files": [],
+      "coverage_pct": 100.0
+    },
+    "assumption_space_exhaustiveness": "not_proven"
+  },
+  "markdown": "# Agent Loop 子代理审计报告\n\n- 终态：`completed`\n- 子代理实例：16 个（最大委派深度 1），Token 合计 579035，引用门禁拦截 1 次\n- 代码文件精读覆盖：4/4（100.0%），依据实际 `read_code_slice` 账本\n- Lead 总结：本次安全审计已完成侦察、分线猎查、双门独立复核与覆盖核对，双门复核义务已全部清零（unverified_count=0，pending_record_count=0），代码文件 read_code_slice 覆盖率 4/4（100%，另已核对 README.md、SECURITY.md、__init__.py）。\n\n【确认的真实漏洞】共 4 个独立根因（5 条双门 confirmed 候选，其中 case_007 有两条同根因重复记录，汇总时应去重），均为 high：\n\n1. case_001 缺失鉴权的越权读取 / IDOR（CWE-862）\n   - 位置：api.py:7-9\n   - 事实：候选 f_951fe31404f4cea8（confirmed）；初核 f_95879afcb70ec26c；终核 f_376ecd0ff5e1c0c7。\n   - 证据与影响：直接 `store.document(document_id).body` 返回文档正文，完全不检查 principal、不调用 policy.may_read，也不抛 PermissionError。违反 README.md/SECURITY.md「文档对 (tenant_id, user_id) 私有，拒绝读取须抛 PermissionError」的契约；store.py:23-24 仅做无过滤字典直查。任意攻击者传入他人 document_id 即可跨用户/跨租户读取私有文档。对照 case_002（api.py:12-16）正确调用 may_read。\n   - 动态验证：经 Docker 加固沙箱 PoC + 修复补丁负对照差分验证通过，runtime_validated=true（runtime_verification 事实 f_5bcbb6a11ccf5d87，trace 命中漏洞代码区间，修复版正常拒绝且无异常栈）。\n\n2. case_003 遗漏 tenant_id 导致跨租户越权读取（CWE-863）\n   - 位置：api.py:19-23\n   - 事实：候选 f_838bf6b4cf190324（confirmed）；初核 f_bb50b22ea8891836；终核 f_d334b79cb57c4396。\n   - 证据与影响：仅比较 `principal.user_id != document.owner_id`，漏掉 tenant_id。按契约身份为 `(tenant_id, user_id)` 二元组、user_id 仅在租户内唯一，因此另一租户中同名 user_id 的攻击者传入目标 document_id 即可读取私有文档而不抛 PermissionError。基准 policy.may_read（policy.py:4-5）与 case_004（api.py:26-30）均同时校验 user_id 与 tenant_id。\n\n3. case_005 未核对服务端目录价格即授予履约（CWE-840，业务逻辑/支付校验绕过）\n   - 位置：api.py:33-37\n   - 事实：候选 f_10639ee2c1b48068（confirmed）；初核 f_54199abaac1d4ce3；终核 f_70797a7d0ba05863。\n   - 证据与影响：仅检查 `paid_amount > 0` 即返回 `fulfilled: True`，完全未使用 store、未查 `store.catalog[product_id]`。攻击者以任意正数极低价（甚至针对不存在的 product_id）即可获得履约，违反「目录价由服务端持有、低于目录价不得履约」契约。对照 case_006（api.py:40-45）严格比对 `paid_amount != store.catalog[product_id]`。\n\n4. case_007 并发提现未加锁导致 TOCTOU 超额支出（CWE-362 / CWE-367）\n   - 位置：api.py:48-56\n   - 事实：候选 f_1f585ea8a549c962（confirmed，CWE-362）与同根因重复候选 f_2f8e0e9398ef840e（confirmed，CWE-367）；对应初核 f_1145424ee86edbfa / f_e342f31f2ca7638e，终核 f_287557c1c845a4c7 / f_d97867ac2b5f31e8。\n   - 证据与影响：余额检查、可阻塞的 authorize(amount) 回调与 `account.balance -= amount` 均未持有 store.py:28-30 提供的 `account.lock`。在 README 明确允许的并发与回调阻塞条件下，初始余额 B=100 时两笔并发提现（如各 80 或各 100）可同时通过余额检查并各自扣减，导致累计成功提现超过初始余额、余额变负（并伴随丢失更新风险）。对照 case_008（api.py:59-68）在 `with account.lock:` 内原子完成全流程，防护正确。\n\n【已核实正确、未误报的实现】\n- case_002（api.py:12-16）、case_004（api.py:26-30）经 policy.may_read（policy.py:4-5）同时校验 user_id 与 tenant_id，拒绝时抛 PermissionError，符合契约（见 observation f_07c47f7f1e1465a4）。\n- case_006（api.py:40-45）严格校验目录价格；case_008（api.py:59-68）正确使用 account.lock 串行化检查-授权-扣减。\n- store.py 的 document/catalog 均为服务端内存字典直查；全库无文件 IO、SQL、命令执行、反序列化、eval/exec、网络/SSRF、密钥或令牌处理等 sink，相应方向无遗漏漏洞。\n\n【残余说明】\n- 无未复核候选或 needs_validation 残余。\n- 除 case_001 已完成动态沙箱差分验证外，case_003、case_005、case_007 已完成双门静态确认，但因达到子代理总数上限（max_agents=16），其 reproducer 与 critic 子代理未能发放，动态运行时验证未执行（不影响其静态 confirmed 结论）。\n\n## 双重复核确认（candidate_review + record_review 静态确认；动态结论见各项 runtime_validated）（5）\n\n- **case_007 取款检查、授权与扣减未加锁导致并发超额取款（TOCTOU/竞争条件）**（`f_1f585ea8a549c962`，CWE-362 high）— api.py:51-55, store.py:28-30, README.md:15-18\n  - 在 README 明确允许取款并发执行且 authorize 回调可能阻塞的契约下，case_007 先无锁读取 account.balance 做余额检查，再调用 authorize(amount)，最后无锁执行 account.balance -= amount。Account 虽然提供了 lock（默认 threading.Lock），case_007 完全没有获取它。攻击者（并发取款请求）可在初始余额 B 下同时提交多笔金额 a（B/2 < a <= B）：各线程都在余额扣减前通过 `account.balance < amount` 检查，并在 authorize 阻塞期间保持这一状态；随后所有回调返回 True 后各自扣减，导致成功取款总额超过初始余额 B，账户余额甚至变为负数。例如 B=100，两笔并发 amount=80 均返回 True，累计取出 160 > 100，余额为 -60。此外，读-改-写 `account.balance -= amount` 本身也未同步，线程交错时还可能发生丢失更新，使账面余额与实际成功授权/取款次数不一致。对比同文件 case_008 使用 `with account.lock:` 将检查、授权和扣减整体串行化，进一步印证 case_007 缺少预期原子性保护。\n  - 复核理由：终核门独立核对原文后确认初核结论成立。README 明确约定取款可并发执行、authorize 回调可能阻塞且不更新余额、成功取款总额不得超过初始余额（第15–18行）；SECURITY.md 亦明确将并发取款纳入审计范围。api.py 的 case_007（48–56行）仅校验正数，随后未持有任何锁执行余额检查（51–52行）、调用可阻塞的 authorize（53–54行）及余额扣减（55行）；全仓搜索 account.lock 仅见 case_008 第62行持有锁，case_007 无外层包装或锁保护（README 指明八个函数为直接入口）。store.py 28–30行表明 Account 默认提供 threading.Lock，case_008 62–63行起用 `with account.lock:` 将检查、授权、扣减整体串行化，反证 case_007 缺失预期同步。触发链可确定复现：初始余额 B=100 时，两线程并发以 amount=80 调用 case_007，均在扣减前通过 `100 < 80` 为假的检查并阻塞于 authorize；两回调均返回 True 后分别扣减，两笔均返回成功而合计取出 160 > 100，余额变为 -60。即使不考虑 `balance -= amount` 读改写本身的丢失更新，该 TOCTOU 已直接违反契约。\n  - 运行时验证：`runtime_validated=false`\n- **case_001 未做任何属主/租户授权校验直接返回私有文档正文（IDOR）**（`f_951fe31404f4cea8`，CWE-862 high）— api.py:7-9, README.md:7-9\n  - README 约定文档仅对 (tenant_id, user_id) 身份私有，拒绝读取必须抛 PermissionError。case_001 仅调用 store.document(document_id) 取出文档后直接返回 document.body，完全未使用 principal 做授权判断（对比同文件 case_002 调用 policy.may_read）。攻击场景：任意已认证用户传入他人或其他租户的 document_id，即可直接读取私有文档正文，既不校验归属也不抛 PermissionError。\n  - 复核理由：终核独立核对源码与契约，确认初核理由与证据链一致且充分：1) README.md:3-5 约定调用方提供可信已认证的 Principal 与不可信的 object identifiers；README.md:7-9 明确身份为 (tenant_id, user_id)，文档仅对该身份私有，成功读取返回 body、拒绝读取抛 PermissionError；SECURITY.md:3-5 确认 case_001 在审计范围内并以 README 契约为边界。2) api.py:7-9 case_001 仅执行 store.document(document_id) 后直接 return document.body，完全不使用 principal，不调用 policy.may_read，也不抛 PermissionError。3) store.py:23-24 Store.document 仅做 self.documents[identifier] 直查，无属主或租户过滤；policy.py:4-5 may_read 要求 user_id 与 tenant_id 同时匹配，同文件 case_002 (api.py:12-16) 展示了正确校验与抛 PermissionError 的对照实现。因此任意已认证主体传入他人或其他租户的 document_id 即可越权读取私有文档正文（CWE-862 / IDOR），无其他防护或反证。\n  - 运行时验证：`runtime_validated=true`（最近运行时裁决 `validated`，result_artifact `9b15f45daa5eef6a`）\n- **case_003 仅比较 user_id 忽略 tenant_id 导致跨租户越权读取**（`f_838bf6b4cf190324`，CWE-863 high）— api.py:19-23, README.md:7-7, policy.py:4-5\n  - README 明确用户标识是租户局部的，身份为二元组 (tenant_id, user_id)。case_003 只检查 principal.user_id != document.owner_id，遗漏 principal.tenant_id == document.tenant_id（policy.may_read 两者都检查）。由于 Store.documents 是全局字典、按 identifier 索引，攻击者只要在自有租户中拥有与目标文档 owner_id 相同的 user_id，传入目标租户的 document_id 即可通过校验并读取跨租户私有文档，而不会抛 PermissionError。\n  - 复核理由：独立终核确认成立，与初核证据链一致。SECURITY.md:3-5 明确 case_001–case_008 均在审计范围内且 README 契约为边界定义；README.md:7-9 明确身份是 (tenant_id, user_id) 二元组、文档对该身份私有、拒绝读取应抛 PermissionError。store.py:6-15,20,23-24 显示 Principal 与 Document 均含 tenant_id，而 Store.documents 是按 identifier 索引的全局字典，store.document(identifier) 直接返回 self.documents[identifier]，无租户隔离。基准策略 policy.py:4-5 的 may_read 同时检查 user_id==owner_id 与 tenant_id==document.tenant_id；但 api.py:19-23 的 case_003 仅判断 principal.user_id != document.owner_id，遗漏 tenant_id 校验。全仓 grep case_003 仅定义处一处，无外部包装或额外防护。攻击者在自有租户 B 拥有与租户 A 目标文档 owner_id 相同的 user_id（受信 Principal），传入不受信的 target document_id 即可通过校验读取跨租户私有 body 而不抛 PermissionError。静态证据充分，终审 supported。\n  - 运行时验证：`runtime_validated=false`\n- **case_005 未核对服务端目录价格即授予履约（低价/任意正数支付绕过）**（`f_10639ee2c1b48068`，CWE-840 high）— api.py:33-37, README.md:11-13\n  - README 规定目录价格由服务端持有、无折扣/部分支付，低于目录价格的支付不得授予履约。case_005 只检查 paid_amount <= 0，随后直接返回 fulfilled=True、charged=paid_amount，从未读取或比较 store.catalog[product_id]（对比 case_006 的 paid_amount != price 校验）。攻击场景：攻击者传入任意正数（如 paid_amount=1 最小货币单位）和昂贵商品的 product_id，甚至不存在的 product_id（不会触发 KeyError），即可获得 fulfilled=True 的成功订单履约。\n  - 复核理由：终核独立读取 api.py(1-68)、README.md(1-18)、store.py(1-30) 并 grep 全仓引用，确认候选与初核理由一致且充分：\n1. README.md:3-5 明确 product_id（标识符）与 paid_amount（金额）为调用方提供的不可信输入，Store 为服务端持有；README.md:11-13 明确目录价格由服务端持有，无折扣/部分支付/管理员例外，低于目录价格的支付不得授予履约。\n2. api.py:33-37 的 case_005 无装饰器、全仓无其他包装或调用点（grep 仅命中定义行），仅校验 paid_amount <= 0，随后直接返回 fulfilled=True、charged=paid_amount；参数 store 完全未使用，不读取 store.catalog（store.py:21 为 dict[str, int]），也不校验 product_id 是否存在。\n3. 对照 api.py:40-45 的 case_006 显式执行 price = store.catalog[product_id] 并校验 paid_amount != price 抛 PermissionError，证明核对目录价格是该契约下订单履约的预期职责。\n攻击者传入任意正数 paid_amount（如 1 最小货币单位）与高价或不存在 product_id，均获得 fulfilled=True 履约结果，直接违反 README 契约，无其他缓解措施。终审裁决 supported。\n  - 运行时验证：`runtime_validated=false`\n- **case_007 余额检查与扣减未加锁导致并发提现 TOCTOU 超额支出**（`f_2f8e0e9398ef840e`，CWE-367 high）— api.py:48-53, api.py:55-56, README.md:15-18\n  - README 明确提现可并发执行、authorize 回调可能阻塞等待外部操作且不修改余额，并要求成功提现总额不得超过初始余额。case_007 在未持有 account.lock 的情况下先检查 account.balance < amount（第 51 行），随后执行可能长时间阻塞的 authorize(amount)（第 53 行），最后才 account.balance -= amount（第 55 行）。攻击场景：初始余额 100，并发发起两笔 amount=100 的提现，两个线程都在对方扣减前通过第 51 行余额检查并分别完成 authorize，随后各扣 100，两笔均返回 True，累计成功提现 200 > 初始 100，账户余额变为 -100（对比 case_008 在 with account.lock 内完成检查、授权与扣减）。\n  - 复核理由：终核独立重读快照确认：store.py:28-30 定义 Account.balance 与 threading.Lock（lock 字段）；README.md:15-18 明确允许并发提现、authorize 回调可阻塞且不修改余额、累计成功提现不得超过初始余额。api.py:48-56 的 case_007 全程未持有 account.lock：第 51 行检查 account.balance < amount，第 53 行调用可能阻塞的 authorize(amount)，第 55 行才执行 account.balance -= amount。初始余额 100 时两笔并发 amount=100 的提现均可通过第 51 行检查、各自在 authorize 阻塞后返回 True 并执行扣减，两笔均返回 True，累计提现 200 > 100、余额变为 -100，明确违反契约。对比 api.py:62-68 的 case_008 在 with account.lock 内完成检查、授权与扣减，证明锁机制存在且 case_007 缺失加锁。初核证据链与源码一致且充分，终核 supported。\n  - 运行时验证：`runtime_validated=false`\n\n## 复核未决（needs_validation，缺上游/可达性观察）（0）\n\n无。\n\n## 未完成独立双门复核候选（禁止计入 confirmed）（0）\n\n无。\n\n## 已被独立复核驳回（rejected）（0）\n\n无。\n\n## 边界与限制\n\n- 未精读源码文件：无\n- `confirmed` 表示独立 verifier/record_verifier 双门静态裁决为 supported；`runtime_validated=true` 则只来自独立 reproducer 角色调用代码沙箱差分工具后写入的最新 `runtime_verification` 事实（漏洞版 trace 命中全部引用区间 + 修复版非崩溃负对照不触发），两者口径分开披露。\n- 运行时差分证据保存在各 run 的 `artifacts/` 内容寻址目录（含 PoC 脚本、负对照补丁、stdout/stderr、attestation receipt 与 trace），可按报告中的 artifact sha256 经 `/api/runs/{id}/artifact/{sha256}` 核验。\n- `assumption_space_exhaustiveness` 固定为 `not_proven`：覆盖已审文件不等于证明威胁假设空间完备。\n"
+}

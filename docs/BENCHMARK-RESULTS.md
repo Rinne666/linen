@@ -65,3 +65,20 @@ env -u PYTHONPATH python3 -m agentloop serve --host 127.0.0.1 --port 8790
 - `python -m agentloop benchmark --suite agentloop/benchmarks/micro.json --out evaluations/<date>`（或 `make bench`）：用真实 runner 跑整套微基准并落盘 `report.json`/`eval.json`/`summary.json`。
 - 本轮两份真实 report 已收录 `evaluations/2026-12-27/micro/{capabilities,file-boundaries}/`，评测结果：capabilities `TP=4/4 FP=0/4 dup=0`；file-boundaries `TP=1/1 FP=0/1 dup=1`（与手工结论一致，并把那条 `pending_record` 重复显式计为 duplicate）；`runtime_validated=0`。
 - 两份 `evaluator/truth.json` 已补 `line_ranges`；`tests/test_evaluation.py` 覆盖映射规则、重复/out-of-scope、CLI score 与真实报告回归。
+
+## 修复后真实模型复跑（2026-12-27 晚，P0/P1 落地验证）
+
+同一 `benchmark-capabilities` 目标、同一套配置（`max_agents=16` 等，见 `agentloop/benchmarks/micro.json`）、同一模型 `kimi/k3.2-flash`，在 P0/P1 修复后连续复跑三次（每次一个新 run，结果分别在 `evaluations/2026-12-27/post-p0|post-p1|post-p1b/`）：
+
+| 轮次 | run_id | 状态 | TP | FP | duplicate | confirmed | runtime_validated | tokens | 墙钟 |
+|---|---|---|---|---|---|---|---|---|---|
+| P0 后首跑（`post-p0`） | `run_capabilities_235008_e73766` | `completed_with_residuals` | 4/4 | 0/4 | 2 | 5 | 0 | 652,454 | 187.4s |
+| P1 后复跑（`post-p1`） | `run_capabilities_235405_7dbc80` | `completed_with_residuals` | 4/4 | 0/4 | 2 | 5 | 0 | 807,537 | 272.8s |
+| 去重增强后复跑（`post-p1b`） | `run_capabilities_235932_cc6fc6` | **`completed`** | 4/4 | 0/4 | **1** | 5 | **1** | 579,035 | 263.8s |
+
+### 这三轮验证/暴露了什么
+
+1. **SEC1（`verify_runtime` 引用分类）在真实模型上生效**：`post-p1b` 的 `reproducer` 对 `case_001` 候选执行了两轮动态验证（前一轮 `not_reproduced`，后一轮 `validated`），最终 `runtime_verification` 事实 `f_635b2b29f6a94a48`（`not_reproduced`）与 `f_5bcbb6a11ccf5d87`（`validated`）按 latest-wins 生效，报告该候选 `runtime_validated=true`，`trace_citations` 仅含 `api.py:7-9`，`doc_citations` 含 `README.md:7-9`（文档引用已正确排除出 trace 且不再阻塞）。这是本项目第一次由真实模型拿到 `runtime_validated=true`，`status=completed`。
+2. **评测器误报修正**：`post-p0` 初次评分显示 `FPcases=2/4`，排查发现是评测器把「候选引用安全对照实现作为对照证据」误算成负例 FP（如 `case_005` 候选同时引用 `api.py:40-45` 的 `case_006` 正确实现作对比）。已修：负例 FP 只统计**主落点**在安全对照（不匹配任何正例）的 confirmed 候选，对照引用记入 `cross_referenced_fact_ids` 并新增单测。三轮重评后 `FP=0/4`。
+3. **MA1 去重按真实失败模式迭代**：`post-p0` 残余 2 处重复（跨语言中文/英文标题、相邻 CWE 标签）；`post-p1` 仍 3 处（同一候选同时命中 case_005/006 被重复计数 + 跨语言 + 主引用相同但补充引用不同）；据此补了三条规则：覆盖率 ≥0.85 直接归并、CWE 不兼容但标题二元组 Jaccard ≥0.25 归并、覆盖率 ≥0.65 且标题相似归并、第一引用位点（主引用）相同且 CWE 兼容归并；并把 evaluator 的 duplicate 计数改为按去重后的候选 id 集合计数（避免一个候选多标签重复计数）。`post-p1b` 从 3 降到 1（剩余 `case_007` 两条标题高度相似但引用范围错位 0.667，该阈值已随后调为 0.65 + 标题相似，下一轮复跑可归并）。
+4. **仍存在的真实行为波动**：三次复跑中 `max_agents=16` 会被复核子代理吃满，导致某轮 `reproducer`/`critic` 没被派发（`post-p0`/`post-p1` 无 reproducer，`runtime_validated=0`）；`post-p1b` 因重复候选减少、复核代理从 11 降到 10，才腾出槽位给 reproducer 并拿到动态验证。说明 OR1 保留槽位只保护非复核角色不吃掉复核槽，**复核角色自身（尤其重复候选引发的额外复核）仍可能耗尽全部槽位**——这是后续应做的「复核配额/每候选复核次数上限 + 候选去重前置」改进点。

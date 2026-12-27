@@ -1,9 +1,13 @@
 # ENGINEERING-CHECKLIST.md — agentloop 工程化深度优化清单
 
-基线：`main` @ `7b63ce1`（2026-12-27，P0 修复见后续提交）。12,142 行 Python + JS；99 个离线 unittest（96 过 + 3 Docker skip）；`make test-docker` 3/3；真实模型微基准 `5/5` 正例、`0/5` 负例误报（见 `docs/BENCHMARK-RESULTS.md`）。
+基线：`main` @ `7b63ce1`（2026-12-27，P0 修复见后续提交）。12,142 行 Python + JS；115 个离线 unittest（112 过 + 3 Docker skip）；`make test-docker` 3/3；真实模型微基准 `5/5` 正例、`0/5` 负例误报（见 `docs/BENCHMARK-RESULTS.md`）。
 
 优先级图例：**P0** = 正确性/安全事故或阻塞核心能力，先修；**P1** = 高杠杆，直接决定长程效果与成本；**P2** = 规模化/高级能力。
 
+> **2026-12-27 晚真实复跑验证**：`evaluations/2026-12-27/post-p1b/` 的 `capabilities` 复跑首次出现真实模型 `runtime_validated=true`（SEC1 生效，`trace_citations=[api.py:7-9]` + `doc_citations=[README.md:7-9]`），`status=completed`、TP 4/4、FP 0/4（评测器对照引用误报已修）、duplicate 1（MA1 阈值已再收紧）。细节与三轮对照见 `docs/BENCHMARK-RESULTS.md`。
+>
+> **P1 首批落地状态（已实现 + 测试）**：CC1 确定性上下文预算裁剪（`context.py`，默认 80k token；归档旧 tool 结果至 artifact/截断旧 assistant/整组丢弃，保留最近轮与 system+mission，`context_compacted` 事件）；MA1 候选指纹去重（引用行覆盖率 ≥0.75 + CWE 兼容，归并返回既有 fact_id + `candidate.deduplicated`）；LP2 重复工具调用护栏（同签名第三个回合拒绝 + `retryable=false`）；OR3 相同任务派发去重；OR5 `max_concurrent_api_calls` 全局信号量；LP4 工具错误统一 `retryable`/`hint`。P1 其余项（CC2/CC3/CC4、MA2/MA3/MA4、OR2/OR4、LP1/LP3/LP6-8、LH1-6、HR1-3/HR7-9、MM1-4、BM3-8、SEC5-10）待后续批次。
+>
 > **P0 落地状态（已实现 + 测试）**：SEC1（`verify.py` 引用分 `.py`/文档两类，≥1 条 `.py`，trace 只追 `.py` 区间）、SEC2（`backends.py` 禁重定向 + 301..399→`redirect` 不重试，双后端回归测）、OR1（`review_reserve_agents` 复核保留槽 + `review_slots_reserved`）、LP5（`budget_exhausted`/`incomplete` 语义，token/step 触顶不再冒充 completed）、BM1/BM2（`evaluation.py` + `score`/`benchmark` CLI + `make bench` + truth `line_ranges` + `evaluations/2026-12-27/micro/` + 两份基准 README）、SEC4（Host 白名单 `AGENTLOOP_ALLOWED_HOSTS`、413 请求体上限、CSP/nosniff/frame-ancestors 等安全头、`boot.js` 去内联脚本）、HR6（run 账本+报告记录 `harness_version`/`prompt_sha`/`tool_schema_sha`/`config_sha`/`tool_overrides_sha`，旧账本自动加列）与 CI 文档一致性测试。
 
 现状判定基于源码实测（不靠记忆）：所有 `file:line` 均为当前 `main` 指向的代码位置。

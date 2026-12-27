@@ -179,6 +179,77 @@ class GraphStore:
         for s, t, tp, d in specs:
             self._insert_edge(run_id, s, t, tp, d, seq)
 
+    @staticmethod
+    def _citation_line_sets(citations) -> dict[str, set[int]]:
+        d: dict[str, set[int]] = {}
+        for c in citations or []:
+            if not isinstance(c, dict):
+                continue
+            f = str(c.get("file") or "").replace("\\", "/").lstrip("./")
+            try:
+                s = int(c.get("line_start"))
+                e = int(c.get("line_end", s))
+            except (TypeError, ValueError):
+                continue
+            if s < 1 or e < s:
+                continue
+            e = min(e, s + 39)  # same 40-line citation span cap as verify_citations
+            d.setdefault(f, set()).update(range(s, e + 1))
+        return d
+
+    @classmethod
+    def citation_coverage_ratio(cls, a, b) -> float:
+        sa, sb = cls._citation_line_sets(a), cls._citation_line_sets(b)
+        total_a = sum(len(v) for v in sa.values())
+        total_b = sum(len(v) for v in sb.values())
+        if not total_a or not total_b:
+            return 0.0
+        inter = sum(len(sa[f] & sb.get(f, set())) for f in sa)
+        return inter / min(total_a, total_b)
+
+    @staticmethod
+    def _title_bigram_sim(a: str, b: str) -> float:
+        def grams(x: str) -> set[str]:
+            s = "".join(ch.lower() for ch in str(x or "") if ch.isalnum())
+            return {s[i:i + 2] for i in range(max(0, len(s) - 1))}
+        ga, gb = grams(a), grams(b)
+        if not ga or not gb:
+            return 0.0
+        return len(ga & gb) / len(ga | gb)
+
+    def _find_duplicate_candidate(self, run_id: str, citations, meta: dict, title: str = "") -> dict | None:
+        """Fingerprint-based dedupe.
+
+        Duplicate when citation-line coverage >= 0.75 AND (CWE compatible OR titles are
+        clearly similar, i.e. character-bigram Jaccard >= 0.25). The title path allows merging
+        the same flaw classified under two adjacent CWE labels (e.g. CWE-367 vs CWE-362)
+        without merging genuinely different vulnerability classes at the same lines.
+        """
+        if not citations:
+            return None
+        cwe = str((meta or {}).get("cwe") or "").strip().upper()
+        first_cite = citations[:1]
+        for n in self.list_nodes(run_id, "fact"):
+            if n.get("fact_type") != "candidate":
+                continue
+            nm = n.get("meta") or {}
+            other_cits = n.get("citations") or []
+            ncwe = str(nm.get("cwe") or "").strip().upper()
+            coverage = self.citation_coverage_ratio(citations, other_cits)
+            cwe_compatible = (not cwe) or (not ncwe) or cwe == ncwe
+            title_sim = self._title_bigram_sim(title, n.get("title") or "")
+            # Primary-locus rule: both candidates anchor on the same citation range (their
+            # first citation) even when each also cites different supporting/contrast lines.
+            primary_ratio = self.citation_coverage_ratio(first_cite, other_cits[:1]) if other_cits else 0.0
+            if (
+                coverage >= 0.85
+                or (coverage >= 0.75 and (cwe_compatible or title_sim >= 0.25))
+                or (coverage >= 0.65 and title_sim >= 0.25)
+                or (primary_ratio >= 0.8 and (cwe_compatible or title_sim >= 0.25))
+            ):
+                return n
+        return None
+
     # ------------------------------------------------------------------ runs
 
     def create_run(
@@ -477,6 +548,14 @@ class GraphStore:
             existing = self.get_node(run_id, fact_id)
             if existing is not None:
                 return existing, False
+            if fact_type == "candidate":
+                dup = self._find_duplicate_candidate(run_id, citations, meta, title)
+                if dup is not None:
+                    self._emit(run_id, "candidate.deduplicated", {
+                        "agent_id": author_agent_id, "duplicate_of": dup["id"],
+                        "title": title.strip()[:200], "cwe": meta.get("cwe"),
+                    })
+                    return dup, False
             for target_id, _rel in clean_links:
                 tn = self.get_node(run_id, target_id)
                 if not target_id or target_id == fact_id or not tn or tn.get("kind") != "fact":

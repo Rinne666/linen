@@ -71,6 +71,27 @@ class EvaluationMappingTests(unittest.TestCase):
         self.assertEqual(s["tokens"], {"total": 123})
         self.assertEqual(s["wall_time_seconds"], 9.5)
 
+    def test_safe_control_cited_as_contrast_evidence_is_not_a_false_positive(self):
+        # Confirmed finding on case_005 also cites case_006's correct price check as contrast.
+        report = {"run_id": "run_contrast", "findings": {"confirmed": [
+            _cand("f_c5", "api.py", 34, 36, "confirmed"),
+        ]}}
+        # Extend the same candidate's citations with the safe-control range 40-45.
+        report["findings"]["confirmed"][0]["citations"].append(
+            {"file": "api.py", "line_start": 41, "line_end": 43, "code": "x"})
+        ev = evaluate_report(report, self.truth)
+        self.assertEqual(ev["cases"]["case_005"]["outcome"], "tp")
+        self.assertEqual(ev["cases"]["case_006"]["outcome"], "tn")
+        self.assertEqual(ev["cases"]["case_006"]["confirmed_fact_ids"], [])
+        self.assertEqual(ev["cases"]["case_006"]["cross_referenced_fact_ids"], ["f_c5"])
+        self.assertEqual(ev["summary"]["fp_cases"], 0)
+        self.assertEqual(ev["summary"]["tp_cases"], 1)
+        # A candidate whose ONLY locus is the safe control is still a real FP.
+        pure_fp = {"run_id": "run_fp", "findings": {"confirmed": [_cand("f_only_safe", "api.py", 62, 64)]}}
+        ev2 = evaluate_report(pure_fp, self.truth)
+        self.assertEqual(ev2["cases"]["case_008"]["outcome"], "fp")
+        self.assertEqual(ev2["summary"]["fp_cases"], 1)
+
     def test_files_restrict_matching_to_code_targets(self):
         # A README citation must never map a candidate onto case_001's api.py range.
         report = {"run_id": "r", "findings": {"confirmed": [_cand("f_doc", "README.md", 8, 9)]}}

@@ -22,7 +22,7 @@ python3 -m agentloop run --backend scripted --delay-ms 0 --format markdown
 export OPENAI_API_KEY="..."   # 本机 magpie 也可不传，回退内存 Bearer "magpie"
 python3 -m agentloop run --backend openai --target /path/to/repo --format markdown
 
-# 离线单元测试（99 项：96 通过 + 3 项真实 Docker 测试默认跳过）
+# 离线单元测试（115 项：112 通过 + 3 项真实 Docker 测试默认跳过）
 python3 -m unittest discover -s tests
 
 # 真实 Docker 沙箱差分 E2E（需 Docker daemon + 本地 python:3.12-slim-bookworm）
@@ -43,6 +43,8 @@ python3 -m agentloop verify-sandbox --job examples/sandbox_jobs/sqli_diff.json -
 | `agentloop/sandbox/` | Docker fail-closed 沙箱（attestation 后启动）+ `verify.py`（trace 引用命中 + fixed 非崩溃负对照差分）+ 内容寻址 Artifact |
 | `agentloop/backends.py` | `scripted` / `openai` / `anthropic` 模型后端（env Key 跨 origin 不附带，API Key 永不落盘） |
 | `agentloop/harness.py` | 运行边界harness：nonce 工具输出数据帧（防伪造边界）+ capture-once 单点截断/artifacts 全文落盘 |
+| `agentloop/context.py` | CC1 上下文预算纯函数：估算 token、归档旧 tool 结果为 artifact + 可信占位符、截断/整组丢弃旧轮次（保留 system/mission/最近轮与 tool_call 配对） |
+| `agentloop/evaluation.py` | 离线评测器：truth `line_ranges` 映射候选、TP/FP/FN/重复/out-of-scope 统计 + `benchmark` suite runner（`make bench`） |
 | `agentloop/report.py` | 报告投影：静态 `confirmed` 与最新一次 `runtime_validated` 分列 |
 | `agentloop/process_view.py` | 8 阶段过程网映射与事件流回放帧（不泄露未来裁决） |
 | `agentloop/server.py` | 本机 HTTP API、项目管理分组、Origin/Content-Type CSRF 防护、artifact 下载；`/` 控制台外壳、`/workbench` 302 到 `/#/workbench` |

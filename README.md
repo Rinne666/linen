@@ -31,7 +31,7 @@ graph.sqlite3 (append-only events     Content-addressed artifacts
 ```bash
 cd /path/to/repo
 
-# 1) 跑离线测试（96 项通过 + 3 项真实 Docker 测试默认跳过，共 99 项，约 20s）
+# 1) 跑离线测试（112 项通过 + 3 项真实 Docker 测试默认跳过，共 115 项，约 20s）
 make test
 
 # 2) 命令行离线跑一轮 scripted 审计（无需 API Key，无需 Docker）
@@ -85,7 +85,35 @@ python3 -m agentloop run --backend openai --target /path/to/authorized/repo --fo
 - `openai`：OpenAI 兼容 `/chat/completions` tool-calling。
 - `anthropic`：Anthropic Messages 原生 tool-use（代码与超时预算已实现，未在本机做真实端点冒烟）。
 
+## 评测与微基准
+
+```bash
+# 真实模型微基准（需要本地 OpenAI 兼容网关；默认模型 kimi/k3.2-flash）
+make bench
+# 等价于：PYTHONPATH=agentloop python3 -m agentloop benchmark \
+#   --suite agentloop/benchmarks/micro.json --out evaluations/$(date +%F)
+
+# 对任意已有 report.json 按 truth.json 评分（引用行区间重叠 → 用例置信）
+PYTHONPATH=agentloop python3 -m agentloop score \
+  --report evaluations/2026-12-27/micro/capabilities/report.json \
+  --truth examples/benchmark-capabilities/evaluator/truth.json
+```
+
+评测器 `agentloop/evaluation.py` 输出 candidate 级与 case 级 `TP/FP/FN/TN`、`negative_fp_rate`、`duplicate_candidates`、out-of-scope 候选（不计入 TP/FP，供人工裁决）与 tokens/墙钟。已入库基准资产：`agentloop/benchmarks/micro.json`、两份 `examples/benchmark-*/evaluator/truth.json`（含 `line_ranges`）、首轮基线 `evaluations/2026-12-27/micro/`（5/5 正例、0/5 负例误报），结果解读见 [docs/BENCHMARK-RESULTS.md](docs/BENCHMARK-RESULTS.md)。
+
 ## 核心机制速览
+
+### 0. 工程化护栏（P0/P1 已落地）
+
+- **上下文预算（CC1）**：`RunConfig.agent_context_token_budget`（默认 80k token 估算）与 `context_keep_recent_tool_turns`（默认 3）。每次模型调用前超预算则把最旧 tool 结果正文归档到 `run_dir/artifacts/<sha256>` 并以短占位符替换；仍超则截断旧 assistant 长文本、最后整组丢弃最旧的 assistant+tool 轮次（绝不解开 `tool_calls` 与 tool 回复的配对）。`agentloop/context.py` 纯函数，触发时记 `context_compacted` 步骤。
+- **候选去重（MA1）**：`GraphStore.add_fact` 对 `candidate` 做引用行覆盖率指纹（同一文件引用行集合交集 / 较短一侧 ≥ 0.75，且满足以下之一：CWE 兼容、标题字符二元组 Jaccard ≥ 0.25、或覆盖率 ≥ 0.65 且标题相似 ≥ 0.25；锚定第一引用位点（主引用）相同且 CWE 兼容的候选也归并——允许同一缺陷被标成相邻 CWE 或带不同补充引用时仍归并，但不会归并同位置的无关漏洞类）→ 命中既有候选则返回其 fact_id、`created=false` 并记 `candidate.deduplicated` 事件，不再重复入图。
+- **复核保留槽位（OR1）**：`review_reserve_agents`（默认 4，实际取 `min(cfg, max_agents // 4)`）保证 hunt/recon 不能吃光复核槽位，非复核派发被拒时返回 `review_slots_reserved` + 开放义务摘要。
+- **循环/重复护栏（LP2）与派发去重（OR3）**：同一 `(tool, canonical args)` 在第 3 个不同回合再次出现会被拒绝（`repeated_tool_call`, `retryable=false`）；相同 `(role, 规范化 mission, context_fact_ids)` 的子任务不会重复派发（`deduplicated=true` 返回既有 agent）。
+- **调用背压（OR5）**：`max_concurrent_api_calls`（默认 6）信号量限制全局 in-flight 模型调用数。
+- **终局语义（LP5）**：token/步数触顶记 `state=budget_exhausted`，run 状态为 `incomplete` 且 `stop_reason=token_budget_reached|step_budget_exhausted`；不再把未完成审计标成 `completed`。
+- **版本指纹（HR6）**：每个 run 在 `runs.harness_json`、`run.created` 事件与报告的 `harness` 字段记录 `harness_version` / `prompt_sha` / `tool_schema_sha` / `config_sha` / `tool_overrides_sha`；旧账本打开时自动 `ALTER TABLE` 加列。
+- **HTTP 面硬化（SEC4）**：校验 `Host` 仅允许 `127.0.0.1/localhost/::1`（可用 `AGENTLOOP_ALLOWED_HOSTS` 或 `create_server(allowed_hosts=...)` 扩展）；>1,000,000 字节请求体返回 413；所有响应带 `X-Content-Type-Options/nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY` 与 CSP（`script-src 'self'` 等，`index.html` 无内联脚本，启动脚本外置 `boot.js`）。
+- **后端出站安全（SEC2）**：模型后端拒绝任何 3xx 重定向（`BackendError.kind=redirect` 且不重试），不会把 `Authorization`/`x-api-key` 转发到新地址。
 
 ### 1. 语义证据图与有界子图查询
 - 事实类型：`source_snapshot` / `observation` / `candidate` / `verdict` / `coverage` / `coverage_unit` / `note` / `summary` / `runtime_verification`。
@@ -108,7 +136,7 @@ python3 -m agentloop run --backend openai --target /path/to/authorized/repo --fo
 模型自写脚本 + 自己指定 marker 再检查 stdout 包含该 marker，**永远不算证明**。本运行时的动态确认必须同时满足：
 1. 容器启动前 `inspect` 证明全过（`network=none`、只读根、`/repo` 只读快照、`/work` 独立可写、UID 65532 非 root、`cap-drop=ALL`、`no-new-privileges`、PID/内存/CPU/nofile 限额、无 `docker.sock`、本地镜像 digest），结束后清理成功、输出未截断；`pull_policy=never`。
 2. 漏洞版满足 `expected_exit_code` 和 `expected_stdout_contains`。
-3. 容器内 `sys.settrace` 执行 trace 证明**候选的每一个引用代码区间都有行真实执行到**（只 print marker 的脚本直接判 `not_reproduced`）。
+3. 容器内 `sys.settrace` 执行 trace 证明**候选的每一条 `.py` 代码引用区间都有行真实执行到**（只 print marker 的脚本直接判 `not_reproduced`；README/契约等非 `.py` 文档引用继续逐字核验并校验快照存在性，但不参与 trace、不阻塞；至少需要一条 `.py` 代码引用）。
 4. 必填非空 `fixed_files` 修复负对照（快照中 `.py` 文件、AST 可解析、有改动）：跑**完全相同的 PoC** 后不触发成功预期，**stderr 无 `Traceback`**，退出码 `0..125`，无超时/OOM，并且 trace **仍执行到引用邻域（±15 行）**（防止靠把模块改崩或跳过目标函数伪装成修复）。违反判 `invalid_negative_control`；两版都触发判 `not_discriminative`。
 5. 报告对每个候选取**最新一次**代码写入的 `runtime_verification` 事实（`latest attempt wins`，不能挑历史上碰巧成功的一次），且校验作者为独立 `reproducer` 代理。全部证据（PoC 与补丁全文、stdout/stderr、receipt、trace、result）按 SHA-256 存于 `run_dir/artifacts/`，可通过 `GET /api/runs/{id}/artifact/{sha256}` 下载复核。
 
@@ -129,7 +157,7 @@ python3 -m agentloop run --backend openai --target /path/to/authorized/repo --fo
 ## 测试
 
 ```bash
-make test          # 离线：99 项测试（96 通过 + 3 Docker 默认跳过），-W error::ResourceWarning
+make test          # 离线：115 项测试（112 通过 + 3 Docker 默认跳过），-W error::ResourceWarning
 make test-docker   # 真实 Docker：3 项差分 E2E 集成测试（需本地镜像与 daemon）
 make check         # make test + 离线 scripted 冒烟，输出报告到 /tmp/agentloop-check-report.json
 ```

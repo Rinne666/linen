@@ -122,5 +122,14 @@
 
 ## 8. 测试分层
 
-- `make test`（默认离线）：99 个测试，96 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
+- `make test`（默认离线）：115 个测试，112 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
 - `make test-docker`（`AGENTLOOP_DOCKER_TESTS=1`）：在真实 Docker 上运行 shipped `sqli_diff.json` CLI、直接差分三反例（有效 PoC / 自印 marker / 崩溃补丁）以及完整 scripted 静态审计 + reproducer 角色运行时验证闭环，并断言无残留 `agentloop-sbx` 容器。
+
+
+## 9. 工程化护栏（2026-12-27 P0 + P1 首批）
+
+- **上下文预算（CC1）**：`agentloop/context.py` 纯函数 `trim_messages_for_budget` 在每次模型调用前按 `agent_context_token_budget`（默认 80k）确定性裁剪：旧 tool 结果归档为 artifact 并用可信占位符替换 → 截断旧 assistant 文本 → 整组丢弃最旧轮次；系统提示、初始 mission 与最近 `context_keep_recent_tool_turns` 轮永不改动，`tool_calls` 与其 tool 回复成对保留。
+- **候选指纹去重（MA1）**：`GraphStore._find_duplicate_candidate` 按引用行集合覆盖率（≥0.75）归并同源候选；CWE 不兼容时仅在标题字符二元组 Jaccard ≥0.25（措辞高度相似）时归并，避免把同位置的无关漏洞类混为一谈；归并写 `candidate.deduplicated` 事件。
+- **派发与调用治理**：复核保留槽位（`review_reserve_agents`，OR1）、相同任务不重复派发（OR3）、全局模型调用信号量（`max_concurrent_api_calls`，OR5）、重复工具调用护栏（LP2：同签名在第三回合被拒，返回 `retryable=false` + hint）、统一错误提示字段（LP4）。
+- **版本指纹（HR6）**：`runs.harness_json` / 报告 `harness` / `run.created` 事件记录 `harness_version`、`prompt_sha`、`tool_schema_sha`、`config_sha`、`tool_overrides_sha`；旧账本自动迁移加列。
+- **评测器**：`agentloop/evaluation.py` 把报告候选按引用行区间映射到 `truth.json` 的 `line_ranges`，输出 TP/FP/FN/TN、重复候选、out-of-scope 与 tokens；`score` / `benchmark` CLI 与 `make bench` 固化微基准流程。

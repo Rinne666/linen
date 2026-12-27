@@ -9,7 +9,7 @@
 |---|---|---|
 | `agent/data_envelope.go` nonce 工具输出边界 | `harness.py: wrap_untrusted_output / unwrap_untrusted_output / nonce_instruction`，`runtime.py` 工具回填处 | Phase 1 已落 |
 | `agent/capture.go` CaptureOnce 单点截断 | `harness.py: capture_once`，全文落 `run_dir/artifacts`（复用 `/api/runs/{id}/artifact/{sha256}`） | Phase 1 已落 |
-| `agent/compaction.go` 上下文压缩 | 待做（Phase 4） | — |
+| `agent/compaction.go` 上下文压缩 | `agentloop/context.py` 确定性预算裁剪已落（CC1：旧 tool 结果归档替换/旧文本截断/整组丢弃，最近轮与 system/mission 不可动）；LLM 摘要压缩（CC2）待做 | 部分已落 |
 | 空转轮检测 / wall-clock 收尾 / retry | `runtime.py` 已有 deadline + 2 次 API 重试 + 步数耗尽强制收尾 | 已完成 |
 | `server/auth.go` 单管理员 + JWT + 限速 | `agentloop/auth.py`（scrypt/PBKDF2 + HS256 JWT + setup token + 每 IP 5 次/60s 限速 + 注销/改密撤销），`server.py` 全 `/api/*` 门禁，`AGENTLOOP_AUTH=1`/`--auth` 才开 | Phase 2 已落 |
 | `web/src/app/(main)` 侧边栏 IA | 静态 vanilla SPA：`static/index.html` + `shell.css` + `app.js` + `views/{auth,overview,run,findings,settings,radial,workbench}.js`；旧独立工作台页 `workbench.html` 已退役，其项目管理/发起审计/径向过程图谱并入控制台 `#/workbench`（`radial.js` 直接挂载 `LinenAuditRadial`，事实/代理抽屉复用 `#drawer`）；旧 `/workbench[?run=|?project=]` 302 到控制台对应路由 | Phase 3 已落（ARTEX 风格改版 + 工作台合并） |
@@ -30,7 +30,7 @@
 
 ## 验收
 
-- `make test`（共 99 项：96 过 + 3 Docker 跳过；含 `tests/test_harness.py`、`tests/test_auth.py`、`tests/test_console_assets.py`、`tests/test_evaluation.py`、`tests/test_http_hardening.py`、`tests/test_harness_fingerprint.py`、`tests/test_docs_consistency.py`）。
+- `make test`（共 115 项：112 过 + 3 Docker 跳过；含 `tests/test_harness.py`、`tests/test_auth.py`、`tests/test_console_assets.py`、`tests/test_evaluation.py`、`tests/test_http_hardening.py`、`tests/test_harness_fingerprint.py`、`tests/test_docs_consistency.py`、`tests/test_backend_redirect.py`、`tests/test_context_and_loop_p1.py`、`tests/test_ops_p1.py`）。
 - 改 `runtime.py` 后必跑 `make test`。
 - 工具覆盖红线：`key`/handler/角色矩阵/schema 结构(required/type/属性) 只来自 `runtime.build_tool_schemas`，overlay 只改 description 与标量 `default`；任何权限/裁决/双门路径（`report_fact`/`verify_runtime`/`finish`/`spawn_*`）仍由 handler 强制。
 - 技能库红线：仅 `skills/<name>/...` 白名单 confined 读写，无 symlink/遍历逃逸；每次工具覆盖/重置、技能创建/写文件/元信息/删除写 append-only `_settings/capabilities.sqlite3` audit。

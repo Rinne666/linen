@@ -40,6 +40,15 @@ def _cite():
     return {"file": "app.py", "line_start": 13, "line_end": 14, "code": "\n".join(lines[12:14])}
 
 
+def _cite_at(start: int, end: int):
+    lines = (SAMPLE_TARGET / "app.py").read_text(encoding="utf-8").splitlines()
+    return {"file": "app.py", "line_start": start, "line_end": end, "code": "\n".join(lines[start - 1:end])}
+
+
+# Three non-overlapping evidence spans so multi-candidate tests do not trip MA1 dedupe.
+CAND_CITES = [_cite(), _cite_at(19, 20), _cite_at(25, 26)]
+
+
 def make_fixed_app() -> str:
     text = (SAMPLE_TARGET / "app.py").read_text(encoding="utf-8")
     return (
@@ -118,11 +127,11 @@ class BaseRunnerCase(TempCase):
         self.addCleanup(r.store.close)
         return r
 
-    def add_hunter_candidate(self, r: AgentLoopRunner, agent_id: str = "ag_h1", title: str = "SQLi candidate"):
+    def add_hunter_candidate(self, r: AgentLoopRunner, agent_id: str = "ag_h1", title: str = "SQLi candidate", cite=None):
         r.store.spawn_agent(r.run_id, agent_id, r.lead_agent_id, "hunter", "find SQLi", 1, [])
         out = r._tool_report_fact(agent_id, "hunter", {
             "fact_type": "candidate", "title": title, "detail": "f-string concatenated into SQL query",
-            "citations": [_cite()], "severity": "high", "cwe": "CWE-89",
+            "citations": [cite or _cite()], "severity": "high", "cwe": "CWE-89",
         }, [])
         assert out["ok"], out
         return out["fact_id"]
@@ -223,7 +232,7 @@ class SemanticGraphTests(BaseRunnerCase):
 class ReviewObligationDispatchTests(BaseRunnerCase):
     def test_spawn_reviewers_auto_waves_close_both_gates_and_finish(self):
         r = self.make_runner()
-        cids = [self.add_hunter_candidate(r, f"ag_h{i}", f"SQLi candidate {i}") for i in range(3)]
+        cids = [self.add_hunter_candidate(r, f"ag_h{i}", f"SQLi candidate {i}", cite=CAND_CITES[i]) for i in range(3)]
         self.assertEqual(review_obligations(r.store.list_nodes(r.run_id, "fact"))["total_open"], 3)
 
         fin1 = r._exec_finish(r.lead_agent_id, "done", False)
@@ -267,7 +276,7 @@ class ReviewObligationDispatchTests(BaseRunnerCase):
     def test_spawn_reviewers_clamps_batch_size_and_preserves_leftover_obligations(self):
         r = self.make_runner()
         for i in range(3):
-            self.add_hunter_candidate(r, f"ag_h{i}", f"SQLi candidate {i}")
+            self.add_hunter_candidate(r, f"ag_h{i}", f"SQLi candidate {i}", cite=CAND_CITES[i])
         seen = []
         orig_loop = r._run_agent_loop
 

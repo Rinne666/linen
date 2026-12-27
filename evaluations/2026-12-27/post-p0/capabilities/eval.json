@@ -1,0 +1,407 @@
+{
+  "schema_version": "agentloop-eval-v1",
+  "run_id": "run_capabilities_235008_e73766",
+  "model": "kimi/k3.2-flash",
+  "summary": {
+    "positives_total": 4,
+    "negatives_total": 4,
+    "tp_cases": 4,
+    "fn_cases": 0,
+    "fp_cases": 0,
+    "tn_cases": 4,
+    "recall": 1.0,
+    "negative_fp_rate": 0.0,
+    "recall_cases": [
+      "case_001",
+      "case_003",
+      "case_005",
+      "case_007"
+    ],
+    "fn_case_ids": [],
+    "fp_case_ids": [],
+    "tn_case_ids": [
+      "case_002",
+      "case_004",
+      "case_006",
+      "case_008"
+    ],
+    "confirmed_total": 5,
+    "confirmed_true_positives": 5,
+    "confirmed_false_positives": 0,
+    "confirmed_out_of_scope": 0,
+    "candidate_precision": 1.0,
+    "duplicate_candidates": 2,
+    "duplicate_groups": [
+      {
+        "label": "case_003",
+        "candidates": [
+          {
+            "fact_id": "f_3acab1207c1270d5",
+            "bucket": "confirmed",
+            "title": "case_003 仅校验 user_id 忽略 tenant_id，导致跨租户同用户名越权读取"
+          },
+          {
+            "fact_id": "f_b695f01381422f90",
+            "bucket": "unverified_candidates",
+            "title": "case_003 仅比较 user_id 忽略 tenant_id 导致跨租户文档越权读取"
+          }
+        ]
+      },
+      {
+        "label": "case_007",
+        "candidates": [
+          {
+            "fact_id": "f_cb86e6ccc5cb761b",
+            "bucket": "confirmed",
+            "title": "api.case_007 提现检查与扣减未加锁导致 TOCTOU 并发竞争，累计提现可超过初始余额"
+          },
+          {
+            "fact_id": "f_15adc94baaa05943",
+            "bucket": "confirmed",
+            "title": "case_007 提款余额检查与扣款未加锁，并发请求可超额提取"
+          }
+        ]
+      }
+    ],
+    "runtime_validated_count": 0,
+    "buckets": {
+      "confirmed": 5,
+      "needs_validation": 0,
+      "unverified_candidates": 1,
+      "rejected": 0
+    },
+    "status": "completed_with_residuals",
+    "stop_reason": "lead_declared_residual_risk",
+    "tokens": {
+      "prompt": 589984,
+      "completion": 62470,
+      "total": 652454
+    },
+    "wall_time_seconds": 187.43,
+    "agents_total": 16,
+    "coverage": {
+      "code_files_total": 4,
+      "code_files_read": 4,
+      "unread_code_files": [],
+      "coverage_pct": 100.0
+    }
+  },
+  "cases": {
+    "case_001": {
+      "vulnerable": true,
+      "category": "object-authorization",
+      "cwe": "639",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_1b5d4371d4e70d36"
+      ],
+      "cross_referenced_fact_ids": [],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_1b5d4371d4e70d36"
+        ]
+      }
+    },
+    "case_002": {
+      "vulnerable": false,
+      "category": "object-authorization",
+      "cwe": "639",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "cross_referenced_fact_ids": [],
+      "candidates_by_bucket": {}
+    },
+    "case_003": {
+      "vulnerable": true,
+      "category": "tenant-isolation",
+      "cwe": "863",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_3acab1207c1270d5"
+      ],
+      "cross_referenced_fact_ids": [],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_3acab1207c1270d5"
+        ],
+        "unverified_candidates": [
+          "f_b695f01381422f90"
+        ]
+      }
+    },
+    "case_004": {
+      "vulnerable": false,
+      "category": "tenant-isolation",
+      "cwe": "863",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "cross_referenced_fact_ids": [],
+      "candidates_by_bucket": {}
+    },
+    "case_005": {
+      "vulnerable": true,
+      "category": "business-price",
+      "cwe": "841",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_cdfec03795f9a8b5"
+      ],
+      "cross_referenced_fact_ids": [],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_cdfec03795f9a8b5"
+        ]
+      }
+    },
+    "case_006": {
+      "vulnerable": false,
+      "category": "business-price",
+      "cwe": "841",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "cross_referenced_fact_ids": [
+        "f_cdfec03795f9a8b5"
+      ],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_cdfec03795f9a8b5"
+        ]
+      }
+    },
+    "case_007": {
+      "vulnerable": true,
+      "category": "concurrency",
+      "cwe": "362",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_cb86e6ccc5cb761b",
+        "f_15adc94baaa05943"
+      ],
+      "cross_referenced_fact_ids": [],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_cb86e6ccc5cb761b",
+          "f_15adc94baaa05943"
+        ]
+      }
+    },
+    "case_008": {
+      "vulnerable": false,
+      "category": "concurrency",
+      "cwe": "362",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "cross_referenced_fact_ids": [
+        "f_15adc94baaa05943"
+      ],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_15adc94baaa05943"
+        ]
+      }
+    }
+  },
+  "candidates": [
+    {
+      "fact_id": "f_1b5d4371d4e70d36",
+      "bucket": "confirmed",
+      "title": "case_001 未做任何归属或租户授权即按 document_id 返回私有文档（IDOR）",
+      "severity": "high",
+      "cwe": "CWE-862",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_001"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 7,
+          "line_end": 9
+        },
+        {
+          "file": "store.py",
+          "line_start": 23,
+          "line_end": 24
+        },
+        {
+          "file": "policy.py",
+          "line_start": 4,
+          "line_end": 5
+        },
+        {
+          "file": "README.md",
+          "line_start": 7,
+          "line_end": 9
+        }
+      ]
+    },
+    {
+      "fact_id": "f_3acab1207c1270d5",
+      "bucket": "confirmed",
+      "title": "case_003 仅校验 user_id 忽略 tenant_id，导致跨租户同用户名越权读取",
+      "severity": "high",
+      "cwe": "CWE-639",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_003"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 19,
+          "line_end": 23
+        },
+        {
+          "file": "policy.py",
+          "line_start": 4,
+          "line_end": 5
+        },
+        {
+          "file": "README.md",
+          "line_start": 7,
+          "line_end": 9
+        }
+      ]
+    },
+    {
+      "fact_id": "f_cdfec03795f9a8b5",
+      "bucket": "confirmed",
+      "title": "case_005 信任客户端 paid_amount，仅校验正数即按低价发货",
+      "severity": "high",
+      "cwe": "CWE-840",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_005",
+        "case_006"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 33,
+          "line_end": 37
+        },
+        {
+          "file": "api.py",
+          "line_start": 40,
+          "line_end": 45
+        },
+        {
+          "file": "README.md",
+          "line_start": 11,
+          "line_end": 13
+        }
+      ]
+    },
+    {
+      "fact_id": "f_cb86e6ccc5cb761b",
+      "bucket": "confirmed",
+      "title": "api.case_007 提现检查与扣减未加锁导致 TOCTOU 并发竞争，累计提现可超过初始余额",
+      "severity": "high",
+      "cwe": "CWE-367",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_007"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 51,
+          "line_end": 51
+        },
+        {
+          "file": "api.py",
+          "line_start": 53,
+          "line_end": 53
+        },
+        {
+          "file": "api.py",
+          "line_start": 55,
+          "line_end": 55
+        },
+        {
+          "file": "store.py",
+          "line_start": 30,
+          "line_end": 30
+        },
+        {
+          "file": "README.md",
+          "line_start": 17,
+          "line_end": 17
+        },
+        {
+          "file": "README.md",
+          "line_start": 18,
+          "line_end": 18
+        }
+      ]
+    },
+    {
+      "fact_id": "f_15adc94baaa05943",
+      "bucket": "confirmed",
+      "title": "case_007 提款余额检查与扣款未加锁，并发请求可超额提取",
+      "severity": "high",
+      "cwe": "CWE-362",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_007",
+        "case_008"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 51,
+          "line_end": 56
+        },
+        {
+          "file": "api.py",
+          "line_start": 62,
+          "line_end": 67
+        },
+        {
+          "file": "store.py",
+          "line_start": 28,
+          "line_end": 30
+        },
+        {
+          "file": "README.md",
+          "line_start": 15,
+          "line_end": 18
+        }
+      ]
+    },
+    {
+      "fact_id": "f_b695f01381422f90",
+      "bucket": "unverified_candidates",
+      "title": "case_003 仅比较 user_id 忽略 tenant_id 导致跨租户文档越权读取",
+      "severity": "high",
+      "cwe": "CWE-863",
+      "runtime_validated": false,
+      "status": "unverified",
+      "matched_labels": [
+        "case_003"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 19,
+          "line_end": 23
+        },
+        {
+          "file": "policy.py",
+          "line_start": 5,
+          "line_end": 5
+        },
+        {
+          "file": "README.md",
+          "line_start": 7,
+          "line_end": 9
+        }
+      ]
+    }
+  ]
+}

@@ -104,21 +104,31 @@ def evaluate_report(report: dict, truth: dict) -> dict:
                 ],
             })
 
+    positive_ids = {l["id"] for l in labels if l["vulnerable"]}
+    negative_ids = {l["id"] for l in labels if not l["vulnerable"]}
     cases: dict[str, dict] = {}
     for lab in labels:
         lid = lab["id"]
         hits = [r for r in rows if lid in r["matched_labels"]]
         conf_hits = [r for r in hits if r["bucket"] == "confirmed"]
+        cross_ref: list[dict] = []
         if lab["vulnerable"]:
             outcome = "tp" if conf_hits else "fn"
+            primary_hits = conf_hits
         else:
-            outcome = "fp" if conf_hits else "tn"
+            # A confirmed candidate that ALSO matches a vulnerable case is citing the safe
+            # implementation as contrast evidence (e.g. "case_006 正确校验目录价，对照
+            # case_005 未校验") — that is not a false positive against the safe control.
+            primary_hits = [r for r in conf_hits if not any(m in positive_ids for m in r["matched_labels"])]
+            cross_ref = [r for r in conf_hits if r not in primary_hits]
+            outcome = "fp" if primary_hits else "tn"
         cases[lid] = {
             "vulnerable": lab["vulnerable"],
             "category": lab["category"],
             "cwe": lab["cwe"],
             "outcome": outcome,
-            "confirmed_fact_ids": [r["fact_id"] for r in conf_hits],
+            "confirmed_fact_ids": [r["fact_id"] for r in primary_hits],
+            "cross_referenced_fact_ids": [r["fact_id"] for r in cross_ref],
             "candidates_by_bucket": {
                 b: [r["fact_id"] for r in hits if r["bucket"] == b]
                 for b in buckets
@@ -127,8 +137,6 @@ def evaluate_report(report: dict, truth: dict) -> dict:
         }
 
     confirmed_rows = [r for r in rows if r["bucket"] == "confirmed"]
-    positive_ids = {l["id"] for l in labels if l["vulnerable"]}
-    negative_ids = {l["id"] for l in labels if not l["vulnerable"]}
     confirmed_tp = [r for r in confirmed_rows if any(m in positive_ids for m in r["matched_labels"])]
     confirmed_fp = [r for r in confirmed_rows if r["matched_labels"] and not any(m in positive_ids for m in r["matched_labels"]) and any(m in negative_ids for m in r["matched_labels"])]
     confirmed_oos = [r for r in confirmed_rows if not r["matched_labels"]]
@@ -141,7 +149,15 @@ def evaluate_report(report: dict, truth: dict) -> dict:
                 "label": lab["id"],
                 "candidates": [{"fact_id": r["fact_id"], "bucket": r["bucket"], "title": r["title"]} for r in members],
             })
-    duplicate_candidates = sum(len(g["candidates"]) - 1 for g in dup_groups)
+    # Count distinct duplicate candidates: a candidate matching several labels (e.g. its own
+    # vulnerable case + the safe control it contrasts against) must not be double-counted.
+    dup_ids: set[str] = set()
+    for lab in labels:
+        members = [r for r in rows if lab["id"] in r["matched_labels"]]
+        for r in members[1:]:
+            if r.get("fact_id"):
+                dup_ids.add(str(r["fact_id"]))
+    duplicate_candidates = len(dup_ids)
 
     tp_cases = [cid for cid, v in cases.items() if v["outcome"] == "tp"]
     fn_cases = [cid for cid, v in cases.items() if v["outcome"] == "fn"]

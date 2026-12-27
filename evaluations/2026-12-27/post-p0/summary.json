@@ -1,0 +1,111 @@
+{
+  "schema_version": "agentloop-eval-v1",
+  "generated_at": "2026-12-27T23:53:16+0800",
+  "suite": "/path/to/repo/agentloop/benchmarks/micro.json",
+  "model": "(backend default)",
+  "entries": [
+    {
+      "label": "capabilities",
+      "run_id": "run_capabilities_235008_e73766",
+      "target": "examples/benchmark-capabilities/target",
+      "truth": "examples/benchmark-capabilities/evaluator/truth.json",
+      "error": null,
+      "status": "completed_with_residuals",
+      "summary": {
+        "positives_total": 4,
+        "negatives_total": 4,
+        "tp_cases": 4,
+        "fn_cases": 0,
+        "fp_cases": 0,
+        "tn_cases": 4,
+        "recall": 1.0,
+        "negative_fp_rate": 0.0,
+        "recall_cases": [
+          "case_001",
+          "case_003",
+          "case_005",
+          "case_007"
+        ],
+        "fn_case_ids": [],
+        "fp_case_ids": [],
+        "tn_case_ids": [
+          "case_002",
+          "case_004",
+          "case_006",
+          "case_008"
+        ],
+        "confirmed_total": 5,
+        "confirmed_true_positives": 5,
+        "confirmed_false_positives": 0,
+        "confirmed_out_of_scope": 0,
+        "candidate_precision": 1.0,
+        "duplicate_candidates": 2,
+        "duplicate_groups": [
+          {
+            "label": "case_003",
+            "candidates": [
+              {
+                "fact_id": "f_3acab1207c1270d5",
+                "bucket": "confirmed",
+                "title": "case_003 仅校验 user_id 忽略 tenant_id，导致跨租户同用户名越权读取"
+              },
+              {
+                "fact_id": "f_b695f01381422f90",
+                "bucket": "unverified_candidates",
+                "title": "case_003 仅比较 user_id 忽略 tenant_id 导致跨租户文档越权读取"
+              }
+            ]
+          },
+          {
+            "label": "case_007",
+            "candidates": [
+              {
+                "fact_id": "f_cb86e6ccc5cb761b",
+                "bucket": "confirmed",
+                "title": "api.case_007 提现检查与扣减未加锁导致 TOCTOU 并发竞争，累计提现可超过初始余额"
+              },
+              {
+                "fact_id": "f_15adc94baaa05943",
+                "bucket": "confirmed",
+                "title": "case_007 提款余额检查与扣款未加锁，并发请求可超额提取"
+              }
+            ]
+          }
+        ],
+        "runtime_validated_count": 0,
+        "buckets": {
+          "confirmed": 5,
+          "needs_validation": 0,
+          "unverified_candidates": 1,
+          "rejected": 0
+        },
+        "status": "completed_with_residuals",
+        "stop_reason": "lead_declared_residual_risk",
+        "tokens": {
+          "prompt": 589984,
+          "completion": 62470,
+          "total": 652454
+        },
+        "wall_time_seconds": 187.43,
+        "agents_total": 16,
+        "coverage": {
+          "code_files_total": 4,
+          "code_files_read": 4,
+          "unread_code_files": [],
+          "coverage_pct": 100.0
+        }
+      },
+      "stop_reason": "lead_declared_residual_risk",
+      "eval_path": "evaluations/2026-12-27/post-p0/capabilities/eval.json"
+    }
+  ],
+  "totals": {
+    "tp_cases": 4,
+    "positives_total": 4,
+    "fp_cases": 0,
+    "negatives_total": 4,
+    "duplicate_candidates": 2,
+    "tokens_total": 652454,
+    "errors": 0
+  }
+}

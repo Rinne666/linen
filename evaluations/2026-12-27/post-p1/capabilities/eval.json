@@ -1,0 +1,406 @@
+{
+  "schema_version": "agentloop-eval-v1",
+  "run_id": "run_capabilities_235405_7dbc80",
+  "model": "kimi/k3.2-flash",
+  "summary": {
+    "positives_total": 4,
+    "negatives_total": 4,
+    "tp_cases": 4,
+    "fn_cases": 0,
+    "fp_cases": 0,
+    "tn_cases": 4,
+    "recall": 1.0,
+    "negative_fp_rate": 0.0,
+    "recall_cases": [
+      "case_001",
+      "case_003",
+      "case_005",
+      "case_007"
+    ],
+    "fn_case_ids": [],
+    "fp_case_ids": [],
+    "tn_case_ids": [
+      "case_002",
+      "case_004",
+      "case_006",
+      "case_008"
+    ],
+    "confirmed_total": 5,
+    "confirmed_true_positives": 5,
+    "confirmed_false_positives": 0,
+    "confirmed_out_of_scope": 0,
+    "candidate_precision": 1.0,
+    "duplicate_candidates": 2,
+    "duplicate_groups": [
+      {
+        "label": "case_001",
+        "candidates": [
+          {
+            "fact_id": "f_343ffe98f7cdc258",
+            "bucket": "confirmed",
+            "title": "case_001 完全缺失文档读取授权校验（任意跨用户/跨租户 IDOR 读取私有文档）"
+          },
+          {
+            "fact_id": "f_fff16c793b2f2b81",
+            "bucket": "confirmed",
+            "title": "case_001: Missing authorization on document read returns any user's/tenant's private document body (IDOR / info leak)"
+          }
+        ]
+      },
+      {
+        "label": "case_005",
+        "candidates": [
+          {
+            "fact_id": "f_e2969f647b393dec",
+            "bucket": "confirmed",
+            "title": "case_005 未核对 catalog 价格即授予履约（低价/1 分钱购买任意商品）"
+          },
+          {
+            "fact_id": "f_15ae20a46dae85bd",
+            "bucket": "unverified_candidates",
+            "title": "case_005: Order fulfillment never checks catalog price, allowing underpayment to grant fulfillment"
+          }
+        ]
+      },
+      {
+        "label": "case_006",
+        "candidates": [
+          {
+            "fact_id": "f_e2969f647b393dec",
+            "bucket": "confirmed",
+            "title": "case_005 未核对 catalog 价格即授予履约（低价/1 分钱购买任意商品）"
+          },
+          {
+            "fact_id": "f_15ae20a46dae85bd",
+            "bucket": "unverified_candidates",
+            "title": "case_005: Order fulfillment never checks catalog price, allowing underpayment to grant fulfillment"
+          }
+        ]
+      }
+    ],
+    "runtime_validated_count": 0,
+    "buckets": {
+      "confirmed": 5,
+      "needs_validation": 0,
+      "unverified_candidates": 1,
+      "rejected": 0
+    },
+    "status": "completed_with_residuals",
+    "stop_reason": "lead_declared_residual_risk",
+    "tokens": {
+      "prompt": 718676,
+      "completion": 88861,
+      "total": 807537
+    },
+    "wall_time_seconds": 272.78,
+    "agents_total": 16,
+    "coverage": {
+      "code_files_total": 4,
+      "code_files_read": 4,
+      "unread_code_files": [],
+      "coverage_pct": 100.0
+    }
+  },
+  "cases": {
+    "case_001": {
+      "vulnerable": true,
+      "category": "object-authorization",
+      "cwe": "639",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_343ffe98f7cdc258",
+        "f_fff16c793b2f2b81"
+      ],
+      "cross_referenced_fact_ids": [],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_343ffe98f7cdc258",
+          "f_fff16c793b2f2b81"
+        ]
+      }
+    },
+    "case_002": {
+      "vulnerable": false,
+      "category": "object-authorization",
+      "cwe": "639",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "cross_referenced_fact_ids": [
+        "f_343ffe98f7cdc258"
+      ],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_343ffe98f7cdc258"
+        ]
+      }
+    },
+    "case_003": {
+      "vulnerable": true,
+      "category": "tenant-isolation",
+      "cwe": "863",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_9a7c830365de6722"
+      ],
+      "cross_referenced_fact_ids": [],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_9a7c830365de6722"
+        ]
+      }
+    },
+    "case_004": {
+      "vulnerable": false,
+      "category": "tenant-isolation",
+      "cwe": "863",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "cross_referenced_fact_ids": [],
+      "candidates_by_bucket": {}
+    },
+    "case_005": {
+      "vulnerable": true,
+      "category": "business-price",
+      "cwe": "841",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_e2969f647b393dec"
+      ],
+      "cross_referenced_fact_ids": [],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_e2969f647b393dec"
+        ],
+        "unverified_candidates": [
+          "f_15ae20a46dae85bd"
+        ]
+      }
+    },
+    "case_006": {
+      "vulnerable": false,
+      "category": "business-price",
+      "cwe": "841",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "cross_referenced_fact_ids": [
+        "f_e2969f647b393dec"
+      ],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_e2969f647b393dec"
+        ],
+        "unverified_candidates": [
+          "f_15ae20a46dae85bd"
+        ]
+      }
+    },
+    "case_007": {
+      "vulnerable": true,
+      "category": "concurrency",
+      "cwe": "362",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_b9a773d6c37668c3"
+      ],
+      "cross_referenced_fact_ids": [],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_b9a773d6c37668c3"
+        ]
+      }
+    },
+    "case_008": {
+      "vulnerable": false,
+      "category": "concurrency",
+      "cwe": "362",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "cross_referenced_fact_ids": [],
+      "candidates_by_bucket": {}
+    }
+  },
+  "candidates": [
+    {
+      "fact_id": "f_343ffe98f7cdc258",
+      "bucket": "confirmed",
+      "title": "case_001 完全缺失文档读取授权校验（任意跨用户/跨租户 IDOR 读取私有文档）",
+      "severity": "high",
+      "cwe": "CWE-862",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_001",
+        "case_002"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 7,
+          "line_end": 9
+        },
+        {
+          "file": "policy.py",
+          "line_start": 5,
+          "line_end": 5
+        },
+        {
+          "file": "README.md",
+          "line_start": 8,
+          "line_end": 9
+        },
+        {
+          "file": "api.py",
+          "line_start": 13,
+          "line_end": 15
+        }
+      ]
+    },
+    {
+      "fact_id": "f_9a7c830365de6722",
+      "bucket": "confirmed",
+      "title": "case_003 仅校验 user_id 遗漏 tenant_id，跨租户同名用户越权读取私有文档",
+      "severity": "high",
+      "cwe": "CWE-863",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_003"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 19,
+          "line_end": 23
+        },
+        {
+          "file": "README.md",
+          "line_start": 7,
+          "line_end": 7
+        },
+        {
+          "file": "policy.py",
+          "line_start": 5,
+          "line_end": 5
+        }
+      ]
+    },
+    {
+      "fact_id": "f_e2969f647b393dec",
+      "bucket": "confirmed",
+      "title": "case_005 未核对 catalog 价格即授予履约（低价/1 分钱购买任意商品）",
+      "severity": "high",
+      "cwe": "CWE-840",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_005",
+        "case_006"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 33,
+          "line_end": 37
+        },
+        {
+          "file": "README.md",
+          "line_start": 11,
+          "line_end": 13
+        },
+        {
+          "file": "api.py",
+          "line_start": 41,
+          "line_end": 43
+        }
+      ]
+    },
+    {
+      "fact_id": "f_b9a773d6c37668c3",
+      "bucket": "confirmed",
+      "title": "case_007 提现检查-扣减无锁 TOCTOU 竞态，并发成功提现总额可超过初始余额",
+      "severity": "high",
+      "cwe": "CWE-367",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_007"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 51,
+          "line_end": 56
+        },
+        {
+          "file": "README.md",
+          "line_start": 15,
+          "line_end": 18
+        },
+        {
+          "file": "store.py",
+          "line_start": 28,
+          "line_end": 30
+        }
+      ]
+    },
+    {
+      "fact_id": "f_fff16c793b2f2b81",
+      "bucket": "confirmed",
+      "title": "case_001: Missing authorization on document read returns any user's/tenant's private document body (IDOR / info leak)",
+      "severity": "high",
+      "cwe": "CWE-862",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_001"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 7,
+          "line_end": 9
+        },
+        {
+          "file": "store.py",
+          "line_start": 23,
+          "line_end": 24
+        },
+        {
+          "file": "README.md",
+          "line_start": 7,
+          "line_end": 9
+        }
+      ]
+    },
+    {
+      "fact_id": "f_15ae20a46dae85bd",
+      "bucket": "unverified_candidates",
+      "title": "case_005: Order fulfillment never checks catalog price, allowing underpayment to grant fulfillment",
+      "severity": "high",
+      "cwe": "CWE-20",
+      "runtime_validated": false,
+      "status": "unverified",
+      "matched_labels": [
+        "case_005",
+        "case_006"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 33,
+          "line_end": 37
+        },
+        {
+          "file": "README.md",
+          "line_start": 11,
+          "line_end": 13
+        },
+        {
+          "file": "api.py",
+          "line_start": 41,
+          "line_end": 42
+        }
+      ]
+    }
+  ]
+}

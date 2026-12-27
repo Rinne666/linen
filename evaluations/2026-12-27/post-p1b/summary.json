@@ -1,0 +1,96 @@
+{
+  "schema_version": "agentloop-eval-v1",
+  "generated_at": "2026-12-28T00:03:56+0800",
+  "suite": "/path/to/repo/agentloop/benchmarks/micro.json",
+  "model": "(backend default)",
+  "entries": [
+    {
+      "label": "capabilities",
+      "run_id": "run_capabilities_235932_cc6fc6",
+      "target": "examples/benchmark-capabilities/target",
+      "truth": "examples/benchmark-capabilities/evaluator/truth.json",
+      "error": null,
+      "status": "completed",
+      "summary": {
+        "positives_total": 4,
+        "negatives_total": 4,
+        "tp_cases": 4,
+        "fn_cases": 0,
+        "fp_cases": 0,
+        "tn_cases": 4,
+        "recall": 1.0,
+        "negative_fp_rate": 0.0,
+        "recall_cases": [
+          "case_001",
+          "case_003",
+          "case_005",
+          "case_007"
+        ],
+        "fn_case_ids": [],
+        "fp_case_ids": [],
+        "tn_case_ids": [
+          "case_002",
+          "case_004",
+          "case_006",
+          "case_008"
+        ],
+        "confirmed_total": 5,
+        "confirmed_true_positives": 5,
+        "confirmed_false_positives": 0,
+        "confirmed_out_of_scope": 0,
+        "candidate_precision": 1.0,
+        "duplicate_candidates": 1,
+        "duplicate_groups": [
+          {
+            "label": "case_007",
+            "candidates": [
+              {
+                "fact_id": "f_1f585ea8a549c962",
+                "bucket": "confirmed",
+                "title": "case_007 取款检查、授权与扣减未加锁导致并发超额取款（TOCTOU/竞争条件）"
+              },
+              {
+                "fact_id": "f_2f8e0e9398ef840e",
+                "bucket": "confirmed",
+                "title": "case_007 余额检查与扣减未加锁导致并发提现 TOCTOU 超额支出"
+              }
+            ]
+          }
+        ],
+        "runtime_validated_count": 1,
+        "buckets": {
+          "confirmed": 5,
+          "needs_validation": 0,
+          "unverified_candidates": 0,
+          "rejected": 0
+        },
+        "status": "completed",
+        "stop_reason": null,
+        "tokens": {
+          "prompt": 516119,
+          "completion": 62916,
+          "total": 579035
+        },
+        "wall_time_seconds": 263.8,
+        "agents_total": 16,
+        "coverage": {
+          "code_files_total": 4,
+          "code_files_read": 4,
+          "unread_code_files": [],
+          "coverage_pct": 100.0
+        }
+      },
+      "stop_reason": null,
+      "eval_path": "evaluations/2026-12-27/post-p1b/capabilities/eval.json"
+    }
+  ],
+  "totals": {
+    "tp_cases": 4,
+    "positives_total": 4,
+    "fp_cases": 0,
+    "negatives_total": 4,
+    "duplicate_candidates": 1,
+    "tokens_total": 579035,
+    "errors": 0
+  }
+}

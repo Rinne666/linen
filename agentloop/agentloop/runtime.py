@@ -20,6 +20,7 @@ import time
 
 from .backends import BackendError, build_backend
 from .capabilities import apply_tool_overrides, load_tool_overrides
+from .context import estimate_tokens, trim_messages_for_budget
 from .gates import (
     candidate_review_pair, evaluate_candidate, obligations_brief, review_obligations,
 )
@@ -254,6 +255,11 @@ class RunConfig:
     max_slice_lines: int = 100
     max_slices_per_turn: int = 4
     max_tool_result_chars: int = 24000  # capture-once cap for model-facing tool output
+    # Deterministic working-context budget (CC1): when the estimated prompt exceeds this,
+    # older tool results are archived to artifacts and replaced with short placeholders.
+    agent_context_token_budget: int = 80000
+    context_keep_recent_tool_turns: int = 3
+    max_concurrent_api_calls: int = 6  # OR5: global in-flight model-call backpressure
     review_candidates_per_task: int = 1
     max_runtime_verifications: int = 6
     sandbox_timeout_seconds: int = 45
@@ -326,6 +332,7 @@ class AgentLoopRunner:
         self.sandbox_runner = sandbox_runner
         self._runtime_lock = threading.Lock()
         self._runtime_reserved = 0
+        self._api_sem = threading.BoundedSemaphore(max(1, int(self.cfg.max_concurrent_api_calls or 1)))
         # Harness boundaries: per-run nonce for untrusted tool output frames and
         # content-addressed spill storage for capture-once truncation.
         self._tool_nonce = make_nonce()
@@ -333,6 +340,11 @@ class AgentLoopRunner:
 
     def _remaining_run_time(self) -> float:
         return self._run_deadline - time.monotonic()
+
+    def _chat(self, messages: list[dict], tools: list[dict], timeout: float, allow_tools: bool = True) -> dict:
+        """Single throttled model-call entry so parallel subagents share one backpressure gate."""
+        with self._api_sem:
+            return self.backend.chat(messages, tools, timeout=timeout, allow_tools=allow_tools)
 
     def stop(self, reason: str = "cancelled_by_user") -> None:
         self.cancel_event.set()
@@ -465,6 +477,11 @@ class AgentLoopRunner:
         text_nudges = 0
         terminal_state = "completed"
         terminal_error: str | None = None
+        repeat_guard_exempt = {
+            "finish", "finish_subagent", "spawn_subagent", "spawn_subagents",
+            "spawn_reviewers", "verify_runtime", "report_fact",
+        }
+        call_seen_steps: dict[str, set[int]] = {}
 
         for step_no in range(1, max_steps + 1):
             remaining = agent_deadline - time.monotonic()
@@ -483,9 +500,20 @@ class AgentLoopRunner:
                     "error": "token_budget_reached", "summary": summary, "fact_ids": produced_fact_ids,
                 }
 
+            # CC1: deterministic working-context trimming before every model call.
+            ctx_budget = int(self.cfg.agent_context_token_budget or 0)
+            if ctx_budget > 0 and estimate_tokens(messages) > ctx_budget:
+                messages, ctx_stats = trim_messages_for_budget(
+                    messages, ctx_budget,
+                    spill=lambda raw: self._artifact_store.put_bytes(raw),
+                    keep_recent_tool_turns=int(self.cfg.context_keep_recent_tool_turns),
+                )
+                self.store.record_step(self.run_id, agent_id, step_no, "context_compacted",
+                                       text=json.dumps(ctx_stats, ensure_ascii=False))
+
             call_timeout = min(self.cfg.per_api_call_timeout, remaining)
             try:
-                reply = self.backend.chat(messages, tools, timeout=call_timeout, allow_tools=True)
+                reply = self._chat(messages, tools, timeout=call_timeout, allow_tools=True)
                 api_retries = 0
             except BackendError as exc:
                 self.store.record_step(self.run_id, agent_id, step_no, "api_error", text=str(exc))
@@ -555,6 +583,19 @@ class AgentLoopRunner:
                 name, args = tc["name"], tc["arguments"]
                 if self.cancel_event.is_set():
                     result = {"ok": False, "error": "cancelled"}
+                elif name not in repeat_guard_exempt:
+                    sig = name + ":" + json.dumps(args if isinstance(args, dict) else {}, ensure_ascii=False, sort_keys=True, default=str)
+                    seen_steps = call_seen_steps.setdefault(sig, set())
+                    if len(seen_steps) >= 2:
+                        # LP2: the exact same tool invocation already ran in two earlier steps.
+                        result = {
+                            "ok": False, "error": "repeated_tool_call", "retryable": False,
+                            "detail": f"相同工具调用（{name}）已在 {len(seen_steps)} 个先前回合执行过且无新信息，本回合被拒绝。",
+                            "hint": "改用不同参数/工具，读取已有结果继续，或用 report_fact / finish_subagent 收尾。",
+                        }
+                    else:
+                        seen_steps.add(step_no)
+                        result = self._exec_tool(agent_id, role, depth, is_root, name, args, produced_fact_ids, turn_state=turn_state)
                 else:
                     result = self._exec_tool(agent_id, role, depth, is_root, name, args, produced_fact_ids, turn_state=turn_state)
                 raw_results.append(result if isinstance(result, dict) else {"value": result})
@@ -599,7 +640,7 @@ class AgentLoopRunner:
             if remaining > 0 and not self.cancel_event.is_set():
                 try:
                     messages.append({"role": "user", "content": "工具步数已达上限，禁止再调用工具，请立即用一段简洁文字总结当前结论与已提交的 fact_ids。"})
-                    reply = self.backend.chat(messages, tools, timeout=min(self.cfg.per_api_call_timeout, remaining), allow_tools=False)
+                    reply = self._chat(messages, tools, timeout=min(self.cfg.per_api_call_timeout, remaining), allow_tools=False)
                     self.tokens.add(reply.get("usage") or {})
                     forced_text = reply.get("content") or ""
                 except Exception:
@@ -704,11 +745,20 @@ class AgentLoopRunner:
                     "fact_ids": list(produced_fact_ids),
                     "suggested_followups": [str(s)[:300] for s in (args.get("suggested_followups") or [])[:5]],
                 }
-            return {"ok": False, "error": "unknown_tool", "detail": name}
+            return {
+                "ok": False, "error": "unknown_tool", "detail": name, "retryable": False,
+                "hint": "未知工具名；请使用当前角色可用的工具（不要重复调用不存在的工具名）。",
+            }
         except SourceAccessError as exc:
-            return {"ok": False, "error": "source_access_error", "detail": str(exc)}
+            return {
+                "ok": False, "error": "source_access_error", "detail": str(exc), "retryable": True,
+                "hint": "检查文件是否在冻結快照内（用 list_files / grep_source 确认相对路径与行号）。",
+            }
         except Exception as exc:
-            return {"ok": False, "error": "tool_exception", "detail": f"{type(exc).__name__}: {exc}"}
+            return {
+                "ok": False, "error": "tool_exception", "detail": f"{type(exc).__name__}: {exc}",
+                "retryable": False, "hint": "工具内部错误；修正参数一次，若仍失败请改用其他工具或收尾。",
+            }
 
     # ------------------------------------------------------------ tool impls
 
@@ -1136,6 +1186,11 @@ class AgentLoopRunner:
         configured = max(0, configured)
         return min(configured, max(0, int(self.cfg.max_agents)) // 4)
 
+    @staticmethod
+    def _task_sig(role: str, mission: str, context_fact_ids: list | None) -> tuple:
+        norm_mission = " ".join(str(mission or "").split()).lower()
+        return (str(role or ""), norm_mission, tuple(sorted(str(x) for x in (context_fact_ids or []))))
+
     def _tool_spawn(self, parent_agent_id: str, role: str, depth: int, is_root: bool, tool_name: str, args: dict) -> dict:
         can_spawn = (depth < self.cfg.max_depth) and (is_root or (self.cfg.allow_nested_spawn and role == "hunter")) and self.cfg.max_depth >= 1
         if not can_spawn:
@@ -1210,6 +1265,50 @@ class AgentLoopRunner:
                 "dropped_invalid_tasks": len(invalid_tasks),
                 "invalid_task_details": invalid_tasks[:5],
             }
+
+        # OR3: identical (role, normalized mission, context) tasks are never dispatched twice.
+        existing_sig: dict[tuple, dict] = {}
+        for a in self.store.list_nodes(self.run_id, "agent"):
+            # Only completed agents are dedupe targets: a still-running ancestor must never
+            # be returned as its own child's "duplicate" (would short-circuit nested spawns).
+            if a.get("role") == "lead" or a.get("state") != "completed":
+                continue
+            sig_a = self._task_sig(a.get("role") or "", a.get("mission") or "", a.get("context_fact_ids") or [])
+            existing_sig.setdefault(sig_a, a)
+        deduped_results: list[dict] = []
+        dedupe_info: list[dict] = []
+        remaining_tasks: list[dict] = []
+        batch_seen: set[tuple] = set()
+        for t in clean_tasks:
+            sig_t = self._task_sig(t["role"], t["mission"], t["context_fact_ids"])
+            ex = existing_sig.get(sig_t)
+            if ex is not None:
+                ex_facts = [
+                    n["id"] for n in all_facts
+                    if n.get("author_agent_id") == ex.get("id")
+                ]
+                deduped_results.append({
+                    "ok": True, "agent_id": ex.get("id"),
+                    "role": ex.get("role"), "state": ex.get("state"),
+                    "summary": (ex.get("summary") or "")[:3000], "fact_ids": ex_facts,
+                    "deduplicated": True, "duplicate_of": ex.get("id"),
+                })
+                dedupe_info.append({"role": t["role"], "existing_agent_id": ex.get("id"), "state": ex.get("state")})
+            elif sig_t in batch_seen:
+                # duplicate inside the same spawn call: keep only the first
+                dedupe_info.append({"role": t["role"], "existing_agent_id": None, "state": "duplicate_in_batch"})
+            else:
+                batch_seen.add(sig_t)
+                remaining_tasks.append(t)
+        clean_tasks = remaining_tasks
+        if not clean_tasks and deduped_results:
+            if tool_name == "spawn_subagent" and len(deduped_results) == 1:
+                return deduped_results[0]
+            out_d = {"ok": True, "spawned": 0, "results": deduped_results, "deduplicated": dedupe_info}
+            return out_d
+        if deduped_results or dedupe_info:
+            # fallthrough path below includes deduped entries in final results
+            pass
 
         review_roles = ("verifier", "record_verifier", "reproducer")
         with self._spawn_lock:
@@ -1303,8 +1402,12 @@ class AgentLoopRunner:
                 "fact_ids": res.get("fact_ids", []), "suggested_followups": res.get("suggested_followups", []),
                 **({"error": res["error"]} if res.get("error") else {}),
             })
+        out = deduped_results + out
 
         payload: dict = {"ok": True, "results": out}
+        if dedupe_info:
+            payload["deduplicated"] = dedupe_info
+            payload["spawned"] = len(spawned_nodes)
         if overflow:
             payload["dropped_by_budget"] = overflow
         if dropped_ctx:
@@ -1312,7 +1415,7 @@ class AgentLoopRunner:
         if invalid_tasks:
             payload["dropped_invalid_tasks"] = len(invalid_tasks)
             payload["invalid_task_details"] = invalid_tasks[:5]
-        if tool_name == "spawn_subagent" and len(out) == 1:
+        if tool_name == "spawn_subagent" and len(out) == 1 and not deduped_results:
             single = dict(out[0])
             if overflow:
                 single["dropped_by_budget"] = overflow
