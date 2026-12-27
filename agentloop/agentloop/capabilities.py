@@ -34,10 +34,7 @@ MAX_TEXT_CHARS = 200_000
 _TOOL_DESC_MAX = 8000
 _PARAM_DESC_MAX = 2000
 _DEFAULT_STR_MAX = 4000
-_CRITICAL_TOOLS = frozenset({
-    "report_fact", "verify_runtime", "finish", "finish_subagent",
-    "spawn_subagent", "spawn_subagents", "spawn_reviewers",
-})
+from .tool_registry import is_security_critical as _is_security_critical
 
 
 class CapabilityError(Exception):
@@ -73,7 +70,7 @@ def build_tool_catalog() -> list[dict]:
                     "description": s.get("description") or "",
                     "schema": s.get("parameters") or {"type": "object", "properties": {}, "required": []},
                     "roles": [],
-                    "security_critical": key in _CRITICAL_TOOLS,
+                    "security_critical": bool(_is_security_critical(key)),
                 }
                 by_key[key] = entry
                 out.append(entry)

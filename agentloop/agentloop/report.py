@@ -10,6 +10,7 @@ from .gates import (
     open_plan_items, open_questions, verdict_conflicts,
 )
 from .redact import redact_text
+from .telemetry import aggregate_agent_telemetry
 from .runtime import CODE_EXTS
 
 
@@ -128,12 +129,6 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
     by_role: dict[str, int] = {}
     by_state: dict[str, int] = {}
     max_depth = 0
-    peak_by_role: dict[str, int] = {}
-    archived_tool_results = 0
-    compactions = 0
-    budget_hits = 0
-    model_calls = 0
-    pack_truncated = 0
     for a in agents:
         t = a.get("tokens") or {}
         for k in tokens:
@@ -143,23 +138,9 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
         st = a.get("state", "unknown")
         by_state[st] = by_state.get(st, 0) + 1
         max_depth = max(max_depth, int(a.get("depth") or 0))
-        tel = a.get("telemetry") or {}
-        peak_by_role[role] = max(peak_by_role.get(role, 0), int(tel.get("context_tokens_peak") or 0))
-        archived_tool_results += int(tel.get("archived_tool_results") or 0)
-        compactions += int(tel.get("compactions") or 0)
-        budget_hits += int(tel.get("context_budget_hits") or 0)
-        model_calls += int(tel.get("model_calls") or 0)
-        pack_truncated += int(tel.get("context_pack_truncated") or 0)
+    context_metrics = aggregate_agent_telemetry(agents)
     prompt_total = int(tokens.get("prompt") or 0)
     cached_total = int(tokens.get("cached") or 0)
-    context_metrics = {
-        "context_tokens_peak_by_role": peak_by_role,
-        "archived_tool_results": archived_tool_results,
-        "compactions": compactions,
-        "context_budget_hits": budget_hits,
-        "context_budget_hit_rate": round(budget_hits / model_calls, 4) if model_calls else 0.0,
-        "context_pack_truncated": pack_truncated,
-    }
 
     now = time.time()
     created_at = float(run.get("created_at") or now)
