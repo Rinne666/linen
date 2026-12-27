@@ -22,7 +22,7 @@ python3 -m agentloop run --backend scripted --delay-ms 0 --format markdown
 export OPENAI_API_KEY="..."   # 本机 magpie 也可不传，回退内存 Bearer "magpie"
 python3 -m agentloop run --backend openai --target /path/to/repo --format markdown
 
-# 离线单元测试（136 项：133 通过 + 3 项真实 Docker 测试默认跳过）
+# 离线单元测试（145 项：142 通过 + 3 项真实 Docker 测试默认跳过）
 python3 -m unittest discover -s tests
 
 # 真实 Docker 沙箱差分 E2E（需 Docker daemon + 本地 python:3.12-slim-bookworm）
@@ -49,7 +49,7 @@ python3 -m agentloop verify-sandbox --job examples/sandbox_jobs/sqli_diff.json -
 | `agentloop/process_view.py` | 8 阶段过程网映射与事件流回放帧（不泄露未来裁决） |
 | `agentloop/server.py` | 本机 HTTP API、项目管理分组、Origin/Content-Type CSRF 防护、artifact 下载；`/` 控制台外壳、`/workbench` 302 到 `/#/workbench` |
 | `agentloop/auth.py` | 可选单管理员登录（`--auth`/`AGENTLOOP_AUTH=1`）：scrypt/PBKDF2 密码、HS256 JWT、setup token、登录限速、注销/改密撤销；Key 文件在 `runs_root/_auth/`，永不对外提供 |
-| `agentloop/capabilities.py` | 能力目录：`build_tool_catalog`（从 runtime 派生的 17 工具（含 lead 专属 update_plan/update_question）只读矩阵）+ `CapabilityStore` SQLite overlay（只覆盖 description/标量默认值，新 run 生效，append-only 审计）+ `SkillStore`（`skills/<name>/SKILL.md` confined CRUD） |
+| `agentloop/capabilities.py` | 能力目录：`build_tool_catalog`（从 runtime 派生的 19 工具（含记忆检索/退役与 lead 专属计划工具）只读矩阵）+ `CapabilityStore` SQLite overlay（只覆盖 description/标量默认值，新 run 生效，append-only 审计）+ `SkillStore`（`skills/<name>/SKILL.md` confined CRUD） |
 | `agentloop/skills/` | 3 个 agentskills 风格参考技能（`codeaudit`、`evidence-gates`、`sandbox-runtime-verification`）；控制台可编辑，运行时 Skill 元工具尚未接入 |
 | `agentloop/static/` | `index.html`+`shell.css`+`app.js`+`views/` ARTEX 风格统一控制台（分组侧边栏/全局搜索/运行总览/项目工作台/运行详情六标签含会话记录/候选发现/系统设置/工具目录 `views/tools.js`/技能库 `views/skills.js`）；旧 `workbench.html` 已退役，项目管理+发起审计+径向过程图并入 `views/workbench.js`，`views/radial.js` 直接挂载 `audit-radial.js` 到 `#/workbench` 与运行详情「过程图谱」；`/workbench` 302 到 `/#/workbench` |
 

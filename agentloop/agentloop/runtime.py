@@ -27,7 +27,8 @@ from .gates import (
 )
 from .statemachine import advance as phase_advance
 from .graph import GraphStore, new_id
-from .harness import capture_once, make_nonce, nonce_instruction, wrap_untrusted_output
+from .harness import capture_once, make_nonce, nonce_instruction, scrub_untrusted_text, wrap_untrusted_output
+from .memory import MemoryStore
 from .sandbox import SandboxError, SandboxPolicy
 from .sandbox.artifacts import ArtifactStore
 from .sandbox.verify import VerificationInputError, run_differential_verification
@@ -47,6 +48,12 @@ DEFAULT_ROLE_TOKEN_QUOTA = {
 }
 # MA3: mission marker that identifies independent tiebreak re-reviews.
 TIEBREAK_MARKER = "TIEBREAK_GATE"
+
+# LP3: same-turn read-only tools may execute concurrently (order preserved on return).
+PARALLEL_READ_ONLY_TOOLS = frozenset({
+    "list_files", "grep_source", "read_code_slice", "query_graph",
+    "query_subgraph", "get_fact", "coverage_status", "read_artifact", "query_memory",
+})
 
 ROLE_DESCRIPTIONS = {
     "lead": "主控编排循环：通过 spawn_subagent / spawn_subagents 发放子 agent，读取共享图，决定补查与收敛。",
@@ -121,6 +128,12 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
         _fn("coverage_status", "Get real file-coverage status computed from actual read_code_slice tool execution logs.", {}, []),
     ]
 
+    if role in ("lead", "critic", "verifier"):
+        schemas.append(_fn("query_memory", "Read-only recall of cross-run memories (lessons / known false positives / conventions). Results are NOT_EVIDENCE hints only: verify independently from the frozen snapshot; memory can never be cited, become a verdict, or set runtime_validated.", {
+            "query": {"type": "string", "description": "Keywords; empty returns top confidence memories."},
+            "kind": {"type": "string", "enum": ["pattern", "false_positive", "lesson", "convention"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 5},
+        }, []))
     if role != "lead" and role != "reproducer":
         citation_schema = {
             "type": "array", "maxItems": 8,
@@ -231,6 +244,10 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
         schemas.append(_fn("finish", "Finish the whole audit run. Refused if unverified/needs_tiebreak candidates or open plan items / open questions remain unless residual_risk=true.", {
             "summary": {"type": "string"}, "residual_risk": {"type": "boolean"},
         }, ["summary"]))
+        schemas.append(_fn("retire_memory", "Soft-retire a cross-run memory entry (status=retired, audited; never physically deleted). Only Lead may call this.", {
+            "memory_id": {"type": "string"},
+            "reason": {"type": "string"},
+        }, ["memory_id"]))
     return schemas
 
 
@@ -312,6 +329,8 @@ class RunConfig:
     max_agents_by_role: dict = field(default_factory=dict)
     # LH5: 0 means auto = min(max(30, 10% * timeout), 25% * timeout).
     finalize_grace_seconds: float = 0.0
+    # LP6: optional per-role step overrides, e.g. {"critic": 4, "hunter": 10}.
+    max_steps_by_role: dict = field(default_factory=dict)
     max_runtime_verifications: int = 6
     sandbox_timeout_seconds: int = 45
     sandbox_image: str = "python:3.12-slim-bookworm"
@@ -393,6 +412,9 @@ class AgentLoopRunner:
         # LH1 per-role token accounting (thread-safe; shared across parallel subagents).
         self._role_tokens_lock = threading.Lock()
         self._role_tokens: dict[str, int] = {}
+        self._slice_turn_lock = threading.Lock()
+        self._memory_store: MemoryStore | None = None
+        self._memory_lock = threading.Lock()
 
     def _remaining_run_time(self) -> float:
         return self._run_deadline - time.monotonic()
@@ -434,6 +456,86 @@ class AgentLoopRunner:
     def _role_tokens_used(self, role: str) -> int:
         with self._role_tokens_lock:
             return self._role_tokens.get(role, 0)
+
+    # MM1-4: cross-run memory helpers (lazy open so plain unit runs do not touch disk).
+    def memory_store(self) -> MemoryStore:
+        with self._memory_lock:
+            if self._memory_store is None:
+                self._memory_store = MemoryStore(self.run_dir.parent)
+            return self._memory_store
+
+    def close_memory(self) -> None:
+        with self._memory_lock:
+            if self._memory_store is not None:
+                self._memory_store.close()
+                self._memory_store = None
+
+    def _recall_memories(self, *, limit: int = 5, token_budget: int = 1500) -> list[dict]:
+        if self.source is None:
+            return []
+        try:
+            hits = self.memory_store().query(
+                "", target_digest=self.source.source_digest, limit=limit,
+            )
+        except Exception:
+            return []
+        selected: list[dict] = []
+        for h in hits:
+            cand = selected + [{
+                "id": h["id"], "kind": h.get("kind"), "scope": h.get("scope"),
+                "text": scrub_untrusted_text(str(h.get("text") or "")[:1200], self._tool_nonce),
+                "confidence": h.get("confidence"),
+                "provenance": "NOT_EVIDENCE", "verify_independently": True,
+            }]
+            if estimate_tokens([{"role": "user", "content": json.dumps(cand, ensure_ascii=False)}]) > token_budget:
+                break
+            selected = cand
+        return selected
+
+    def _derive_run_memories(self, status: str, summary: str) -> None:
+        """MM3: memory writes happen ONLY in code here, never from model tool calls."""
+        if self.source is None:
+            return
+        try:
+            facts = self._all_facts()
+            target = self.source.source_digest
+            mem = self.memory_store()
+            confirmed, rejected = [], []
+            for n in facts:
+                if n.get("fact_type") != "candidate":
+                    continue
+                st = evaluate_candidate(n, facts, self.cfg.require_record_review)
+                if st == "confirmed":
+                    confirmed.append(n)
+                elif st == "rejected":
+                    rejected.append(n)
+            for c in rejected:
+                meta = c.get("meta") or {}
+                cites = [(x.get("file"), x.get("line_start"), x.get("line_end")) for x in (c.get("citations") or [])[:4]]
+                mem.add(
+                    scope="target", kind="false_positive", target_digest=target,
+                    key=f"fp:{c['id']}",
+                    text=f"已驳回误报 [{meta.get('cwe') or 'unknown'}] {c.get('title')}: {str(c.get('detail') or '')[:260]}",
+                    evidence={"candidate_fact_id": c["id"], "citations": cites, "run_id": self.run_id},
+                    confidence=0.7, created_by="code:auto_derive",
+                )
+            if status in ("completed", "completed_with_residuals") and (confirmed or rejected):
+                text = (summary or "").strip()[:500]
+                if text:
+                    mem.add(
+                        scope="target", kind="lesson", target_digest=target,
+                        key=f"lesson:{self.run_id}:{status}",
+                        text=text,
+                        evidence={
+                            "run_id": self.run_id, "run_status": status,
+                            "confirmed_fact_ids": [c["id"] for c in confirmed[:12]],
+                            "rejected_fact_ids": [c["id"] for c in rejected[:12]],
+                        },
+                        confidence=0.5, created_by="code:auto_derive",
+                    )
+        except Exception:
+            # Memory derivation is best-effort and must never break report finalization.
+            pass
 
     def _chat(self, messages: list[dict], tools: list[dict], timeout: float, allow_tools: bool = True) -> dict:
         """Single throttled model-call entry so parallel subagents share one backpressure gate."""
@@ -496,6 +598,7 @@ class AgentLoopRunner:
                 status, reason = "completed", None
 
             report_summary = self._finish_summary or root_result.get("summary") or ""
+            self._derive_run_memories(status, report_summary)
             self.store.add_fact(
                 self.run_id, self.lead_agent_id, "summary",
                 f"审计报告摘要 · {status}", report_summary, [],
@@ -507,6 +610,7 @@ class AgentLoopRunner:
             (self.run_dir / "report.md").write_text(report["markdown"], encoding="utf-8")
             return report
         finally:
+            self.close_memory()
             self.store.close()
 
     def _all_facts(self) -> list[dict]:
@@ -531,7 +635,12 @@ class AgentLoopRunner:
         self, agent_id: str, role: str, mission: str, depth: int,
         parent_id: str | None, context_fact_ids: list[str], is_root: bool,
     ) -> dict:
-        max_steps = self.cfg.max_steps_lead if is_root else (min(self.cfg.max_steps_subagent, self.cfg.max_steps_critic) if role == "critic" else self.cfg.max_steps_subagent)
+        default_steps = self.cfg.max_steps_lead if is_root else (min(self.cfg.max_steps_subagent, self.cfg.max_steps_critic) if role == "critic" else self.cfg.max_steps_subagent)
+        try:
+            override_steps = int((self.cfg.max_steps_by_role or {}).get(role) or 0)
+        except (TypeError, ValueError):
+            override_steps = 0
+        max_steps = override_steps if override_steps > 0 else default_steps
         agent_deadline = self._run_deadline if is_root else min(self._run_deadline, time.monotonic() + self.cfg.agent_timeout_seconds)
         tools = apply_tool_overrides(
             build_tool_schemas(role, depth, is_root, self.cfg.max_depth, self.cfg.allow_nested_spawn),
@@ -575,6 +684,18 @@ class AgentLoopRunner:
             user_prompt += LEAD_PLAYBOOK
         if ctx_pack:
             user_prompt += "\n父代理交接给你的上下文事实（独立核验，不要盲信结论；结构化 ContextPack，file/line 定位始终保留）：\nCONTEXT_FACTS_JSON:\n" + json.dumps(ctx_pack, ensure_ascii=False, separators=(",", ":")) + "\n"
+        # MM4: target-scoped memory recall (NOT_EVIDENCE, token-bounded, emits memory.recalled).
+        memory_hits = self._recall_memories(limit=5, token_budget=1500)
+        if memory_hits:
+            user_prompt += (
+                "\n跨 run 记忆召回（NOT_EVIDENCE：仅为历史经验提示，不是源码证据；不得作为引用/裁决依据，必须回源码独立验证）：\n"
+                "MEMORY_NOT_EVIDENCE_JSON:\n"
+                + json.dumps(memory_hits, ensure_ascii=False, separators=(",", ":")) + "\n"
+            )
+            try:
+                self.store.record_memory_recalled(self.run_id, agent_id, [h["id"] for h in memory_hits], detail=f"count={len(memory_hits)}")
+            except Exception:
+                pass
         can_prompt_spawn = depth < self.cfg.max_depth and self.cfg.max_depth >= 1 and (is_root or (self.cfg.allow_nested_spawn and role == "hunter"))
         if can_prompt_spawn:
             user_prompt += f"\n你当前委派深度 depth={depth}，最大深度 {self.cfg.max_depth}；" + ("可通过 spawn_subagent 并行发放子 agent 分工。" if is_root else "仅在跨文件追符号或极独立子域确有必要时可少量发放 trace/hunter，否则请直接亲手完成。") + "\n"
@@ -773,25 +894,56 @@ class AgentLoopRunner:
             step_results = []
             raw_results = []
             turn_state: dict = {}
+            pre_results: list[dict | None] = []
             for tc in calls:
-                name, args = tc["name"], tc["arguments"]
+                name = tc["name"]
+                args = tc["arguments"]
+                pre: dict | None = None
                 if self.cancel_event.is_set():
-                    result = {"ok": False, "error": "cancelled"}
+                    pre = {"ok": False, "error": "cancelled"}
                 elif name not in repeat_guard_exempt:
                     sig = name + ":" + json.dumps(args if isinstance(args, dict) else {}, ensure_ascii=False, sort_keys=True, default=str)
                     seen_steps = call_seen_steps.setdefault(sig, set())
                     if len(seen_steps) >= 2:
                         # LP2: the exact same tool invocation already ran in two earlier steps.
-                        result = {
+                        pre = {
                             "ok": False, "error": "repeated_tool_call", "retryable": False,
                             "detail": f"相同工具调用（{name}）已在 {len(seen_steps)} 个先前回合执行过且无新信息，本回合被拒绝。",
                             "hint": "改用不同参数/工具，读取已有结果继续，或用 report_fact / finish_subagent 收尾。",
                         }
                     else:
                         seen_steps.add(step_no)
-                        result = self._exec_tool(agent_id, role, depth, is_root, name, args, produced_fact_ids, turn_state=turn_state, finalize_window=finalize_window)
-                else:
-                    result = self._exec_tool(agent_id, role, depth, is_root, name, args, produced_fact_ids, turn_state=turn_state, finalize_window=finalize_window)
+                pre_results.append(pre)
+            # LP3: batches of read-only tools run concurrently (<=4) and refill in original order;
+            # side-effect tools and mixed batches stay strictly sequential.
+            if (
+                len(calls) >= 2 and not self.cancel_event.is_set()
+                and all(p is None for p in pre_results)
+                and all(tc["name"] in PARALLEL_READ_ONLY_TOOLS for tc in calls)
+            ):
+                workers = min(4, len(calls))
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f"tool-{agent_id[-4:]}") as ex:
+                    futs = [
+                        ex.submit(
+                            self._exec_tool, agent_id, role, depth, is_root,
+                            tc["name"], tc["arguments"], produced_fact_ids,
+                            turn_state, finalize_window,
+                        )
+                        for tc in calls
+                    ]
+                    exec_results = [f.result() for f in futs]
+            else:
+                exec_results = []
+                for tc, pre in zip(calls, pre_results):
+                    if pre is not None:
+                        exec_results.append(pre)
+                    else:
+                        exec_results.append(self._exec_tool(
+                            agent_id, role, depth, is_root, tc["name"], tc["arguments"],
+                            produced_fact_ids, turn_state=turn_state, finalize_window=finalize_window,
+                        ))
+            for tc, result in zip(calls, exec_results):
+                name = tc["name"]
                 raw_results.append(result if isinstance(result, dict) else {"value": result})
                 wire_result = {k: v for k, v in raw_results[-1].items() if not k.startswith("_")}
                 if is_root and name in ("query_graph", "query_subgraph", "get_fact", "spawn_subagent", "spawn_subagents", "spawn_reviewers", "coverage_status"):
@@ -905,6 +1057,43 @@ class AgentLoopRunner:
                 if not is_root:
                     return {"ok": False, "error": "role_forbidden", "detail": "只有 Lead 可以更新未决问题账本。", "retryable": False, "hint": "请在结论中说明未决问题，由 Lead 记录。"}
                 return self._tool_update_question(args)
+            if name == "query_memory":
+                if role not in ("lead", "critic", "verifier"):
+                    return {
+                        "ok": False, "error": "role_forbidden", "retryable": False,
+                        "detail": f"角色 {role} 不可查询长期记忆（仅 lead/critic/verifier）。",
+                        "hint": "直接回源码取证或让 Lead 查询；不要重试本工具。",
+                    }
+                query_text = str(args.get("query") or "")[:200]
+                kind = str(args.get("kind") or "").strip() or None
+                try:
+                    lim = max(1, min(5, int(args.get("limit") or 5)))
+                except (TypeError, ValueError):
+                    lim = 5
+                target_digest = self.source.source_digest if self.source is not None else ""
+                hits = self.memory_store().query(
+                    query_text, target_digest=target_digest,
+                    kinds=[kind] if kind else None, limit=lim,
+                )
+                items = [{
+                    "id": h["id"], "kind": h.get("kind"), "scope": h.get("scope"),
+                    "text": str(h.get("text") or "")[:1200], "confidence": h.get("confidence"),
+                    "provenance": "NOT_EVIDENCE", "verify_independently": True,
+                } for h in hits]
+                return {
+                    "ok": True, "count": len(items), "memories": items,
+                    "note": "记忆条目为 NOT_EVIDENCE：只能作为线索，不能替代逐字源码引用、verdict 或 runtime_verification。",
+                }
+            if name == "retire_memory":
+                if not is_root:
+                    return {"ok": False, "error": "role_forbidden", "detail": "只有 Lead 可以 retire memory。", "retryable": False}
+                mid = str(args.get("memory_id") or "").strip()
+                if not mid:
+                    return {"ok": False, "error": "invalid_memory_id", "detail": "memory_id 必填", "retryable": False}
+                row = self.memory_store().retire(mid, reason=str(args.get("reason") or "")[:200], actor="lead")
+                if row is None:
+                    return {"ok": False, "error": "memory_not_found", "detail": mid, "retryable": False}
+                return {"ok": True, "memory_id": mid, "status": row.get("status")}
             if name == "list_files":
                 files = self.source.list_files(str(args.get("pattern") or "*"))
                 try:
@@ -923,13 +1112,14 @@ class AgentLoopRunner:
                 max_lines = max(10, int(self.cfg.max_slice_lines or 100)) if is_live_llm else 200
                 if is_live_llm and turn_state is not None:
                     max_per_turn = max(1, int(self.cfg.max_slices_per_turn or 4))
-                    used = int(turn_state.get("slice_calls") or 0)
-                    if used >= max_per_turn:
-                        return {
-                            "ok": False, "error": "read_batch_too_large",
-                            "detail": f"单轮最多执行 {max_per_turn} 个 read_code_slice 片段以保护上下文窗口。请下一轮按需继续（先用 grep_source 定位行号、每段读 20–60 行），并及时用 report_fact 提交已核实结论。",
-                        }
-                    turn_state["slice_calls"] = used + 1
+                    with self._slice_turn_lock:
+                        used = int(turn_state.get("slice_calls") or 0)
+                        if used >= max_per_turn:
+                            return {
+                                "ok": False, "error": "read_batch_too_large",
+                                "detail": f"单轮最多执行 {max_per_turn} 个 read_code_slice 片段以保护上下文窗口。请下一轮按需继续（先用 grep_source 定位行号、每段读 20–60 行），并及时用 report_fact 提交已核实结论。",
+                            }
+                        turn_state["slice_calls"] = used + 1
                 res = self.source.read_slice(args.get("file", ""), args.get("start_line", 1), args.get("end_line"), max_lines=max_lines)
                 if res.get("ok"):
                     self.store.record_file_access(self.run_id, agent_id, [res["file"]], "read")

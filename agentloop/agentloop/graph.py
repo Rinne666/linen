@@ -437,6 +437,13 @@ class GraphStore:
             return d
         return self._tx(work)
 
+    def record_memory_recalled(self, run_id: str, agent_id: str, memory_ids: list[str], detail: str = "") -> None:
+        def work():
+            self._emit(run_id, "memory.recalled", {
+                "agent_id": agent_id, "memory_ids": [str(x) for x in memory_ids[:20]], "detail": str(detail or "")[:200],
+            })
+        self._tx(work)
+
     def record_phase(self, run_id: str, agent_id: str, phase: str, event: str, detail: str = "") -> None:
         """LP1: persist an explicit state-machine transition for replay/resume/tests."""
         def work():

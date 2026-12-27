@@ -21,6 +21,7 @@ from .capabilities import (
 from .fs_picker import FsPickerError, list_directories, pick_directory_native
 from .git_source import GitSourceError, clone_github_repo
 from .graph import GraphStore
+from .memory import MemoryStore
 from .process_view import build_process_payload, build_replay_payload
 from .projects import ProjectRegistry, RUN_MAP_UNGROUPED
 from .runtime import AgentLoopRunner, CODE_EXTS, evaluate_candidate
@@ -564,6 +565,25 @@ def make_handler(
             if path == "/api/skills/missing":
                 self._json(200, {"missing": []})
                 return
+            if path == "/api/memory":
+                mem = MemoryStore(manager.runs_root)
+                try:
+                    status = (qs.get("status") or [None])[0]
+                    kind = (qs.get("kind") or [None])[0]
+                    scope = (qs.get("scope") or [None])[0]
+                    try:
+                        limit = int((qs.get("limit") or ["100"])[0])
+                    except ValueError:
+                        limit = 100
+                    self._json(200, {
+                        "memories": mem.list(scope=scope, kind=kind, status=status, limit=limit),
+                        "stats": mem.stats(),
+                        "audit": mem.audit_log(50),
+                        "note": "Memory is NOT_EVIDENCE history; target-scoped rows are only recalled by runs with the same source_digest.",
+                    })
+                finally:
+                    mem.close()
+                return
             if path.startswith("/api/skills/"):
                 parts = [urllib.parse.unquote(x) for x in path[len("/api/skills/"):].split("/")]
                 name = parts[0] if parts else ""
@@ -760,6 +780,20 @@ def make_handler(
                     )
                     cap_store.record_audit("skill", res["name"], "create", "")
                     self._json(201, res)
+                    return
+                if path.startswith("/api/memory/") and path.endswith("/retire"):
+                    mid = urllib.parse.unquote(path[len("/api/memory/"): -len("/retire")]).strip("/")
+                    body = self._read_json()
+                    body = body if isinstance(body, dict) else {}
+                    mem = MemoryStore(manager.runs_root)
+                    try:
+                        row = mem.retire(mid, reason=str(body.get("reason") or "")[:200], actor="console")
+                    finally:
+                        mem.close()
+                    if row is None:
+                        self._json(404, {"detail": f"memory not found: {mid}"})
+                        return
+                    self._json(200, {"ok": True, "memory": row})
                     return
                 if path.startswith("/api/tools/") and path.endswith("/reset"):
                     key = urllib.parse.unquote(path[len("/api/tools/"): -len("/reset")]).strip("/")
