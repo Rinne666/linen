@@ -12,10 +12,10 @@ COPY agentloop/examples ./examples
 
 RUN mkdir -p /data/runs
 
-EXPOSE 7100
+EXPOSE 8790
 VOLUME /data
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s \
-  CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7100/api/health', timeout=3)" || exit 1
+  CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8790/api/health', timeout=3)" || exit 1
 
-CMD ["python3", "-m", "agentloop", "serve", "--host", "0.0.0.0", "--port", "7100", "--runs-root", "/data/runs"]
+CMD ["python3", "-m", "agentloop", "serve", "--host", "0.0.0.0", "--port", "8790", "--runs-root", "/data/runs"]

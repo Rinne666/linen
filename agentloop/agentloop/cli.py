@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_serve = sub.add_parser("serve", help="Start HTTP server and graph workbench UI")
     p_serve.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
-    p_serve.add_argument("--port", type=int, default=int(os.environ.get("PORT", "7100")))
+    p_serve.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8790")))
     p_serve.add_argument("--runs-root", default=None)
     p_serve.add_argument("--target", default=None)
     p_serve.add_argument("--auth", action="store_true", help="enable single-admin login (also AGENTLOOP_AUTH=1)")

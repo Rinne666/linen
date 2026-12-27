@@ -12,7 +12,7 @@
 ```bash
 cd /path/to/repo/agentloop
 
-# Web 工作台（默认读 PORT 或 7100；绑定 127.0.0.1）
+# Web 控制台（默认读 PORT 或 8790；绑定 127.0.0.1）
 python3 -m agentloop serve --host 127.0.0.1 --port 8790
 
 # 离线 scripted 审计（无需 Key，无需 Docker；示例靶场含 1 个 HMAC 上游未证候选，故诚实输出 completed_with_residuals，退出码 0）
@@ -22,7 +22,7 @@ python3 -m agentloop run --backend scripted --delay-ms 0 --format markdown
 export OPENAI_API_KEY="..."   # 本机 magpie 也可不传，回退内存 Bearer "magpie"
 python3 -m agentloop run --backend openai --target /path/to/repo --format markdown
 
-# 离线单元测试（59 项：56 通过 + 3 项真实 Docker 测试默认跳过）
+# 离线单元测试（77 项：74 通过 + 3 项真实 Docker 测试默认跳过）
 python3 -m unittest discover -s tests
 
 # 真实 Docker 沙箱差分 E2E（需 Docker daemon + 本地 python:3.12-slim-bookworm）
@@ -45,7 +45,7 @@ python3 -m agentloop verify-sandbox --job examples/sandbox_jobs/sqli_diff.json -
 | `agentloop/harness.py` | 运行边界harness：nonce 工具输出数据帧（防伪造边界）+ capture-once 单点截断/artifacts 全文落盘 |
 | `agentloop/report.py` | 报告投影：静态 `confirmed` 与最新一次 `runtime_validated` 分列 |
 | `agentloop/process_view.py` | 8 阶段过程网映射与事件流回放帧（不泄露未来裁决） |
-| `agentloop/server.py` | 本机 HTTP API、项目管理分组、Origin/Content-Type CSRF 防护、artifact 下载；`/` 控制台外壳、`/workbench` 旧工作台 |
+| `agentloop/server.py` | 本机 HTTP API、项目管理分组、Origin/Content-Type CSRF 防护、artifact 下载；`/` 控制台外壳、`/workbench` 302 到 `/#/workbench` |
 | `agentloop/auth.py` | 可选单管理员登录（`--auth`/`AGENTLOOP_AUTH=1`）：scrypt/PBKDF2 密码、HS256 JWT、setup token、登录限速、注销/改密撤销；Key 文件在 `runs_root/_auth/`，永不对外提供 |
 | `agentloop/capabilities.py` | 能力目录：`build_tool_catalog`（从 runtime 派生的 14 工具 × 8 角色只读矩阵）+ `CapabilityStore` SQLite overlay（只覆盖 description/标量默认值，新 run 生效，append-only 审计）+ `SkillStore`（`skills/<name>/SKILL.md` confined CRUD） |
 | `agentloop/skills/` | 3 个 agentskills 风格参考技能（`codeaudit`、`evidence-gates`、`sandbox-runtime-verification`）；控制台可编辑，运行时 Skill 元工具尚未接入 |

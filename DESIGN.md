@@ -1,6 +1,6 @@
 # DESIGN.md — Graph Agent (`agentloop`) 控制台与过程网工作台设计规范
 
-本文件记录两套前端表面：`/` 控制台（`agentloop/agentloop/static/index.html` + `shell.css` + `app.js` + `views/*.js`，ARTEX 信息架构 + Cairn 绿/纸配色）与 `/workbench` 旧过程网工作台（`workbench.html` + `audit-radial.js`，下文 §1 起的 paper/marker 令牌仍适用）。旧 `linen` Operate 森林青绿工作台已退役。
+本文件记录唯一前端表面：`/` 控制台（`agentloop/agentloop/static/index.html` + `shell.css` + `app.js` + `views/*.js`，ARTEX 信息架构 + Cairn 绿/纸配色）。旧 `linen` Operate 森林青绿工作台与独立 `workbench.html` 均已退役（原文件仅 git 历史可达）；径向过程图组件 `audit-radial.js` 仍由 `views/radial.js` 原生挂载，下文 §1–§5 的 paper/marker 令牌继续适用于该组件。
 
 ## 0. 控制台（ARTEX 风格改版，2026-12-27）
 - 布局：分组侧边栏（审计 / 运行时 / 系统，可折叠并记入 localStorage）+ 顶栏（面包屑、全局搜索回车跳候选发现、刷新、账户头像）。
@@ -10,7 +10,7 @@
 - 能力页面：`#/settings/tools` 工具卡片网格 + 右滑抽屉（description/标量默认覆盖、角色只读、恢复默认、审计表）；`#/settings/skills` 技能列表 + 元信息卡 + 文件树与等宽编辑器 + 新建/编辑/删除模态框。
 - 范围：只移植 ARTEX 的信息架构与视觉层次，不引入 Tailwind/Next.js/Node 构建，不 mock 数据；全部视图直接消费现有 HTTP API。
 
-## 1. 气质与表面模式
+## 1. 径向过程图组件的气质与表面模式（paper/marker 令牌，§1–§5）
 - **表面模式**：Operate（证据优先的安全审计过程阅读器）。
 - **视觉隐喻**：暖纸画布上的森林绿马克笔手绘图（paper + marker），强调图拓扑、阶段环与子代理卫星，而非 KPI 卡片墙。
 - **文案原则**：克制、可扫读；不在界面卡片与路径标签上暴露本机绝对路径（只显示目录名或 `github.com/owner/repo`）；`confirmed`、`runtime_validated`、`SIMULATION` 等关键口径直接标明。

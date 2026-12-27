@@ -4,7 +4,7 @@
 
 Agent 围绕同一张事件溯源证据图行动：Lead 通过工具发放一次性子代理探索代码，事实与裁决带逐字核验的源码引用和语义边落图；**复核义务由图状态确定性产生、由代码派发**，而不是靠模型自觉记起来；对 Python 候选还可由独立 `reproducer` 角色在**加固 Docker 沙箱**中做 **执行 trace + 非崩溃修复负对照差分**验证，只有全部代码门禁通过才由代码写下 `runtime_validated=true`。
 
-> 本仓库已从旧的 `linen`（Server + Dispatcher + 外部 CLI/harness 队列）与 `agentcore`（独立线性 Kernel pack）多架构并存收敛到 `agentloop` 单一主干。旧目录已移入废纸篓备份目录（可恢复），演进与门禁细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+> 本仓库已从旧的 `linen`（Server + Dispatcher + 外部 CLI/harness 队列）与 `agentcore`（独立线性 Kernel pack）多架构并存收敛到 `agentloop` 单一主干。旧目录已从主干移除（原 `linen/` 实现可在 git 历史 `123615f` 中查阅，旧独立工作台页 `workbench.html` 同址可查），演进与门禁细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ## 架构一图
 
@@ -47,7 +47,7 @@ cd agentloop && python3 -m agentloop serve --host 127.0.0.1 --port 8790
 
 ```bash
 cd agentloop
-npm run dev                     # python3 -m agentloop serve（默认 7100，或 PORT 环境变量）
+npm run dev                     # python3 -m agentloop serve（默认 8790，或 PORT 环境变量）
 npm test                        # 离线测试
 ```
 
@@ -129,7 +129,7 @@ python3 -m agentloop run --backend openai --target /path/to/authorized/repo --fo
 ## 测试
 
 ```bash
-make test          # 离线：59 项测试（56 通过 + 3 Docker 默认跳过），-W error::ResourceWarning
+make test          # 离线：77 项测试（74 通过 + 3 Docker 默认跳过），-W error::ResourceWarning
 make test-docker   # 真实 Docker：3 项差分 E2E 集成测试（需本地镜像与 daemon）
 make check         # make test + 离线 scripted 冒烟，输出报告到 /tmp/agentloop-check-report.json
 ```
