@@ -122,7 +122,7 @@
 
 ## 8. 测试分层
 
-- `make test`（默认离线）：145 个测试，142 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
+- `make test`（默认离线）：154 个测试，151 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
 - `make test-docker`（`AGENTLOOP_DOCKER_TESTS=1`）：在真实 Docker 上运行 shipped `sqli_diff.json` CLI、直接差分三反例（有效 PoC / 自印 marker / 崩溃补丁）以及完整 scripted 静态审计 + reproducer 角色运行时验证闭环，并断言无残留 `agentloop-sbx` 容器。
 
 

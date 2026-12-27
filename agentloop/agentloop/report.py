@@ -6,8 +6,10 @@ from pathlib import Path
 import time
 
 from .gates import (
-    candidate_review_pair, evaluate_candidate, latest_questions, latest_plan_items, open_plan_items, open_questions, verdict_conflicts,
+    candidate_review_pair, convergence_assessment, evaluate_candidate, latest_questions, latest_plan_items,
+    open_plan_items, open_questions, verdict_conflicts,
 )
+from .redact import redact_text
 from .runtime import CODE_EXTS
 
 
@@ -22,6 +24,7 @@ def _latest_runtime_by_candidate(facts: list[dict]) -> dict[str, dict]:
 
 
 def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_summary: str) -> dict:
+    lead_summary = redact_text(lead_summary or "")
     run = store.get_run(run_id) or {}
     cfg = run.get("config") or {}
     require_record_review = bool(cfg.get("require_record_review", True))
@@ -199,6 +202,16 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
         1 for items in buckets.values() for it in items
         for cf in it.get("conflicts", []) if not cf.get("resolved")
     )
+    lead_agent = next((a for a in agents if a.get("role") == "lead"), {})
+    conv = convergence_assessment(
+        facts, require_record_review=require_record_review,
+        code_files_total=len(code_files), code_files_read=len(read_code),
+        threshold=float(cfg.get("convergence_coverage_threshold", 0.6) or 0.0),
+        critic_done=any(a.get("role") == "critic" and a.get("state") == "completed" for a in agents),
+        stagnant_steps=int((lead_agent.get("telemetry") or {}).get("stagnant_steps_peak") or 0),
+        stagnant_required=int(cfg.get("convergence_stagnant_steps", 3) or 0),
+    )
+    metrics["convergence"] = conv
     markdown = _render_markdown(status, stop_reason, lead_summary, buckets, metrics, all_q, plan_items)
     return {
         "schema_version": "agentloop.report.v1",
@@ -221,6 +234,7 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
         "plan_items": plan_items,
         "open_questions": all_q,
         "coverage": metrics["coverage"],
+        "convergence": conv,
         "metrics": metrics,
         "markdown": markdown,
     }
@@ -233,6 +247,7 @@ def _render_markdown(status: str, stop_reason: str | None, lead_summary: str, bu
         f"- 终态：`{status}`" + (f"（{stop_reason}）" if stop_reason else ""),
         f"- 子代理实例：{m['agents_total']} 个（最大委派深度 {m['max_depth']}），Token 合计 {m['tokens']['total']}，引用门禁拦截 {m['citation_rejections']} 次",
         f"- 代码文件精读覆盖：{m['coverage']['code_files_read']}/{m['coverage']['code_files_total']}（{m['coverage']['coverage_pct']}%），依据实际 `read_code_slice` 账本",
+        f"- 收敛评估：converged={m.get('convergence', {}).get('converged')}（{', '.join(m.get('convergence', {}).get('reasons') or [])}）",
         f"- Lead 总结：{lead_summary or '—'}",
         "",
     ]

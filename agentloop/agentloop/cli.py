@@ -113,6 +113,11 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("--truth", required=True, help="Path to evaluator/truth.json (labels need line_ranges)")
     p_score.add_argument("--out", default=None, help="Optional path to write the full evaluation JSON")
 
+    p_prune = sub.add_parser("prune", help="Retention pruning for run ledgers: dry-run by default, moves eligible runs to _trash (never deletes)")
+    p_prune.add_argument("--runs-root", default=str(Path(".runs")))
+    p_prune.add_argument("--older-than-days", type=float, default=30.0)
+    p_prune.add_argument("--apply", action="store_true", help="Actually move eligible run dirs into <runs_root>/_trash/ (default: dry run)")
+
     p_bench = sub.add_parser("benchmark", help="Run a benchmark suite with the real runner, evaluate, and persist artifacts")
     p_bench.add_argument("--suite", default=None, help="Suite JSON (default agentloop/benchmarks/micro.json)")
     p_bench.add_argument("--out", default=None, help="Output directory (default evaluations/<date>)")
@@ -131,6 +136,11 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_sandbox_doctor(args)
     if args.cmd == "verify-sandbox":
         return _cmd_verify_sandbox(args)
+    if args.cmd == "prune":
+        from .maintenance import prune_runs
+        res = prune_runs(args.runs_root, args.older_than_days, apply=bool(args.apply))
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
     if args.cmd == "score":
         from .evaluation import evaluate_report, load_truth, print_summary
         report = json.loads(Path(args.report).read_text(encoding="utf-8"))

@@ -201,3 +201,53 @@ def latest_questions(all_facts: list[dict]) -> list[dict]:
 
 def open_questions(all_facts: list[dict]) -> list[dict]:
     return [q for q in latest_questions(all_facts) if q.get("status") == "open"]
+
+
+# ---------------------------------------------------------------------------
+# LH4: convergence assessment (pure projection; reasons explain non-convergence)
+# ---------------------------------------------------------------------------
+
+def convergence_assessment(
+    all_facts: list[dict], *, require_record_review: bool = True,
+    code_files_total: int = 0, code_files_read: int = 0,
+    threshold: float = 0.6, critic_done: bool = False,
+    stagnant_steps: int = 0, stagnant_required: int = 3,
+) -> dict:
+    obs = review_obligations(all_facts, require_record_review)
+    coverage_pct = round(100.0 * code_files_read / code_files_total, 2) if code_files_total else 100.0
+    open_plan = open_plan_items(all_facts)
+    open_q = open_questions(all_facts)
+    reasons: list[str] = []
+    if obs["total_open"] > 0:
+        reasons.append(f"review_obligations_open={obs['total_open']}")
+    else:
+        reasons.append("review_obligations_clear")
+    if open_plan:
+        reasons.append(f"open_plan_items={len(open_plan)}")
+    if open_q:
+        reasons.append(f"open_questions={len(open_q)}")
+    if threshold > 0 and coverage_pct < threshold * 100:
+        reasons.append(f"coverage_below_threshold={coverage_pct}<{round(threshold * 100, 2)}")
+    if not critic_done:
+        reasons.append("critic_not_completed")
+    if stagnant_required > 0 and stagnant_steps < stagnant_required:
+        reasons.append(f"stagnant_steps={stagnant_steps}<{stagnant_required}")
+    converged = (
+        obs["total_open"] == 0 and not open_plan and not open_q
+        and (threshold <= 0 or coverage_pct >= threshold * 100)
+        and critic_done
+        and (stagnant_required <= 0 or stagnant_steps >= stagnant_required)
+    )
+    return {
+        "converged": converged,
+        "can_finish": converged,
+        "obligations_open": obs["total_open"],
+        "coverage_pct": coverage_pct,
+        "coverage_threshold_pct": round(threshold * 100, 2),
+        "critic_done": critic_done,
+        "open_plan_items": len(open_plan),
+        "open_questions": len(open_q),
+        "stagnant_steps": stagnant_steps,
+        "stagnant_required": stagnant_required,
+        "reasons": reasons,
+    }

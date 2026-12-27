@@ -9,6 +9,8 @@ import re
 import tempfile
 from typing import Any
 
+from ..redact import redact_bytes
+
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -17,11 +19,13 @@ class ArtifactError(ValueError):
 
 
 class ArtifactStore:
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, secrets: list[str] | tuple[str, ...] | None = None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        self._secrets = tuple(s for s in (secrets or ()) if isinstance(s, str) and len(s) >= 4)
 
     def put_bytes(self, data: bytes) -> str:
+        data = redact_bytes(data, self._secrets)
         digest = hashlib.sha256(data).hexdigest()
         target = self.root / digest
         if target.exists():

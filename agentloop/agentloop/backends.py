@@ -26,10 +26,32 @@ DEFAULT_LOCAL_GATEWAY_API_KEY = "magpie"
 
 
 class BackendError(RuntimeError):
-    def __init__(self, message: str, kind: str = "transport", status: int | None = None):
+    def __init__(self, message: str, kind: str = "transport", status: int | None = None, retry_after: float | None = None):
         super().__init__(message)
         self.kind = kind
         self.status = status
+        self.retry_after = retry_after
+
+
+def _retry_delay(attempt: int, retry_after: float | None = None) -> float:
+    """LP7: honor Retry-After on rate limits; otherwise full-jitter 1.5^n capped at 8s."""
+    if retry_after is not None and retry_after > 0:
+        return min(30.0, float(retry_after))
+    import random
+    return min(8.0, random.uniform(0.0, 1.5 ** max(0, int(attempt))))
+
+
+def _parse_retry_after(headers) -> float | None:
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
 
 
 def _parse_args(raw) -> dict:
@@ -87,7 +109,8 @@ def _http_json(url: str, headers: dict, body: dict, timeout: float) -> dict:
                 kind="redirect", status=exc.code,
             ) from exc
         kind = "rate_limited" if exc.code == 429 else ("auth" if exc.code in (401, 403) else ("server" if exc.code >= 500 else "client"))
-        raise BackendError(f"HTTP {exc.code}: {detail}", kind=kind, status=exc.code) from exc
+        retry_after = _parse_retry_after(getattr(exc, "headers", None)) if exc.code in (429, 503) else None
+        raise BackendError(f"HTTP {exc.code}: {detail}", kind=kind, status=exc.code, retry_after=retry_after) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise BackendError(f"transport error: {type(exc).__name__}: {exc}", kind="transport") from exc
     except json.JSONDecodeError as exc:
@@ -170,7 +193,8 @@ class OpenAIBackend:
             rem_after = call_deadline - time.monotonic()
             if rem_after <= 0.6:
                 raise BackendError("API call deadline exceeded during retry backoff", kind="timeout")
-            time.sleep(min(min(4.0, (1.5 ** attempt) * 1.0), rem_after - 0.3))
+            ra = getattr(last_err, "retry_after", None) if isinstance(last_err, BackendError) else None
+            time.sleep(min(_retry_delay(attempt, ra), rem_after - 0.3))
         raise BackendError(str(last_err or "request failed"), kind="transport")
 
 
@@ -225,6 +249,7 @@ class AnthropicBackend:
         else:
             body["tool_choice"] = {"type": "none"}
         headers = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
+        last_err: Exception | None = None
         call_deadline = time.monotonic() + max(0.0, timeout)
         for attempt in range(self.max_retries + 1):
             rem = call_deadline - time.monotonic()
@@ -248,12 +273,14 @@ class AnthropicBackend:
                     "finish_reason": data.get("stop_reason") or "end_turn",
                 }
             except BackendError as exc:
+                last_err = exc
                 if exc.kind in ("auth", "client", "decode", "redirect") or attempt >= self.max_retries:
                     raise
             rem_after = call_deadline - time.monotonic()
             if rem_after <= 0.6:
                 raise BackendError("API call deadline exceeded during retry backoff", kind="timeout")
-            time.sleep(min(min(4.0, (1.5 ** attempt)), rem_after - 0.3))
+            ra = getattr(last_err, "retry_after", None) if isinstance(last_err, BackendError) else None
+            time.sleep(min(_retry_delay(attempt, ra), rem_after - 0.3))
         raise BackendError("anthropic retries exhausted", kind="transport")
 
 

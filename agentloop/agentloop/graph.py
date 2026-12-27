@@ -22,6 +22,7 @@ import time
 import uuid
 
 from .gates import evaluate_candidate
+from .redact import redact_data
 
 FACT_TYPES = {
     "observation", "candidate", "verdict", "coverage", "note", "source_snapshot",
@@ -107,8 +108,9 @@ def new_id(prefix: str) -> str:
 
 
 class GraphStore:
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, redact_secrets: list[str] | tuple[str, ...] | None = None):
         self.db_path = str(db_path)
+        self._redact_secrets = tuple(s for s in (redact_secrets or ()) if isinstance(s, str) and len(s) >= 4)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False, isolation_level=None)
@@ -143,15 +145,16 @@ class GraphStore:
 
     def _emit(self, run_id: str, type_: str, payload: dict) -> int:
         now = _now()
+        safe_payload = redact_data(payload, self._redact_secrets)
         cur = self._conn.execute(
             "INSERT INTO events(run_id, type, payload, created_at) VALUES (?, ?, ?, ?)",
-            (run_id, type_, json.dumps(payload, ensure_ascii=False), now),
+            (run_id, type_, json.dumps(safe_payload, ensure_ascii=False), now),
         )
         self._conn.execute("UPDATE runs SET updated_at=? WHERE run_id=?", (now, run_id))
         return int(cur.lastrowid)
 
     def _insert_node(self, run_id: str, node: dict, seq: int) -> None:
-        d = dict(node)
+        d = dict(redact_data(dict(node), self._redact_secrets))
         label = d.pop("label")
         kind = d.pop("kind")
         self._conn.execute(
@@ -160,7 +163,7 @@ class GraphStore:
         )
 
     def _update_node(self, run_id: str, node: dict, seq: int) -> None:
-        d = dict(node)
+        d = dict(redact_data(dict(node), self._redact_secrets))
         label = d.pop("label")
         kind = d.pop("kind")
         self._conn.execute(
@@ -436,6 +439,14 @@ class GraphStore:
             self._update_node(run_id, d, seq)
             return d
         return self._tx(work)
+
+    def record_injection_resisted(self, run_id: str, agent_id: str, role: str, tool: str, error: str, detail: str = "") -> None:
+        """SEC6: observational event whenever a prompt-injection style escalation attempt is blocked."""
+        def work():
+            self._emit(run_id, "injection.resisted", {
+                "agent_id": agent_id, "role": role, "tool": tool, "error": error, "detail": str(detail or "")[:200],
+            })
+        self._tx(work)
 
     def record_memory_recalled(self, run_id: str, agent_id: str, memory_ids: list[str], detail: str = "") -> None:
         def work():

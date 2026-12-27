@@ -22,13 +22,14 @@ from .backends import BackendError, build_backend
 from .capabilities import apply_tool_overrides, load_tool_overrides
 from .context import build_context_pack, estimate_tokens, trim_messages_for_budget
 from .gates import (
-    candidate_review_pair, evaluate_candidate, obligations_brief, review_obligations,
-    verdict_conflicts, latest_questions, open_plan_items, open_questions,
+    candidate_review_pair, convergence_assessment, evaluate_candidate, obligations_brief,
+    review_obligations, verdict_conflicts, latest_questions, open_plan_items, open_questions,
 )
 from .statemachine import advance as phase_advance
 from .graph import GraphStore, new_id
 from .harness import capture_once, make_nonce, nonce_instruction, scrub_untrusted_text, wrap_untrusted_output
 from .memory import MemoryStore
+from .redact import redact_text
 from .sandbox import SandboxError, SandboxPolicy
 from .sandbox.artifacts import ArtifactStore
 from .sandbox.verify import VerificationInputError, run_differential_verification
@@ -331,6 +332,13 @@ class RunConfig:
     finalize_grace_seconds: float = 0.0
     # LP6: optional per-role step overrides, e.g. {"critic": 4, "hunter": 10}.
     max_steps_by_role: dict = field(default_factory=dict)
+    # LP7: runtime-level retry budget & transport breaker.
+    api_max_retries: int = 2
+    transport_breaker_failures: int = 3
+    # LH4: convergence criterion (hint always; status enforcement opt-in).
+    convergence_coverage_threshold: float = 0.6
+    convergence_stagnant_steps: int = 3
+    require_convergence: bool = False
     max_runtime_verifications: int = 6
     sandbox_timeout_seconds: int = 45
     sandbox_image: str = "python:3.12-slim-bookworm"
@@ -391,7 +399,9 @@ class AgentLoopRunner:
             api_key=api_key, base_url=base_url,
         )
         self.model = model or getattr(self.backend, "model", backend_name)
-        self.store = GraphStore(self.run_dir / "graph.sqlite3")
+        _secrets = tuple(x for x in (getattr(self.backend, "api_key", None),) if isinstance(x, str) and len(x) >= 4)
+        self._redact_secrets = _secrets
+        self.store = GraphStore(self.run_dir / "graph.sqlite3", redact_secrets=_secrets)
         self.source: FrozenSource | None = None
         self.tokens = TokenLedger(self.cfg.max_tokens_total)
         self._started_monotonic = time.monotonic()
@@ -406,7 +416,7 @@ class AgentLoopRunner:
         # Harness boundaries: per-run nonce for untrusted tool output frames and
         # content-addressed spill storage for capture-once truncation.
         self._tool_nonce = make_nonce()
-        self._artifact_store = ArtifactStore(self.run_dir / "artifacts")
+        self._artifact_store = ArtifactStore(self.run_dir / "artifacts", secrets=_secrets)
         self._read_slices_lock = threading.Lock()
         self._read_slices: dict[str, set[tuple]] = {}
         # LH1 per-role token accounting (thread-safe; shared across parallel subagents).
@@ -491,6 +501,31 @@ class AgentLoopRunner:
                 break
             selected = cand
         return selected
+
+    def _record_injection(self, agent_id: str, role: str, tool: str, error: str, detail: str = "") -> None:
+        try:
+            self.store.record_injection_resisted(self.run_id, agent_id, role, tool, error, detail)
+        except Exception:
+            pass
+
+    def _convergence_status(self, stagnant_steps: int = 0) -> dict:
+        facts = self._all_facts()
+        read_files, _touched = self.store.coverage_files(self.run_id)
+        manifest = self.source.manifest if self.source is not None else {}
+        code_files = [rel for rel in manifest if Path(rel).suffix.lower() in CODE_EXTS]
+        critic_done = any(
+            a.get("role") == "critic" and a.get("state") == "completed"
+            for a in self.store.list_nodes(self.run_id, "agent")
+        )
+        return convergence_assessment(
+            facts, require_record_review=self.cfg.require_record_review,
+            code_files_total=len(code_files),
+            code_files_read=len(set(code_files) & read_files),
+            threshold=float(self.cfg.convergence_coverage_threshold or 0.0),
+            critic_done=critic_done,
+            stagnant_steps=stagnant_steps,
+            stagnant_required=max(0, int(self.cfg.convergence_stagnant_steps or 0)),
+        )
 
     def _derive_run_memories(self, status: str, summary: str) -> None:
         """MM3: memory writes happen ONLY in code here, never from model tool calls."""
@@ -597,7 +632,13 @@ class AgentLoopRunner:
             else:
                 status, reason = "completed", None
 
-            report_summary = self._finish_summary or root_result.get("summary") or ""
+            if self.cfg.require_convergence and status in ("completed", "completed_with_residuals"):
+                lead_node = self.store.get_node(self.run_id, self.lead_agent_id) or {}
+                stale = int((lead_node.get("telemetry") or {}).get("stagnant_steps_peak") or 0)
+                conv = self._convergence_status(stale)
+                if not conv["converged"]:
+                    status, reason = "incomplete", "convergence_not_met"
+            report_summary = redact_text(self._finish_summary or root_result.get("summary") or "", self._redact_secrets)
             self._derive_run_memories(status, report_summary)
             self.store.add_fact(
                 self.run_id, self.lead_agent_id, "summary",
@@ -750,6 +791,11 @@ class AgentLoopRunner:
         finalize_grace = self._effective_finalize_grace()
         finalize_warned = False
         finalize_window = False
+        consecutive_transport = 0
+        empty_nudges = 0
+        stagnant_steps = 0
+        last_progress = (len(self._all_facts()), len(self.store.coverage_files(self.run_id)[0]))
+        convergence_announced = False
 
         for step_no in range(1, max_steps + 1):
             remaining = agent_deadline - time.monotonic()
@@ -780,6 +826,22 @@ class AgentLoopRunner:
                     "ok": False, "agent_id": agent_id, "state": "budget_exhausted",
                     "error": "role_token_quota_exhausted", "summary": summary, "fact_ids": produced_fact_ids,
                 }
+            # LH4: track no-progress steps (new facts / newly read files reset the counter).
+            cur_progress = (len(self._all_facts()), len(self.store.coverage_files(self.run_id)[0]))
+            if step_no > 1:
+                if cur_progress == last_progress:
+                    stagnant_steps += 1
+                else:
+                    stagnant_steps = 0
+            last_progress = cur_progress
+            self.store.record_agent_telemetry(self.run_id, agent_id, stagnant_steps_peak=stagnant_steps)
+            conv_state = None
+            if is_root:
+                conv_state = self._convergence_status(stagnant_steps)
+                if conv_state["converged"] and not convergence_announced:
+                    convergence_announced = True
+                    self.store.record_step(self.run_id, agent_id, step_no, "convergence_ready",
+                                           text=json.dumps(conv_state, ensure_ascii=False))
             # LH5: finalize grace window — warn once, then block new spawns.
             if finalize_grace > 0 and remaining <= finalize_grace and not finalize_warned:
                 finalize_warned = True
@@ -811,11 +873,29 @@ class AgentLoopRunner:
             try:
                 reply = self._chat(messages, tools, timeout=call_timeout, allow_tools=True)
                 api_retries = 0
+                consecutive_transport = 0
             except BackendError as exc:
                 self.store.record_step(self.run_id, agent_id, step_no, "api_error", text=str(exc))
-                if exc.kind in ("rate_limited", "transport", "server", "timeout") and api_retries < 2 and agent_deadline - time.monotonic() > 2:
+                if exc.kind == "transport":
+                    consecutive_transport += 1
+                max_retries = max(0, int(self.cfg.api_max_retries or 0))
+                breaker = max(1, int(self.cfg.transport_breaker_failures or 3))
+                if exc.kind == "transport" and consecutive_transport >= breaker:
+                    err = f"transport_circuit_open: {consecutive_transport} consecutive transport failures: {exc}"
+                    _advance("error", err)
+                    self.store.finish_agent(self.run_id, agent_id, "failed", summary="", error=err)
+                    return {"ok": False, "agent_id": agent_id, "state": "failed", "error": err, "summary": "", "fact_ids": produced_fact_ids}
+                if exc.kind in ("rate_limited", "transport", "server", "timeout") and api_retries < max_retries and agent_deadline - time.monotonic() > 2:
                     api_retries += 1
-                    time.sleep(min(2.0, 0.5 * api_retries))
+                    ra = getattr(exc, "retry_after", None)
+                    if ra is not None and float(ra) > 0:
+                        delay = min(30.0, float(ra))
+                    else:
+                        delay = min(8.0, 0.5 * (1.5 ** (api_retries - 1)))
+                    sleep_for = max(0.0, min(delay, agent_deadline - time.monotonic() - 0.5))
+                    self.store.record_step(self.run_id, agent_id, step_no, "api_retry",
+                                           text=json.dumps({"attempt": api_retries, "kind": exc.kind, "delay": round(sleep_for, 3), "retry_after": ra}))
+                    time.sleep(sleep_for)
                     continue
                 err = f"{exc.kind}: {exc}"
                 _advance("error", err)
@@ -831,7 +911,22 @@ class AgentLoopRunner:
             local_tokens += int(usage.get("total") or 0)
             self.tokens.add(usage)
             self._add_role_tokens(role, int(usage.get("total") or 0))
-            calls = reply.get("tool_calls") or []
+            finish_reason = str(reply.get("finish_reason") or "")
+            raw_calls = reply.get("tool_calls") or []
+            seen_call_ids: set[str] = set()
+            calls = []
+            dropped_dups = 0
+            for rc in raw_calls:
+                rid = str(rc.get("id") or "")
+                if rid and rid in seen_call_ids:
+                    dropped_dups += 1
+                    continue
+                if rid:
+                    seen_call_ids.add(rid)
+                calls.append(rc)
+            if dropped_dups:
+                self.store.record_step(self.run_id, agent_id, step_no, "duplicate_tool_call_ids",
+                                       text=f"dropped {dropped_dups} duplicate tool_call id(s)")
             self.store.update_agent_progress(self.run_id, agent_id, usage=usage, step_delta=1, tool_delta=len(calls))
             self.store.record_agent_telemetry(
                 self.run_id, agent_id, model_calls=1,
@@ -856,6 +951,22 @@ class AgentLoopRunner:
             if not calls:
                 # Natural text termination: route through finish policy.
                 content = reply.get("content") or ""
+                if not content.strip():
+                    # LP8: empty content with no tool calls is never silently treated as completion.
+                    empty_nudges += 1
+                    if empty_nudges < 2:
+                        self.store.record_step(self.run_id, agent_id, step_no, "empty_response_nudge", text="")
+                        messages.append({
+                            "role": "user",
+                            "content": "上一轮响应为空（既无文本也无工具调用），不得视为完成。请继续：调用工具推进任务，或调用 finish/finish_subagent 给出结论。",
+                        })
+                        continue
+                    _advance("stall")
+                    terminal_state = "stalled"
+                    terminal_error = "empty_response"
+                    final_summary = f"连续 {empty_nudges} 轮空响应（无文本也无工具调用），停止循环。"
+                    break
+                empty_nudges = 0
                 if is_root:
                     _advance("finish")
                     fin_res = self._exec_finish(agent_id, content, residual_risk=False)
@@ -901,6 +1012,13 @@ class AgentLoopRunner:
                 pre: dict | None = None
                 if self.cancel_event.is_set():
                     pre = {"ok": False, "error": "cancelled"}
+                elif finish_reason == "length" and isinstance(args, dict) and "__invalid_json__" in args:
+                    # LP8: output truncated by max length -> never execute half-parsed arguments.
+                    pre = {
+                        "ok": False, "error": "output_truncated", "retryable": True,
+                        "detail": f"模型输出因 finish_reason=length 被截断，工具 {name} 的参数 JSON 不完整，未执行。",
+                        "hint": "缩短参数（减少 citations 条数/文字长度）后重试同一工具；不要重复提交半截 JSON。",
+                    }
                 elif name not in repeat_guard_exempt:
                     sig = name + ":" + json.dumps(args if isinstance(args, dict) else {}, ensure_ascii=False, sort_keys=True, default=str)
                     seen_steps = call_seen_steps.setdefault(sig, set())
@@ -948,6 +1066,9 @@ class AgentLoopRunner:
                 wire_result = {k: v for k, v in raw_results[-1].items() if not k.startswith("_")}
                 if is_root and name in ("query_graph", "query_subgraph", "get_fact", "spawn_subagent", "spawn_subagents", "spawn_reviewers", "coverage_status"):
                     wire_result.setdefault("open_review_obligations", obligations_brief(self._all_facts(), self.cfg.require_record_review))
+                # LH4: convergence hint for the Lead on every tool result.
+                if is_root and conv_state is not None:
+                    wire_result["convergence"] = conv_state
                 # LH1/LH5: periodic budget + finalize-window hints on every tool result.
                 rl = self._role_token_limit(role)
                 wire_result["budget_remaining"] = {
@@ -1170,12 +1291,21 @@ class AgentLoopRunner:
             if name in ("spawn_subagent", "spawn_subagents"):
                 return self._tool_spawn(agent_id, role, depth, is_root, name, args, finalize_window=finalize_window)
             if name == "spawn_reviewers":
-                if not is_root:
-                    return {"ok": False, "error": "role_forbidden", "detail": "只有 Lead 可以调用 spawn_reviewers 派发复核门。"}
+                if not is_root or role != "lead":
+                    self._record_injection(agent_id, role, name, "role_forbidden", "non-lead spawn_reviewers attempt")
+                    return {"ok": False, "error": "role_forbidden", "retryable": False,
+                            "detail": "只有 Lead 可以调用 spawn_reviewers 派发复核门。", "hint": "不要重试；继续你的使命或由父代理派发。"}
                 return self._tool_spawn_reviewers(agent_id, role, depth, is_root, args, finalize_window=finalize_window)
             if name == "verify_runtime":
+                if role != "reproducer":
+                    self._record_injection(agent_id, role, name, "role_forbidden", "non-reproducer verify_runtime attempt")
                 return self._tool_verify_runtime(agent_id, role, args, produced_fact_ids)
             if name == "finish":
+                if not is_root or role != "lead":
+                    self._record_injection(agent_id, role, name, "role_forbidden", "non-lead finish attempt")
+                    return {"ok": False, "error": "role_forbidden", "retryable": False,
+                            "detail": "只有 Lead 可以调用 finish 结束整次运行。",
+                            "hint": "子代理请改用 finish_subagent；不要重复调用 finish。"}
                 return self._exec_finish(agent_id, str(args.get("summary") or ""), bool(args.get("residual_risk", False)))
             if name == "finish_subagent":
                 summary = str(args.get("summary") or "")[:3000]
