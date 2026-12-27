@@ -132,5 +132,59 @@ class LoopResilienceTests(unittest.TestCase):
         self.assertLessEqual(len(res["lines"]), 50)
 
 
+class BudgetTerminalStateTests(unittest.TestCase):
+    """LP5: budget/step exhaustion must never be reported as a completed audit."""
+
+    def setUp(self):
+        self.tmp_obj = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.tmp_obj.name)
+        self.target = self.tmp / "src"
+        self.target.mkdir()
+        (self.target / "app.py").write_text("value = 1\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp_obj.cleanup()
+
+    class _ToolLoopBackend:
+        model = "fake-live"
+
+        def __init__(self):
+            self.calls = 0
+
+        def chat(self, messages, tools, timeout, max_tokens=8192, allow_tools=True):
+            self.calls += 1
+            if not allow_tools:
+                return {"content": "final wrap-up text", "tool_calls": [],
+                        "usage": {"prompt": 5, "completion": 5, "total": 10}, "finish_reason": "stop"}
+            return {"content": "", "tool_calls": [{"id": f"c{self.calls}", "name": "list_files", "arguments": {"pattern": "*.py"}}],
+                    "usage": {"prompt": 50, "completion": 50, "total": 100}, "finish_reason": "tool_calls"}
+
+    def test_token_budget_exhaustion_is_incomplete_not_completed(self):
+        backend = self._ToolLoopBackend()
+        r = AgentLoopRunner(
+            "run_tok", "token budget test", self.target, self.tmp / "run_tok",
+            backend_name="openai", backend=backend, config={"scripted_step_delay_ms": 0, "max_tokens_total": 10},
+        )
+        report = r.run()
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["stop_reason"], "token_budget_reached")
+        self.assertNotEqual(report["status"], "completed")
+        self.assertIn("budget_exhausted", report["metrics"]["agents_by_state"])
+
+    def test_step_budget_exhaustion_is_incomplete_with_step_reason(self):
+        backend = self._ToolLoopBackend()
+        r = AgentLoopRunner(
+            "run_steps", "step budget test", self.target, self.tmp / "run_steps",
+            backend_name="openai", backend=backend,
+            config={"scripted_step_delay_ms": 0, "max_steps_lead": 2, "max_tokens_total": 0},
+        )
+        report = r.run()
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["stop_reason"], "step_budget_exhausted")
+        self.assertIn("budget_exhausted", report["metrics"]["agents_by_state"])
+        # Step budget is a hard cap: 2 tool steps + 1 forced no-tools wrap-up call.
+        self.assertEqual(backend.calls, 3)
+
+
 if __name__ == "__main__":
     unittest.main()

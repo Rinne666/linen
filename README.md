@@ -31,7 +31,7 @@ graph.sqlite3 (append-only events     Content-addressed artifacts
 ```bash
 cd /path/to/repo
 
-# 1) 跑离线测试（74 项通过 + 3 项真实 Docker 测试默认跳过，共 77 项，约 15s）
+# 1) 跑离线测试（96 项通过 + 3 项真实 Docker 测试默认跳过，共 99 项，约 20s）
 make test
 
 # 2) 命令行离线跑一轮 scripted 审计（无需 API Key，无需 Docker）
@@ -129,7 +129,7 @@ python3 -m agentloop run --backend openai --target /path/to/authorized/repo --fo
 ## 测试
 
 ```bash
-make test          # 离线：77 项测试（74 通过 + 3 Docker 默认跳过），-W error::ResourceWarning
+make test          # 离线：99 项测试（96 通过 + 3 Docker 默认跳过），-W error::ResourceWarning
 make test-docker   # 真实 Docker：3 项差分 E2E 集成测试（需本地镜像与 daemon）
 make check         # make test + 离线 scripted 冒烟，输出报告到 /tmp/agentloop-check-report.json
 ```
@@ -138,7 +138,7 @@ make check         # make test + 离线 scripted 冒烟，输出报告到 /tmp/a
 
 - **本地回环开发工具**：HTTP 服务无登录认证，默认绑 `127.0.0.1` 时适用于可信单机开发环境；虽有 Origin/Content-Type CSRF 防护，仍**不要直接暴露到公网或共享局域网**（如绑定 `0.0.0.0` 须自行加反向代理认证）。任何能调用 API 的本机进程都可指定本地 `target_dir` 让系统读取快照，仅对获得授权的代码使用。
 - **`confirmed` 是静态结论，`runtime_validated` 是另一条轴**：`confirmed` 表示双门静态复核 supported，同一模型换上下文仍可能共同漏判；`runtime_validated=true` 表示上述差分+trace 代码门全过，但也不等于证明在生产网络/鉴权配置下端到端可利用。
-- **差分的残余假设**：`in-process` trace 防“不碰目标代码的假 PoC”有效，但不是沙箱外防篡改测量；`fixed_files` 补丁由提交者给出（系统强制非空、可解析、目标邻域仍执行、无异常崩溃并公开全文与哈希），最高保证等级仍需人工审定补丁或独立外部 oracle。v1 trace 差分仅支持 `.py` 目标。
+- **差分的残余假设**：`in-process` trace 防“不碰目标代码的假 PoC”有效，但不是沙箱外防篡改测量；`fixed_files` 补丁由提交者给出（系统强制非空、可解析、目标邻域仍执行、无异常崩溃并公开全文与哈希），最高保证等级仍需人工审定补丁或独立外部 oracle。v1 trace 差分仅支持 `.py` 代码引用（候选可同时引用 README/契约等文档，这些文档引用逐字核验但不参与 trace，至少需一条 `.py` 引用）。
 - **`runc` 共享内核风险**：默认沙箱是 Docker `runc` 容器，不抗内核逃逸。高威胁目标请在 daemon 安装 `runsc`（gVisor）等运行时并在 `RunConfig.sandbox_runtime` 指定（attestation 会校验实际生效 runtime）。
 - **预算与成本**：真实模型的递归子代理消耗 token 可观（历史自审计完整两轮约 660 万 token/轮量级）。`max_agents`、`max_depth`、`timeout_seconds`、`max_runtime_verifications` 都是硬顶；触顶未闭环会如实输出 `incomplete` / `completed_with_residuals` 与 `unverified` 桶，不会把未复核候选混进 `confirmed`。
 

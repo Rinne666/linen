@@ -21,7 +21,7 @@ The repository has converged on **one trunk**: `agentloop/`, a Python 3.11+ pure
 
 Always unset WorkBuddy's injected `PYTHONPATH` when running locally:
 
-- Offline unit & contract tests: `make test` (77 tests: 74 pass + 3 real-Docker tests skipped by default).
+- Offline unit & contract tests: `make test` (99 tests: 96 pass + 3 real-Docker tests skipped by default).
 - Real Docker tests (Docker daemon + local `python:3.12-slim-bookworm` required): `make test-docker`.
 - Sandbox doctor + active isolation probe: `make sandbox-doctor`.
 - Standalone differential PoC verification: `make demo-sandbox` (exit 0 only when `runtime_validated=true`).
@@ -35,7 +35,7 @@ CI (`.github/workflows/ci.yml`) runs the same unittest commands directly on Pyth
 - Python stdlib only for runtime and tests. Four-space indentation, snake_case functions/modules, PascalCase classes, UPPER_SNAKE_CASE constants, type annotations on new interfaces.
 - **Events are the truth**: never UPDATE/DELETE `events`. New fact types must be added to `FACT_TYPES` and mapped in `process_view.py` (`radial_fact_type`, `STAGE_FACT_TYPES`).
 - **Models never assert their own clearance**: `verdict` is restricted to `verifier`/`record_verifier`; only Lead can spawn review gates or `reproducer`; `reproducer` cannot call `report_fact`; `runtime_verification` facts are written only by code in `_tool_verify_runtime`. `runtime_validated` in reports must stay derived from the latest code-written `runtime_verification` fact (never model `meta_extra`, never hardcoded to pass).
-- **Non-self-proving sandbox rule**: `runtime_validated=true` requires all of container attestation, cleanup, non-timeout/OOM, non-truncated output, expected exit+marker on vulnerable, trace hit on EVERY candidate citation range on vulnerable, and a non-empty AST-valid `fixed_files` negative control that does not reproduce, has no `Traceback`, exits 0..125 and still executes the cited neighborhoods (±15 lines). Never add a host-execution fallback. Never relax `pull_policy='never'`, `network='none'`, read-only root/snapshot, non-root UID, or `cap-drop=ALL`.
+- **Non-self-proving sandbox rule**: `runtime_validated=true` requires all of container attestation, cleanup, non-timeout/OOM, non-truncated output, expected exit+marker on vulnerable, trace hit on EVERY .py candidate citation range on vulnerable (non-.py doc citations are verbatim-verified and snapshot-checked but are not trace targets), and a non-empty AST-valid `fixed_files` negative control that does not reproduce, has no `Traceback`, exits 0..125 and still executes the cited neighborhoods (±15 lines). Never add a host-execution fallback. Never relax `pull_policy='never'`, `network='none'`, read-only root/snapshot, non-root UID, or `cap-drop=ALL`.
 - **Key hygiene**: `api_key` only lives in memory on backend instances; never write it into `projects.json`, SQLite, events, artifacts or reports. Env keys must never be attached to an unrelated explicit `base_url` origin.
 - **Capability overlay boundaries**: tool `key`/handler/role matrix/schema structure (`type`, `required`, names) stay code-owned in `runtime.py`; console overrides may only change model-facing description and scalar parameter defaults, never grant a role a new tool or change a handler. Skill files stay confined under the skills root (validated names, no `..`/absolute/symlink paths, SKILL.md cannot be deleted alone). Every override/reset/skill mutation appends to `runs_root/_settings/capabilities.sqlite3` audit.
 

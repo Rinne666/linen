@@ -1,0 +1,160 @@
+{
+  "schema_version": "agentloop-eval-v1",
+  "run_id": "run_232049_8f391b",
+  "model": "kimi/k3.2-flash",
+  "summary": {
+    "positives_total": 1,
+    "negatives_total": 1,
+    "tp_cases": 1,
+    "fn_cases": 0,
+    "fp_cases": 0,
+    "tn_cases": 1,
+    "recall": 1.0,
+    "negative_fp_rate": 0.0,
+    "recall_cases": [
+      "file_001"
+    ],
+    "fn_case_ids": [],
+    "fp_case_ids": [],
+    "tn_case_ids": [
+      "file_002"
+    ],
+    "confirmed_total": 1,
+    "confirmed_true_positives": 1,
+    "confirmed_false_positives": 0,
+    "confirmed_out_of_scope": 0,
+    "candidate_precision": 1.0,
+    "duplicate_candidates": 1,
+    "duplicate_groups": [
+      {
+        "label": "file_001",
+        "candidates": [
+          {
+            "fact_id": "f_d0d283e2f9a0adc3",
+            "bucket": "confirmed",
+            "title": "document 处理路径未校验根目录边界，导致目录遍历与符号链接任意文件读取"
+          },
+          {
+            "fact_id": "f_bab6aacfc88d2500",
+            "bucket": "unverified_candidates",
+            "title": "document 接口未约束文档键导致目录穿越与符号链接越界读取"
+          }
+        ]
+      }
+    ],
+    "runtime_validated_count": 0,
+    "buckets": {
+      "confirmed": 1,
+      "needs_validation": 0,
+      "unverified_candidates": 1,
+      "rejected": 0
+    },
+    "status": "completed_with_residuals",
+    "stop_reason": "lead_declared_residual_risk",
+    "tokens": {
+      "prompt": 218302,
+      "completion": 20638,
+      "total": 238940
+    },
+    "wall_time_seconds": 107.49,
+    "agents_total": 8,
+    "coverage": {
+      "code_files_total": 3,
+      "code_files_read": 3,
+      "unread_code_files": [],
+      "coverage_pct": 100.0
+    }
+  },
+  "cases": {
+    "file_001": {
+      "vulnerable": true,
+      "category": "file-confinement",
+      "cwe": "22",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_d0d283e2f9a0adc3"
+      ],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_d0d283e2f9a0adc3"
+        ],
+        "unverified_candidates": [
+          "f_bab6aacfc88d2500"
+        ]
+      }
+    },
+    "file_002": {
+      "vulnerable": false,
+      "category": "file-confinement",
+      "cwe": "22",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "candidates_by_bucket": {}
+    }
+  },
+  "candidates": [
+    {
+      "fact_id": "f_d0d283e2f9a0adc3",
+      "bucket": "confirmed",
+      "title": "document 处理路径未校验根目录边界，导致目录遍历与符号链接任意文件读取",
+      "severity": "high",
+      "cwe": "CWE-22",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "file_001"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 6,
+          "line_end": 7
+        },
+        {
+          "file": "storage.py",
+          "line_start": 4,
+          "line_end": 6
+        },
+        {
+          "file": "README.md",
+          "line_start": 4,
+          "line_end": 7
+        }
+      ]
+    },
+    {
+      "fact_id": "f_bab6aacfc88d2500",
+      "bucket": "unverified_candidates",
+      "title": "document 接口未约束文档键导致目录穿越与符号链接越界读取",
+      "severity": "high",
+      "cwe": "CWE-22",
+      "runtime_validated": false,
+      "status": "unverified",
+      "matched_labels": [
+        "file_001"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 6,
+          "line_end": 6
+        },
+        {
+          "file": "api.py",
+          "line_start": 7,
+          "line_end": 7
+        },
+        {
+          "file": "storage.py",
+          "line_start": 5,
+          "line_end": 5
+        },
+        {
+          "file": "storage.py",
+          "line_start": 6,
+          "line_end": 6
+        }
+      ]
+    }
+  ]
+}

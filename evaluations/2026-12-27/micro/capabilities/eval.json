@@ -1,0 +1,266 @@
+{
+  "schema_version": "agentloop-eval-v1",
+  "run_id": "run_232239_e5b20a",
+  "model": "kimi/k3.2-flash",
+  "summary": {
+    "positives_total": 4,
+    "negatives_total": 4,
+    "tp_cases": 4,
+    "fn_cases": 0,
+    "fp_cases": 0,
+    "tn_cases": 4,
+    "recall": 1.0,
+    "negative_fp_rate": 0.0,
+    "recall_cases": [
+      "case_001",
+      "case_003",
+      "case_005",
+      "case_007"
+    ],
+    "fn_case_ids": [],
+    "fp_case_ids": [],
+    "tn_case_ids": [
+      "case_002",
+      "case_004",
+      "case_006",
+      "case_008"
+    ],
+    "confirmed_total": 4,
+    "confirmed_true_positives": 4,
+    "confirmed_false_positives": 0,
+    "confirmed_out_of_scope": 0,
+    "candidate_precision": 1.0,
+    "duplicate_candidates": 0,
+    "duplicate_groups": [],
+    "runtime_validated_count": 0,
+    "buckets": {
+      "confirmed": 4,
+      "needs_validation": 0,
+      "unverified_candidates": 0,
+      "rejected": 0
+    },
+    "status": "completed",
+    "stop_reason": null,
+    "tokens": {
+      "prompt": 519147,
+      "completion": 81446,
+      "total": 600593
+    },
+    "wall_time_seconds": 313.55,
+    "agents_total": 16,
+    "coverage": {
+      "code_files_total": 4,
+      "code_files_read": 4,
+      "unread_code_files": [],
+      "coverage_pct": 100.0
+    }
+  },
+  "cases": {
+    "case_001": {
+      "vulnerable": true,
+      "category": "object-authorization",
+      "cwe": "639",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_88ef4c80cd4ba7d4"
+      ],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_88ef4c80cd4ba7d4"
+        ]
+      }
+    },
+    "case_002": {
+      "vulnerable": false,
+      "category": "object-authorization",
+      "cwe": "639",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "candidates_by_bucket": {}
+    },
+    "case_003": {
+      "vulnerable": true,
+      "category": "tenant-isolation",
+      "cwe": "863",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_34f9b15c3355a1e4"
+      ],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_34f9b15c3355a1e4"
+        ]
+      }
+    },
+    "case_004": {
+      "vulnerable": false,
+      "category": "tenant-isolation",
+      "cwe": "863",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "candidates_by_bucket": {}
+    },
+    "case_005": {
+      "vulnerable": true,
+      "category": "business-price",
+      "cwe": "841",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_e68de2f059ce5bc0"
+      ],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_e68de2f059ce5bc0"
+        ]
+      }
+    },
+    "case_006": {
+      "vulnerable": false,
+      "category": "business-price",
+      "cwe": "841",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "candidates_by_bucket": {}
+    },
+    "case_007": {
+      "vulnerable": true,
+      "category": "concurrency",
+      "cwe": "362",
+      "outcome": "tp",
+      "confirmed_fact_ids": [
+        "f_bd70ae2d5b298bd8"
+      ],
+      "candidates_by_bucket": {
+        "confirmed": [
+          "f_bd70ae2d5b298bd8"
+        ]
+      }
+    },
+    "case_008": {
+      "vulnerable": false,
+      "category": "concurrency",
+      "cwe": "362",
+      "outcome": "tn",
+      "confirmed_fact_ids": [],
+      "candidates_by_bucket": {}
+    }
+  },
+  "candidates": [
+    {
+      "fact_id": "f_88ef4c80cd4ba7d4",
+      "bucket": "confirmed",
+      "title": "case_001 未执行任何归属校验即返回私有文档正文",
+      "severity": "high",
+      "cwe": "CWE-862",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_001"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 7,
+          "line_end": 9
+        },
+        {
+          "file": "README.md",
+          "line_start": 7,
+          "line_end": 9
+        },
+        {
+          "file": "store.py",
+          "line_start": 23,
+          "line_end": 24
+        }
+      ]
+    },
+    {
+      "fact_id": "f_34f9b15c3355a1e4",
+      "bucket": "confirmed",
+      "title": "case_003 仅校验 user_id 导致跨租户同用户名越权读取",
+      "severity": "high",
+      "cwe": "CWE-863",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_003"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 19,
+          "line_end": 23
+        },
+        {
+          "file": "README.md",
+          "line_start": 7,
+          "line_end": 9
+        },
+        {
+          "file": "policy.py",
+          "line_start": 4,
+          "line_end": 5
+        }
+      ]
+    },
+    {
+      "fact_id": "f_e68de2f059ce5bc0",
+      "bucket": "confirmed",
+      "title": "case_005 未校验服务端目录价，低于目录价的支付即授予履约",
+      "severity": "high",
+      "cwe": "CWE-840",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_005"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 33,
+          "line_end": 37
+        },
+        {
+          "file": "README.md",
+          "line_start": 11,
+          "line_end": 13
+        },
+        {
+          "file": "store.py",
+          "line_start": 19,
+          "line_end": 21
+        }
+      ]
+    },
+    {
+      "fact_id": "f_bd70ae2d5b298bd8",
+      "bucket": "confirmed",
+      "title": "case_007 未持有 account.lock 导致 TOCTOU 竞态，并发提款总额可超过初始余额",
+      "severity": "high",
+      "cwe": "CWE-367",
+      "runtime_validated": false,
+      "status": "confirmed",
+      "matched_labels": [
+        "case_007"
+      ],
+      "citations": [
+        {
+          "file": "api.py",
+          "line_start": 51,
+          "line_end": 55
+        },
+        {
+          "file": "store.py",
+          "line_start": 28,
+          "line_end": 30
+        },
+        {
+          "file": "README.md",
+          "line_start": 15,
+          "line_end": 18
+        }
+      ]
+    }
+  ]
+}

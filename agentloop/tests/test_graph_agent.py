@@ -358,6 +358,48 @@ class ReviewObligationDispatchTests(BaseRunnerCase):
         self.assertEqual(rc, 2)
 
 
+class ReviewReserveTests(BaseRunnerCase):
+    """OR1: non-review spawns cannot consume the last slots reserved for review roles."""
+
+    def _stub_loop(self, r: AgentLoopRunner):
+        def fake(agent_id, role, mission, depth, parent_id, context_fact_ids, is_root):
+            r.store.finish_agent(r.run_id, agent_id, "completed", summary=f"{role} stub done")
+            return {"ok": True, "agent_id": agent_id, "role": role, "state": "completed",
+                    "summary": f"{role} stub", "fact_ids": [], "suggested_followups": []}
+        r._run_agent_loop = fake  # type: ignore[method-assign]
+
+    def test_hunt_cannot_starve_review_slots(self):
+        # max_agents=5 -> lead(1) + 4 remaining; reserve = min(4, 5//4) = 1 -> 3 non-review slots.
+        r = self.make_runner(max_agents=5, max_depth=2, allow_nested_spawn=True)
+        self._stub_loop(r)
+        self.assertEqual(r._effective_review_reserve(), 1)
+        tasks = [{"role": "hunter", "mission": f"hunt area {i}"} for i in range(4)]
+        res = r._exec_tool(r.lead_agent_id, "lead", 0, True, "spawn_subagents", {"tasks": tasks}, [])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(res["results"]), 3)
+        self.assertEqual(res.get("dropped_by_budget"), 1)
+        self.assertEqual(r.store.count_agents(r.run_id), 4)
+        # A further hunt spawn is refused by the reserve, not by a generic max_agents error.
+        res2 = r._exec_tool(r.lead_agent_id, "lead", 0, True, "spawn_subagents",
+                            {"tasks": [{"role": "hunter", "mission": "hunt 5"}]}, [])
+        self.assertFalse(res2["ok"], res2)
+        self.assertEqual(res2["error"], "review_slots_reserved", res2)
+        self.assertEqual(res2["reserved_for_review"], 1)
+        self.assertEqual(res2["open_review_obligations"]["unverified_count"], 0)
+        # A hunter from the earlier batch submits a candidate; the reserved slot stays available
+        # for spawn_reviewers, which must succeed even though the hunt budget is exhausted.
+        hunter_id = res["results"][0]["agent_id"]
+        out = r._tool_report_fact(hunter_id, "hunter", {
+            "fact_type": "candidate", "title": "Reserve reviewer candidate", "detail": "d",
+            "citations": [_cite()], "severity": "high", "cwe": "CWE-89",
+        }, [])
+        self.assertTrue(out["ok"], out)
+        res3 = r._exec_tool(r.lead_agent_id, "lead", 0, True, "spawn_reviewers", {"gate": "candidate_review"}, [])
+        self.assertTrue(res3["ok"], res3)
+        self.assertEqual(len(res3.get("results") or []), 1, res3)
+        self.assertEqual(res3["results"][0]["role"], "verifier")
+
+
 class RuntimeVerificationGateTests(BaseRunnerCase):
     def run_reproducer_tool(self, r: AgentLoopRunner, cid: str, stub, rid: str = "ag_rp"):
         r.store.spawn_agent(r.run_id, rid, r.lead_agent_id, "reproducer", "repro", 1, [cid])
@@ -454,6 +496,52 @@ class RuntimeVerificationGateTests(BaseRunnerCase):
             self.assertFalse(res["ok"], res)
             self.assertEqual(res["error"], "sandbox_input_invalid", res)
             self.assertFalse(res.get("budget_charged", True))
+        self.assertEqual(r._runtime_reserved, 0)
+        self.assertEqual(stub.calls, [])
+
+    def test_doc_citations_are_not_trace_targets_but_py_range_still_required(self):
+        stub = ScenarioRunner("valid")
+        r = self.make_runner(sandbox_runner=stub)
+        sec_lines = (SAMPLE_TARGET / "SECURITY.md").read_text(encoding="utf-8").splitlines()
+        doc_cite = {"file": "SECURITY.md", "line_start": 3, "line_end": 3, "code": sec_lines[2]}
+        r.store.spawn_agent(r.run_id, "ag_h_doc", r.lead_agent_id, "hunter", "find SQLi", 1, [])
+        out = r._tool_report_fact("ag_h_doc", "hunter", {
+            "fact_type": "candidate", "title": "SQLi with contract citation",
+            "detail": "candidate cites both SECURITY.md and app.py",
+            "citations": [_cite(), doc_cite], "severity": "high", "cwe": "CWE-89",
+        }, [])
+        self.assertTrue(out["ok"], out)
+        cid = out["fact_id"]
+        self.approve_stage1(r, cid)
+        res, _ = self.run_reproducer_tool(r, cid, stub)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["verdict"], "validated", res)
+        self.assertTrue(res["runtime_validated"])
+        self.assertEqual([c["file"] for c in res["trace_citations"]], ["app.py"])
+        self.assertEqual([c["file"] for c in res["doc_citations"]], ["SECURITY.md"])
+        rt = r.store.get_node(r.run_id, res["fact_id"])
+        self.assertEqual([c["file"] for c in rt["meta"]["trace_citations"]], ["app.py"])
+        self.assertEqual([c["file"] for c in rt["meta"]["doc_citations"]], ["SECURITY.md"])
+
+    def test_doc_only_candidate_is_rejected_before_docker_without_burning_budget(self):
+        stub = ScenarioRunner("valid")
+        r = self.make_runner(sandbox_runner=stub, max_runtime_verifications=2)
+        sec_lines = (SAMPLE_TARGET / "SECURITY.md").read_text(encoding="utf-8").splitlines()
+        doc_cite = {"file": "SECURITY.md", "line_start": 3, "line_end": 3, "code": sec_lines[2]}
+        r.store.spawn_agent(r.run_id, "ag_h_doconly", r.lead_agent_id, "hunter", "doc only", 1, [])
+        out = r._tool_report_fact("ag_h_doconly", "hunter", {
+            "fact_type": "candidate", "title": "Doc-only candidate", "detail": "no python citation",
+            "citations": [doc_cite], "severity": "low", "cwe": "CWE-1000",
+        }, [])
+        self.assertTrue(out["ok"], out)
+        cid = out["fact_id"]
+        self.approve_stage1(r, cid)
+        r.store.spawn_agent(r.run_id, "ag_rp_doc", r.lead_agent_id, "reproducer", "repro", 1, [cid])
+        res = r._exec_tool("ag_rp_doc", "reproducer", 1, False, "verify_runtime", self.verify_args(cid), [])
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["error"], "sandbox_input_invalid", res)
+        self.assertIn("没有任何 Python (.py) 代码引用", res["detail"])
+        self.assertFalse(res.get("budget_charged", True))
         self.assertEqual(r._runtime_reserved, 0)
         self.assertEqual(stub.calls, [])
 

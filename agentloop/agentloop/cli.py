@@ -108,13 +108,53 @@ def main(argv: list[str] | None = None) -> int:
     p_vs.add_argument("--artifacts-dir", default=None, help="Content-addressed artifact output dir (default ./.sandbox-artifacts)")
     p_vs.add_argument("--output", default=None, help="Optional path to also write full result.json")
 
+    p_score = sub.add_parser("score", help="Evaluate one audit report JSON against a truth.json label file")
+    p_score.add_argument("--report", required=True, help="Path to report.json produced by an audit run")
+    p_score.add_argument("--truth", required=True, help="Path to evaluator/truth.json (labels need line_ranges)")
+    p_score.add_argument("--out", default=None, help="Optional path to write the full evaluation JSON")
+
+    p_bench = sub.add_parser("benchmark", help="Run a benchmark suite with the real runner, evaluate, and persist artifacts")
+    p_bench.add_argument("--suite", default=None, help="Suite JSON (default agentloop/benchmarks/micro.json)")
+    p_bench.add_argument("--out", default=None, help="Output directory (default evaluations/<date>)")
+    p_bench.add_argument("--runs-root", default=None, help="Where run ledgers are written (default /tmp/agentloop-bench-runs)")
+    p_bench.add_argument("--model", default=None)
+    p_bench.add_argument("--base-url", default=None)
+    p_bench.add_argument("--api-key", default=None)
+    p_bench.add_argument("--targets", default=None, help="Comma-separated suite labels to run")
+    p_bench.add_argument("--config", default=None, help="JSON object merged into every target RunConfig")
+
     args = parser.parse_args(argv)
     here = Path(__file__).resolve().parent.parent
+    repo_root = Path(__file__).resolve().parents[2]
 
     if args.cmd == "sandbox-doctor":
         return _cmd_sandbox_doctor(args)
     if args.cmd == "verify-sandbox":
         return _cmd_verify_sandbox(args)
+    if args.cmd == "score":
+        from .evaluation import evaluate_report, load_truth, print_summary
+        report = json.loads(Path(args.report).read_text(encoding="utf-8"))
+        truth = load_truth(args.truth)
+        ev = evaluate_report(report, truth)
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.out).write_text(json.dumps(ev, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(print_summary(ev))
+        print(json.dumps(ev["summary"], ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "benchmark":
+        from .evaluation import run_suite
+        suite = args.suite or str(repo_root / "agentloop" / "benchmarks" / "micro.json")
+        out = args.out or str(repo_root / "evaluations" / time.strftime("%Y-%m-%d"))
+        overrides = json.loads(args.config) if args.config else None
+        only = [x.strip() for x in args.targets.split(",") if x.strip()] if args.targets else None
+        summary = run_suite(
+            suite, out, runs_root=args.runs_root, model=args.model,
+            base_url=args.base_url, api_key=args.api_key,
+            config_overrides=overrides, only=only,
+        )
+        print(json.dumps(summary["totals"], ensure_ascii=False))
+        return 0 if summary["totals"]["errors"] == 0 else 2
 
     if args.cmd == "serve":
         from .server import create_server

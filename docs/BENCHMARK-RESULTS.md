@@ -55,3 +55,13 @@ env -u PYTHONPATH python3 -m agentloop serve --host 127.0.0.1 --port 8790
 ```
 
 真实模型会话/发现页面截图验证（无头 Chrome，6 个页面均 0 console error）：`/tmp/p1-caps-{overview,session,findings,graph,report}.png`、`/tmp/p1-fileb-findings.png`。
+
+
+## 续：评测器入仓（同日晚）
+
+`agentloop/evaluation.py` + CLI 已固化上述手工评分逻辑（BM1/BM2）：
+
+- `python -m agentloop score --report <report.json> --truth <truth.json> [--out eval.json]`：按候选引用行区间与 truth `line_ranges` 重叠映射用例，输出 candidate 级与 case 级 TP/FP/FN/TN、`duplicate_candidates`、out-of-scope 候选与 tokens。
+- `python -m agentloop benchmark --suite agentloop/benchmarks/micro.json --out evaluations/<date>`（或 `make bench`）：用真实 runner 跑整套微基准并落盘 `report.json`/`eval.json`/`summary.json`。
+- 本轮两份真实 report 已收录 `evaluations/2026-12-27/micro/{capabilities,file-boundaries}/`，评测结果：capabilities `TP=4/4 FP=0/4 dup=0`；file-boundaries `TP=1/1 FP=0/1 dup=1`（与手工结论一致，并把那条 `pending_record` 重复显式计为 duplicate）；`runtime_validated=0`。
+- 两份 `evaluator/truth.json` 已补 `line_ranges`；`tests/test_evaluation.py` 覆盖映射规则、重复/out-of-scope、CLI score 与真实报告回归。

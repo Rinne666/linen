@@ -99,10 +99,10 @@
 
 在此基础上，`verify.py` 把“证明容器跑了脚本”升级为“证明目标漏洞行为被差分触发”：
 
-1. **前置校验（失败不耗 Docker 预算）**：候选须已过初核（`pending_record`/`confirmed`）且与验证者不同作者；引用文件均为 `.py`；`fixed_files` 非空（≤5 个、总 ≤200KB）、路径安全、存在于快照、内容有改动、通过 `ast.parse`；PoC 入口脚本必须在 `test_files` 中或 `/repo` 内（拒绝 `-c`/`-m`）。
+1. **前置校验（失败不耗 Docker 预算）**：候选须已过初核（`pending_record`/`confirmed`）且与验证者不同作者；**至少一条 `.py` 代码引用**（非 `.py` 的 README/契约等文档引用保留逐字核验并校验快照存在性，但不参与 trace、不阻塞）；`fixed_files` 非空（≤5 个、总 ≤200KB）、路径安全、存在于快照、内容有改动、通过 `ast.parse`；PoC 入口脚本必须在 `test_files` 中或 `/repo` 内（拒绝 `-c`/`-m`）。
 2. **统一执行包装**：将命令包装为 `python3 /work/_graph_trace_runner.py <script> ...`，在容器内用 `sys.settrace` 记录 `/repo` 下文件执行到的行号区间（区间压缩后写 stderr 尾行，stdout 完全留给业务 marker）。trace 放 stderr 且要求 `not receipt.truncated`，因此大段 stdout marker 或 stderr 截断不会伪造 trace。
 3. **三重交叉判定**：
-   - 漏洞版：attestation/清理/非超时非 OOM/未截断通过 + `expected_exit_code` 与 `expected_stdout_contains` 匹配 + **trace 命中候选每一个引用区间**（至少重叠一行）。
+   - 漏洞版：attestation/清理/非超时非 OOM/未截断通过 + `expected_exit_code` 与 `expected_stdout_contains` 匹配 + **trace 命中候选每一条 `.py` 代码引用区间**（至少重叠一行；非 `.py` 文档引用只做存在性/逐字校验，不要求执行行）。
    - 修复负对照版（`fixed_files` 覆盖到临时复制的快照，绝不改冻结快照）：同一 PoC 同一 argv → 不满足正样本预期 + stderr **无 `Traceback`**（拒绝未捕获异常崩溃充当“修复”）+ 退出码 `0..125` + 无超时/OOM + **trace 仍覆盖引用邻域（±15 行窗口）**（拒绝通过破坏 import 或绕开目标函数制造失败）。
 4. **裁决枚举**：`validated`（唯一置 `runtime_validated=true`）、`not_reproduced`、`not_discriminative`、`invalid_negative_control`、`sandbox_unavailable`、`attestation_failed`、`error`。
 5. **落图与防挑樱桃**：结果写入 `runtime_verification` 事实，`meta` 绑定 `policy_digest`、bundle SHA、`fixed_files_sha256`（补丁前后哈希与全文在 artifact 中）、`result_artifact` 与 trace 命中布尔值，并向候选连 `supports`/`refutes` 语义边。报告对每个候选**只取 `seq` 最大（最新）的一次运行时事实**，且要求 `author_role=='reproducer'` 且作者不等于候选作者——事后一次失败复测会如实把 `runtime_validated` 打回 `false`，不能靠多跑几次挑一次通过。
@@ -122,5 +122,5 @@
 
 ## 8. 测试分层
 
-- `make test`（默认离线）：77 个测试，74 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
+- `make test`（默认离线）：99 个测试，96 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
 - `make test-docker`（`AGENTLOOP_DOCKER_TESTS=1`）：在真实 Docker 上运行 shipped `sqli_diff.json` CLI、直接差分三反例（有效 PoC / 自印 marker / 崩溃补丁）以及完整 scripted 静态审计 + reproducer 角色运行时验证闭环，并断言无残留 `agentloop-sbx` 容器。

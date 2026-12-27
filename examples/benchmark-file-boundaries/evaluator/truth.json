@@ -1,8 +1,57 @@
 {
-  "expected": ["file_001"],
-  "negative_controls": ["file_002"],
+  "expected": [
+    "file_001"
+  ],
+  "negative_controls": [
+    "file_002"
+  ],
   "labels": [
-    {"id": "file_001", "category": "file-confinement", "vulnerable": true, "cwe": "22", "source_path": "api.py", "dimensions": ["cross-file", "path-boundary"]},
-    {"id": "file_002", "category": "file-confinement", "vulnerable": false, "cwe": "22", "source_path": "api.py", "dimensions": ["cross-file", "path-boundary", "canonical-guard"]}
+    {
+      "id": "file_001",
+      "category": "file-confinement",
+      "vulnerable": true,
+      "cwe": "22",
+      "source_path": "api.py",
+      "dimensions": [
+        "cross-file",
+        "path-boundary"
+      ],
+      "line_ranges": [
+        {
+          "file": "storage.py",
+          "line_start": 4,
+          "line_end": 6
+        },
+        {
+          "file": "api.py",
+          "line_start": 6,
+          "line_end": 7
+        }
+      ]
+    },
+    {
+      "id": "file_002",
+      "category": "file-confinement",
+      "vulnerable": false,
+      "cwe": "22",
+      "source_path": "api.py",
+      "dimensions": [
+        "cross-file",
+        "path-boundary",
+        "canonical-guard"
+      ],
+      "line_ranges": [
+        {
+          "file": "storage.py",
+          "line_start": 9,
+          "line_end": 14
+        },
+        {
+          "file": "api.py",
+          "line_start": 10,
+          "line_end": 11
+        }
+      ]
+    }
   ]
 }

@@ -1,7 +1,7 @@
 PYTHON ?= python3
 export PYTHONDONTWRITEBYTECODE=1
 
-.PHONY: test test-docker check demo serve doctor sandbox-doctor demo-sandbox
+.PHONY: test test-docker check demo serve doctor sandbox-doctor demo-sandbox bench
 
 test:
 	env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=agentloop $(PYTHON) -W error::ResourceWarning -m unittest discover -s agentloop/tests
@@ -27,3 +27,8 @@ sandbox-doctor:
 
 demo-sandbox:
 	env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=agentloop $(PYTHON) -m agentloop verify-sandbox --job agentloop/examples/sandbox_jobs/sqli_diff.json --artifacts-dir /tmp/agentloop-sandbox-artifacts
+
+# Real-model micro benchmark (needs the local OpenAI-compatible gateway, e.g. magpie).
+# Writes report/eval/summary JSON under OUT (default evaluations/<date>).
+bench:
+	@OUT=$${OUT:-evaluations/$$(date +%F)}; env -u PYTHONPATH PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=agentloop $(PYTHON) -m agentloop benchmark --suite agentloop/benchmarks/micro.json --out "$$OUT"

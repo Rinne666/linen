@@ -142,6 +142,7 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
         "source_digest": run.get("source_digest"),
         "backend": run.get("backend"),
         "model": run.get("model"),
+        "harness": run.get("harness") or {},
         "lead_summary": lead_summary,
         "findings": {
             "confirmed": buckets["confirmed"],

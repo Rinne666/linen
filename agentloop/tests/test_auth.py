@@ -76,7 +76,12 @@ class AuthManagerTests(unittest.TestCase):
         bad_sig = f"{parts[0]}.{parts[1]}.{'A' * len(parts[2])}"
         self.assertIsNone(mgr.verify_token(bad_sig))
         self.assertIsNone(mgr.verify_token("not-a-jwt"))
-        self.assertIsNone(mgr.verify_token(token[:-1] + ("A" if token[-1] != "A" else "B")))
+        # Flip a middle signature character: the last base64url char only carries padding
+        # bits, so flipping it can decode to the identical signature bytes (test flake).
+        sig = parts[2]
+        mid = len(sig) // 2
+        flipped = sig[:mid] + ("A" if sig[mid] != "A" else "B") + sig[mid + 1:]
+        self.assertIsNone(mgr.verify_token(f"{parts[0]}.{parts[1]}.{flipped}"))
 
         mgr.logout(token)
         self.assertIsNone(mgr.verify_token(token))

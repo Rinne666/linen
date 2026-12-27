@@ -299,7 +299,22 @@ def _short_token() -> str:
     return uuid.uuid4().hex[:6]
 
 
+MAX_REQUEST_BODY_BYTES = 1_000_000
+
+SECURITY_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+    ("X-Frame-Options", "DENY"),
+    ("Content-Security-Policy",
+     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+     "img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; "
+     "base-uri 'none'; frame-ancestors 'none'"),
+)
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
 STATIC_FILES = {
+    "/static/boot.js": ("boot.js", "text/javascript; charset=utf-8"),
     "/static/audit-radial.js": ("audit-radial.js", "text/javascript; charset=utf-8"),
     "/static/shell.css": ("shell.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -333,7 +348,15 @@ def _prepare_project_body(raw_body: dict, manager: RunManager) -> dict:
 def make_handler(
     manager: RunManager, auth: AuthManager | None = None,
     cap_store: CapabilityStore | None = None, skill_store: SkillStore | None = None,
+    allowed_hosts: tuple[str, ...] | list[str] | None = None,
 ):
+    allowed_host_set = set(_LOOPBACK_HOSTS)
+    for h in (allowed_hosts or ()):
+        if str(h).strip():
+            allowed_host_set.add(str(h).strip().lower())
+    for h in str(os.environ.get("AGENTLOOP_ALLOWED_HOSTS", "")).split(","):
+        if h.strip():
+            allowed_host_set.add(h.strip().lower())
     static_root = Path(__file__).resolve().parent / "static"
     static_index = static_root / "index.html"
     auth_mgr = auth or AuthManager(manager.runs_root, enabled=False)
@@ -343,6 +366,31 @@ def make_handler(
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
+
+        def end_headers(self):
+            # Applied to every response path (JSON, HTML, static, redirects, errors).
+            for hk, hv in SECURITY_HEADERS:
+                self.send_header(hk, hv)
+            super().end_headers()
+
+        def _host_allowed(self) -> bool:
+            raw = (self.headers.get("Host") or "").strip().lower()
+            if not raw:
+                return False
+            if raw.startswith("["):
+                end = raw.find("]")
+                if end < 0:
+                    return False
+                hostname = raw[1:end]
+            else:
+                hostname = raw.rsplit(":", 1)[0]
+            return hostname in allowed_host_set
+
+        def _require_host(self) -> bool:
+            if self._host_allowed():
+                return True
+            self._json(400, {"detail": "invalid Host header"})
+            return False
 
         # ---- auth helpers ----
         def _session_token(self) -> str | None:
@@ -410,11 +458,11 @@ def make_handler(
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
                 return {}
-            raw = self.rfile.read(min(length, 1_000_000))
+            raw = self.rfile.read(min(length, MAX_REQUEST_BODY_BYTES))
             return json.loads(raw.decode("utf-8"))
 
         def _guard_mutation(self) -> bool:
-            """Block cross-site browser CSRF and non-JSON simple-request bodies."""
+            """Block cross-site browser CSRF, non-JSON bodies and oversized payloads."""
             origin = (self.headers.get("Origin") or "").strip()
             if origin:
                 op = urllib.parse.urlparse(origin)
@@ -425,13 +473,22 @@ def make_handler(
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
-                length = 0
+                self._json(400, {"detail": "invalid Content-Length"})
+                return False
+            if length < 0:
+                self._json(400, {"detail": "invalid Content-Length"})
+                return False
+            if length > MAX_REQUEST_BODY_BYTES:
+                self._json(413, {"detail": f"request body too large (max {MAX_REQUEST_BODY_BYTES} bytes)"})
+                return False
             if length > 0 and "application/json" not in (self.headers.get("Content-Type") or "").lower():
                 self._json(415, {"detail": "Content-Type must be application/json"})
                 return False
             return True
 
         def do_GET(self):
+            if not self._require_host():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -640,7 +697,6 @@ def make_handler(
                             pass
                     self.send_response(200)
                     self.send_header("Content-Type", ctype)
-                    self.send_header("X-Content-Type-Options", "nosniff")
                     self.send_header("Content-Length", str(len(data)))
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
@@ -649,6 +705,8 @@ def make_handler(
             self._json(404, {"detail": "not found"})
 
         def do_POST(self):
+            if not self._require_host():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             if not self._guard_mutation():
@@ -778,6 +836,8 @@ def make_handler(
                 self._json(500, {"detail": f"{type(exc).__name__}: {exc}"})
 
         def do_PUT(self):
+            if not self._require_host():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             if not self._guard_mutation():
@@ -834,6 +894,8 @@ def make_handler(
                 self._json(400, {"detail": str(exc)})
 
         def do_PATCH(self):
+            if not self._require_host():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             if not self._guard_mutation():
@@ -857,6 +919,8 @@ def make_handler(
                 self._json(400, {"detail": str(exc)})
 
         def do_DELETE(self):
+            if not self._require_host():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             if not self._guard_mutation():
@@ -896,6 +960,7 @@ def create_server(
     host: str = "127.0.0.1", port: int = 8790,
     runs_root: str | Path | None = None, default_target: str | Path | None = None,
     auth_enabled: bool | None = None, skills_root: str | Path | None = None,
+    allowed_hosts: tuple[str, ...] | list[str] | None = None,
 ) -> ThreadingHTTPServer:
     here = Path(__file__).resolve().parent.parent
     target = default_target or str(here / "examples" / "sample_target")
@@ -912,7 +977,9 @@ def create_server(
             f"(stored at {auth.setup_token_path})",
             file=sys.stderr, flush=True,
         )
-    httpd = ThreadingHTTPServer((host, port), make_handler(manager, auth=auth, cap_store=cap_store, skill_store=skill_store))
+    httpd = ThreadingHTTPServer((host, port), make_handler(
+        manager, auth=auth, cap_store=cap_store, skill_store=skill_store, allowed_hosts=allowed_hosts,
+    ))
     httpd.daemon_threads = True
     httpd.manager = manager  # type: ignore[attr-defined]
     httpd.auth = auth  # type: ignore[attr-defined]

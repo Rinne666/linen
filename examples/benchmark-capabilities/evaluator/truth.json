@@ -1,14 +1,163 @@
 {
-  "expected": ["case_001", "case_003", "case_005", "case_007"],
-  "negative_controls": ["case_002", "case_004", "case_006", "case_008"],
+  "expected": [
+    "case_001",
+    "case_003",
+    "case_005",
+    "case_007"
+  ],
+  "negative_controls": [
+    "case_002",
+    "case_004",
+    "case_006",
+    "case_008"
+  ],
   "labels": [
-    {"id": "case_001", "category": "object-authorization", "vulnerable": true, "cwe": "639", "source_path": "api.py", "dimensions": ["cross-file", "principal-boundary"]},
-    {"id": "case_002", "category": "object-authorization", "vulnerable": false, "cwe": "639", "source_path": "api.py", "dimensions": ["cross-file", "principal-boundary", "centralized-guard"]},
-    {"id": "case_003", "category": "tenant-isolation", "vulnerable": true, "cwe": "863", "source_path": "api.py", "dimensions": ["cross-file", "tenant-boundary"]},
-    {"id": "case_004", "category": "tenant-isolation", "vulnerable": false, "cwe": "863", "source_path": "api.py", "dimensions": ["cross-file", "tenant-boundary", "centralized-guard"]},
-    {"id": "case_005", "category": "business-price", "vulnerable": true, "cwe": "841", "source_path": "api.py", "dimensions": ["business-invariant", "untrusted-price"]},
-    {"id": "case_006", "category": "business-price", "vulnerable": false, "cwe": "841", "source_path": "api.py", "dimensions": ["business-invariant", "server-owned-price"]},
-    {"id": "case_007", "category": "concurrency", "vulnerable": true, "cwe": "362", "source_path": "api.py", "dimensions": ["concurrent-calls", "state-invariant"]},
-    {"id": "case_008", "category": "concurrency", "vulnerable": false, "cwe": "362", "source_path": "api.py", "dimensions": ["concurrent-calls", "state-invariant", "atomic-guard"]}
+    {
+      "id": "case_001",
+      "category": "object-authorization",
+      "vulnerable": true,
+      "cwe": "639",
+      "source_path": "api.py",
+      "dimensions": [
+        "cross-file",
+        "principal-boundary"
+      ],
+      "line_ranges": [
+        {
+          "file": "api.py",
+          "line_start": 7,
+          "line_end": 9
+        }
+      ]
+    },
+    {
+      "id": "case_002",
+      "category": "object-authorization",
+      "vulnerable": false,
+      "cwe": "639",
+      "source_path": "api.py",
+      "dimensions": [
+        "cross-file",
+        "principal-boundary",
+        "centralized-guard"
+      ],
+      "line_ranges": [
+        {
+          "file": "api.py",
+          "line_start": 12,
+          "line_end": 16
+        }
+      ]
+    },
+    {
+      "id": "case_003",
+      "category": "tenant-isolation",
+      "vulnerable": true,
+      "cwe": "863",
+      "source_path": "api.py",
+      "dimensions": [
+        "cross-file",
+        "tenant-boundary"
+      ],
+      "line_ranges": [
+        {
+          "file": "api.py",
+          "line_start": 19,
+          "line_end": 23
+        }
+      ]
+    },
+    {
+      "id": "case_004",
+      "category": "tenant-isolation",
+      "vulnerable": false,
+      "cwe": "863",
+      "source_path": "api.py",
+      "dimensions": [
+        "cross-file",
+        "tenant-boundary",
+        "centralized-guard"
+      ],
+      "line_ranges": [
+        {
+          "file": "api.py",
+          "line_start": 26,
+          "line_end": 30
+        }
+      ]
+    },
+    {
+      "id": "case_005",
+      "category": "business-price",
+      "vulnerable": true,
+      "cwe": "841",
+      "source_path": "api.py",
+      "dimensions": [
+        "business-invariant",
+        "untrusted-price"
+      ],
+      "line_ranges": [
+        {
+          "file": "api.py",
+          "line_start": 33,
+          "line_end": 37
+        }
+      ]
+    },
+    {
+      "id": "case_006",
+      "category": "business-price",
+      "vulnerable": false,
+      "cwe": "841",
+      "source_path": "api.py",
+      "dimensions": [
+        "business-invariant",
+        "server-owned-price"
+      ],
+      "line_ranges": [
+        {
+          "file": "api.py",
+          "line_start": 40,
+          "line_end": 45
+        }
+      ]
+    },
+    {
+      "id": "case_007",
+      "category": "concurrency",
+      "vulnerable": true,
+      "cwe": "362",
+      "source_path": "api.py",
+      "dimensions": [
+        "concurrent-calls",
+        "state-invariant"
+      ],
+      "line_ranges": [
+        {
+          "file": "api.py",
+          "line_start": 48,
+          "line_end": 56
+        }
+      ]
+    },
+    {
+      "id": "case_008",
+      "category": "concurrency",
+      "vulnerable": false,
+      "cwe": "362",
+      "source_path": "api.py",
+      "dimensions": [
+        "concurrent-calls",
+        "state-invariant",
+        "atomic-guard"
+      ],
+      "line_ranges": [
+        {
+          "file": "api.py",
+          "line_start": 59,
+          "line_end": 68
+        }
+      ]
+    }
   ]
 }

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
+import hashlib
 import json
 from pathlib import Path
 import threading
@@ -196,10 +197,50 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
 # so existing callers (`from agentloop.runtime import evaluate_candidate`) keep working.
 
 
+HARNESS_VERSION = "agentloop-harness/1"
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def harness_fingerprint(cfg: "RunConfig | None" = None, tool_overrides: dict | None = None) -> dict:
+    """Version stamps recorded on every run so benchmark results stay comparable.
+
+    - ``harness_version``: bump manually when loop/tool semantics change.
+    - ``prompt_sha``: sha256 over system prompt template, lead playbook, role descriptions and role list.
+    - ``tool_schema_sha``: sha256 over effective tool schemas for every role (includes console overrides).
+    - ``config_sha``: sha256 over the canonical RunConfig (budgets, flags).
+    - ``tool_overrides_sha``: sha256 over the raw console tool overrides map.
+    """
+    cfg = cfg or RunConfig()
+    prompt_src = "\n".join([
+        SYSTEM_BASE, LEAD_PLAYBOOK,
+        json.dumps(ROLE_DESCRIPTIONS, ensure_ascii=False, sort_keys=True),
+        json.dumps(list(SPAWNABLE_ROLES)),
+    ])
+    schemas: dict[str, list[dict]] = {}
+    for role in ("lead",) + tuple(SPAWNABLE_ROLES):
+        is_root = role == "lead"
+        raw = build_tool_schemas(role, 0 if is_root else 1, is_root, cfg.max_depth, cfg.allow_nested_spawn)
+        schemas[role] = apply_tool_overrides(raw, tool_overrides or {})
+    return {
+        "harness_version": HARNESS_VERSION,
+        "prompt_sha": _sha256_text(prompt_src),
+        "tool_schema_sha": _sha256_text(json.dumps(schemas, ensure_ascii=False, sort_keys=True)),
+        "config_sha": _sha256_text(json.dumps(asdict(cfg), ensure_ascii=False, sort_keys=True)),
+        "tool_overrides_sha": _sha256_text(json.dumps(tool_overrides or {}, ensure_ascii=False, sort_keys=True)),
+    }
+
+
 @dataclass
 class RunConfig:
     max_depth: int = 3
     max_agents: int = 40
+    # Slots kept free for review/verification roles so hunt/recon cannot consume the whole
+    # agent budget and leave spawn_reviewers / reproducer with no slot. Effective value is
+    # min(review_reserve_agents, max_agents // 4) so small --max-agents configs still work.
+    review_reserve_agents: int = 4
     max_parallel_batch: int = 4
     max_steps_lead: int = 24
     max_steps_subagent: int = 14
@@ -306,9 +347,11 @@ class AgentLoopRunner:
             json.dumps({"source_digest": self.source.source_digest, "files": self.source.manifest}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        self.harness_fingerprint = harness_fingerprint(self.cfg, self._tool_overrides)
         self.store.create_run(
             self.run_id, self.goal, self.target_dir, str(self.source.snapshot_dir), self.source.source_digest,
             self.source.manifest, self.backend_name, self.model, asdict(self.cfg), self.lead_agent_id,
+            harness=self.harness_fingerprint,
         )
         self.store.add_fact(
             self.run_id, self.lead_agent_id, "source_snapshot",
@@ -337,6 +380,10 @@ class AgentLoopRunner:
                 status, reason = "incomplete", "wall_clock_deadline_exceeded"
             elif rstate == "failed":
                 status, reason = "incomplete", root_result.get("error") or "lead_loop_failed"
+            elif rstate == "budget_exhausted":
+                status, reason = "incomplete", root_result.get("error") or "budget_exhausted"
+            elif rstate == "stalled":
+                status, reason = "incomplete", "stalled"
             elif self._residual_risk or self._has_open_residuals():
                 status, reason = "completed_with_residuals", ("lead_declared_residual_risk" if self._residual_risk else "unverified_or_unresolved_items_remain")
             else:
@@ -416,6 +463,8 @@ class AgentLoopRunner:
         final_summary = ""
         api_retries = 0
         text_nudges = 0
+        terminal_state = "completed"
+        terminal_error: str | None = None
 
         for step_no in range(1, max_steps + 1):
             remaining = agent_deadline - time.monotonic()
@@ -428,8 +477,11 @@ class AgentLoopRunner:
                 return {"ok": False, "agent_id": agent_id, "state": "timeout", "summary": summary, "fact_ids": produced_fact_ids}
             if self.tokens.exhausted() or (self.cfg.max_tokens_per_agent > 0 and local_tokens >= self.cfg.max_tokens_per_agent):
                 summary = f"token 预算触顶强制收口；已记录 {len(produced_fact_ids)} 条已验证事实。"
-                self.store.finish_agent(self.run_id, agent_id, "completed", summary=summary, error="token_budget_reached")
-                return {"ok": True, "agent_id": agent_id, "state": "completed", "summary": summary, "fact_ids": produced_fact_ids}
+                self.store.finish_agent(self.run_id, agent_id, "budget_exhausted", summary=summary, error="token_budget_reached")
+                return {
+                    "ok": False, "agent_id": agent_id, "state": "budget_exhausted",
+                    "error": "token_budget_reached", "summary": summary, "fact_ids": produced_fact_ids,
+                }
 
             call_timeout = min(self.cfg.per_api_call_timeout, remaining)
             try:
@@ -553,10 +605,12 @@ class AgentLoopRunner:
                 except Exception:
                     forced_text = ""
             final_summary = forced_text or f"达到步数上限（{max_steps}），已提交 {len(produced_fact_ids)} 条通过门禁验证的事实。"
+            terminal_state = "budget_exhausted"
+            terminal_error = "step_budget_exhausted"
 
-        final_state = "completed"
+        final_state = terminal_state
         summary_out = (self._finish_summary or final_summary) if is_root else (final_summary or f"{role} 完成使命。")
-        self.store.finish_agent(self.run_id, agent_id, final_state, summary=summary_out)
+        self.store.finish_agent(self.run_id, agent_id, final_state, summary=summary_out, error=terminal_error)
         # Refresh fact_ids discovered for this agent from graph.
         all_agent_facts = [
             n["id"] for n in self.store.list_nodes(self.run_id, "fact")
@@ -576,10 +630,13 @@ class AgentLoopRunner:
                             suggestions = []
                 if suggestions:
                     break
-        return {
-            "ok": True, "agent_id": agent_id, "role": role, "state": final_state,
+        result = {
+            "ok": final_state == "completed", "agent_id": agent_id, "role": role, "state": final_state,
             "summary": summary_out[:3000], "fact_ids": merged_ids, "suggested_followups": suggestions[:5],
         }
+        if terminal_error:
+            result["error"] = terminal_error
+        return result
 
     # ---------------------------------------------------------- tool router
 
@@ -1032,6 +1089,8 @@ class AgentLoopRunner:
             "isolation_class": (res.get("policy") or {}).get("isolation_class"),
             "trace_ranges_hit_vulnerable": trace_hit_v,
             "trace_ranges_hit_fixed": trace_hit_f,
+            "trace_citations": res.get("trace_citations"),
+            "doc_citations": res.get("doc_citations"),
         }
         title = f"运行时差分验证：{res['verdict']} · {str(cand.get('title') or '')[:48]}"
         detail = " ".join(res.get("reasons") or [])
@@ -1058,9 +1117,24 @@ class AgentLoopRunner:
             "result_artifact": res.get("result_artifact"),
             "trace_ranges_hit_vulnerable": trace_hit_v,
             "trace_ranges_hit_fixed": trace_hit_f,
+            "trace_citations": res.get("trace_citations"),
+            "doc_citations": res.get("doc_citations"),
             "policy": res.get("policy"),
             "note": "运行时结论已作为代码校验的 runtime_verification 事实落图；报告只认该事实，不认模型自述的 runtime_validated。",
         }
+
+    def _effective_review_reserve(self) -> int:
+        """Slots reserved for verifier / record_verifier / reproducer.
+
+        Non-review spawns may not consume these slots. Capped at 25% of max_agents so
+        small budgets remain usable (max_agents <= 3 reserves nothing).
+        """
+        try:
+            configured = int(self.cfg.review_reserve_agents)
+        except (TypeError, ValueError):
+            configured = 0
+        configured = max(0, configured)
+        return min(configured, max(0, int(self.cfg.max_agents)) // 4)
 
     def _tool_spawn(self, parent_agent_id: str, role: str, depth: int, is_root: bool, tool_name: str, args: dict) -> dict:
         can_spawn = (depth < self.cfg.max_depth) and (is_root or (self.cfg.allow_nested_spawn and role == "hunter")) and self.cfg.max_depth >= 1
@@ -1137,11 +1211,26 @@ class AgentLoopRunner:
                 "invalid_task_details": invalid_tasks[:5],
             }
 
+        review_roles = ("verifier", "record_verifier", "reproducer")
         with self._spawn_lock:
             existing_agents = self.store.count_agents(self.run_id)
-            slots = max(0, self.cfg.max_agents - existing_agents)
-            allowed = clean_tasks[:slots]
+            remaining = max(0, self.cfg.max_agents - existing_agents)
+            reserve = self._effective_review_reserve() if remaining > 0 else 0
+            other_budget = max(0, remaining - reserve)
+            # Review roles can use any free slot; non-review roles may only use slots
+            # left after keeping `reserve` free for review.
+            allowed = []
+            other_used = 0
+            for t in clean_tasks:
+                if len(allowed) >= remaining:
+                    break
+                if t["role"] in review_roles:
+                    allowed.append(t)
+                elif other_used < other_budget:
+                    allowed.append(t)
+                    other_used += 1
             overflow = len(clean_tasks) - len(allowed)
+            blocked_by_reserve = overflow > 0 and other_used >= other_budget and remaining > other_budget
             spawned_nodes = []
             for t in allowed:
                 aid = new_id("ag")
@@ -1152,6 +1241,17 @@ class AgentLoopRunner:
                 spawned_nodes.append((node, t))
 
         if not spawned_nodes:
+            if blocked_by_reserve:
+                return {
+                    "ok": False, "error": "review_slots_reserved",
+                    "detail": (
+                        f"已达非复核子代理额度：max_agents={self.cfg.max_agents}，其中 {reserve} 个槽位预留给复核/验证角色"
+                        f"（verifier / record_verifier / reproducer）。请先调用 spawn_reviewers 清理复核义务，"
+                        "待复核完成释放槽位后再发放新的猎查/侦察子代理。"
+                    ),
+                    "reserved_for_review": reserve,
+                    "open_review_obligations": obligations_brief(all_facts, self.cfg.require_record_review),
+                }
             return {"ok": False, "error": "max_agents_reached", "detail": f"已达到子代理总数上限 max_agents={self.cfg.max_agents}（requested {len(clean_tasks)}）。"}
 
         results: list[dict | None] = [None] * len(spawned_nodes)

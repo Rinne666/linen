@@ -54,17 +54,38 @@ def _estimate_tokens(messages: list[dict]) -> int:
     return max(1, chars // 4)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse every 3xx instead of following it.
+
+    Python's default urllib opener follows redirects and re-sends request headers
+    (including Authorization / x-api-key) to the new location, which turns a
+    redirecting or compromised gateway into a credential exfiltration path.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def _http_json(url: str, headers: dict, body: dict, timeout: float) -> dict:
     req = urllib.request.Request(
         url, data=json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json", **headers}, method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=max(1.0, timeout)) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=max(1.0, timeout)) as resp:
             raw = resp.read().decode("utf-8")
             return json.loads(raw)
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:500]
+        if 300 <= exc.code < 400:
+            # Never follow redirects with credentials attached.
+            raise BackendError(
+                f"HTTP {exc.code} redirect rejected (redirects are not followed; credentials are never forwarded)",
+                kind="redirect", status=exc.code,
+            ) from exc
         kind = "rate_limited" if exc.code == 429 else ("auth" if exc.code in (401, 403) else ("server" if exc.code >= 500 else "client"))
         raise BackendError(f"HTTP {exc.code}: {detail}", kind=kind, status=exc.code) from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -135,7 +156,7 @@ class OpenAIBackend:
                 }
             except BackendError as exc:
                 last_err = exc
-                if exc.kind in ("auth", "client", "decode") or attempt >= self.max_retries:
+                if exc.kind in ("auth", "client", "decode", "redirect") or attempt >= self.max_retries:
                     raise
             except Exception as exc:
                 last_err = exc
@@ -221,7 +242,7 @@ class AnthropicBackend:
                     "finish_reason": data.get("stop_reason") or "end_turn",
                 }
             except BackendError as exc:
-                if exc.kind in ("auth", "client", "decode") or attempt >= self.max_retries:
+                if exc.kind in ("auth", "client", "decode", "redirect") or attempt >= self.max_retries:
                     raise
             rem_after = call_deadline - time.monotonic()
             if rem_after <= 0.6:

@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS runs (
     updated_at REAL NOT NULL,
     finished_at REAL,
     config_json TEXT NOT NULL,
-    report_json TEXT
+    report_json TEXT,
+    harness_json TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -117,6 +118,10 @@ class GraphStore:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA)
+            # Forward-only additive migration for ledgers created before harness fingerprints.
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+            if "harness_json" not in cols:
+                self._conn.execute("ALTER TABLE runs ADD COLUMN harness_json TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -179,19 +184,22 @@ class GraphStore:
     def create_run(
         self, run_id: str, goal: str, target_dir: str, snapshot_dir: str, source_digest: str,
         manifest: dict, backend: str, model: str, config: dict, lead_agent_id: str,
+        harness: dict | None = None,
     ) -> dict:
         now = _now()
+        harness = dict(harness or {})
 
         def work():
             self._conn.execute(
-                "INSERT INTO runs(run_id,goal,target_dir,snapshot_dir,source_digest,manifest_json,backend,model,status,created_at,updated_at,config_json) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs(run_id,goal,target_dir,snapshot_dir,source_digest,manifest_json,backend,model,status,created_at,updated_at,config_json,harness_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_id, goal, target_dir, snapshot_dir, source_digest,
                  json.dumps(manifest, ensure_ascii=False), backend, model, "running", now, now,
-                 json.dumps(config, ensure_ascii=False)),
+                 json.dumps(config, ensure_ascii=False), json.dumps(harness, ensure_ascii=False, sort_keys=True)),
             )
             self._emit(run_id, "run.created", {
-                "run_id": run_id, "goal": goal, "backend": backend, "model": model, "source_digest": source_digest,
+                "run_id": run_id, "goal": goal, "backend": backend, "model": model,
+                "source_digest": source_digest, "harness": harness,
             })
             node = {
                 "id": lead_agent_id, "kind": "agent", "label": "Lead · 主控循环",
@@ -217,6 +225,8 @@ class GraphStore:
             d["config"] = json.loads(d.pop("config_json"))
             d["report"] = json.loads(d["report_json"]) if d["report_json"] else None
             del d["report_json"]
+            raw_h = d.pop("harness_json", None)
+            d["harness"] = json.loads(raw_h) if raw_h else {}
             return d
 
     def list_runs(self, limit: int = 50) -> list[dict]:

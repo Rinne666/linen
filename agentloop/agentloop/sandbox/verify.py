@@ -3,8 +3,11 @@
 A candidate only earns ``runtime_validated=True`` when ALL code-enforced gates hold:
 1. Container attestation verified before start, cleanup ok, no timeout/OOM, output not truncated.
 2. Vulnerable snapshot satisfies expected exit code and stdout marker.
-3. In-container execution trace proves EVERY candidate citation range had lines executed
-   on the target snapshot (a script that merely prints a marker fails here).
+3. In-container execution trace proves EVERY Python (.py) candidate citation range had
+   lines executed on the target snapshot (a script that merely prints a marker fails here).
+   Non-.py citations (README / contract docs) are still verbatim-verified when the fact was
+   recorded and must exist inside the snapshot, but they do not participate in line tracing
+   and never block a valid Python target. At least one .py citation is required.
 4. A non-empty ``fixed_files`` negative-control overlay (AST-parseable .py files in the
    snapshot, content changed) runs the EXACT same PoC bundle:
    - vulnerable behavior is NOT reproduced;
@@ -173,15 +176,22 @@ def _materialize_fixed_snapshot(snapshot_dir: Path, fixed_root: Path, fixed_file
     return changes
 
 
-def _citations_for_trace(candidate: dict, snapshot_dir: Path) -> list[dict]:
+def _partition_citations(candidate: dict, snapshot_dir: Path) -> tuple[list[dict], list[dict]]:
+    """Split candidate citations into Python code citations (trace targets) and doc citations.
+
+    At least one .py citation is required: the differential gate proves the PoC actually
+    executed the cited code. Non-.py citations (README, contracts, config docs) are still
+    validated for path safety / snapshot existence / line sanity, but line tracing only
+    applies to Python files, so they neither participate in trace matching nor block a
+    valid Python target.
+    """
     raw = candidate.get("citations") or []
     if not isinstance(raw, list) or not raw:
         raise VerificationInputError("候选缺少引用区间，无法校验 PoC 是否真正执行到引用代码")
-    out = []
+    code_out: list[dict] = []
+    doc_out: list[dict] = []
     for c in raw[:8]:
         rel = str((c or {}).get("file") or "")
-        if not rel.lower().endswith(".py"):
-            raise VerificationInputError(f"引用文件 {rel!r} 不是 Python 文件；v1 trace 差分仅支持 Python 目标")
         try:
             rel_n = validate_relative_path(rel)
         except BundleError as exc:
@@ -192,8 +202,16 @@ def _citations_for_trace(candidate: dict, snapshot_dir: Path) -> list[dict]:
         ls, le = int(c.get("line_start") or 0), int(c.get("line_end") or 0)
         if ls < 1 or le < ls:
             raise VerificationInputError(f"引用行号区间非法: {rel_n}:{ls}-{le}")
-        out.append({"file": rel_n, "line_start": ls, "line_end": le})
-    return out
+        entry = {"file": rel_n, "line_start": ls, "line_end": le}
+        if rel_n.lower().endswith(".py"):
+            code_out.append(entry)
+        else:
+            doc_out.append(entry)
+    if not code_out:
+        raise VerificationInputError(
+            "候选没有任何 Python (.py) 代码引用，无法对引用区间做执行 trace；v1 trace 差分仅支持 Python 代码目标"
+        )
+    return code_out, doc_out
 
 
 def _wrap_command(command: Any, policy: SandboxPolicy, bundle_paths: set[str], snapshot_dir: Path) -> tuple[list[str], list[str]]:
@@ -278,7 +296,7 @@ def run_differential_verification(
     snap = Path(snapshot_dir).resolve()
     if not snap.is_dir():
         raise VerificationInputError(f"冻结快照目录不存在: {snap}")
-    citations = _citations_for_trace(candidate, snap)
+    citations, doc_citations = _partition_citations(candidate, snap)
     fixed_validated = _validate_fixed_files(snap, fixed_files)
     if isinstance(expected_exit_code, bool) or not isinstance(expected_exit_code, int) or not (0 <= expected_exit_code <= 255):
         raise VerificationInputError("expected_exit_code 必须是 0..255 的整数")
@@ -310,6 +328,8 @@ def run_differential_verification(
         "expected_exit_code": expected_exit_code,
         "expected_stdout_contains": expected_stdout_contains,
         "fixed_files": fixed_validated,  # exact patch content persisted
+        "trace_citations": citations,  # .py citation ranges the trace must hit
+        "doc_citations": doc_citations,  # non-.py citations: verified verbatim, not traced
         "policy": policy.to_dict(),
     }
     job_sha = store.put_json(job_payload)
@@ -467,6 +487,8 @@ def run_differential_verification(
             "expected_stdout_contains": expected_stdout_contains,
             "require_marker": True,
         },
+        "trace_citations": citations,
+        "doc_citations": doc_citations,
         "test_bundle": bundle_manifest_rows,
         "test_bundle_sha256": digest_json(bundle_manifest_rows) if bundle_manifest_rows else None,
         "fixed_patch_files": fixed_changes,

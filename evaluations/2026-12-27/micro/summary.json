@@ -1,0 +1,153 @@
+{
+  "schema_version": "agentloop-eval-v1",
+  "generated_at": "2026-12-27T23:30:00+0800",
+  "suite": "agentloop/benchmarks/micro.json",
+  "model": "kimi/k3.2-flash",
+  "entries": [
+    {
+      "label": "file-boundaries",
+      "run_id": "run_232049_8f391b",
+      "target": "examples/benchmark-file-boundaries/target",
+      "truth": "examples/benchmark-file-boundaries/evaluator/truth.json",
+      "error": null,
+      "status": "completed_with_residuals",
+      "stop_reason": "lead_declared_residual_risk",
+      "summary": {
+        "positives_total": 1,
+        "negatives_total": 1,
+        "tp_cases": 1,
+        "fn_cases": 0,
+        "fp_cases": 0,
+        "tn_cases": 1,
+        "recall": 1.0,
+        "negative_fp_rate": 0.0,
+        "recall_cases": [
+          "file_001"
+        ],
+        "fn_case_ids": [],
+        "fp_case_ids": [],
+        "tn_case_ids": [
+          "file_002"
+        ],
+        "confirmed_total": 1,
+        "confirmed_true_positives": 1,
+        "confirmed_false_positives": 0,
+        "confirmed_out_of_scope": 0,
+        "candidate_precision": 1.0,
+        "duplicate_candidates": 1,
+        "duplicate_groups": [
+          {
+            "label": "file_001",
+            "candidates": [
+              {
+                "fact_id": "f_d0d283e2f9a0adc3",
+                "bucket": "confirmed",
+                "title": "document 处理路径未校验根目录边界，导致目录遍历与符号链接任意文件读取"
+              },
+              {
+                "fact_id": "f_bab6aacfc88d2500",
+                "bucket": "unverified_candidates",
+                "title": "document 接口未约束文档键导致目录穿越与符号链接越界读取"
+              }
+            ]
+          }
+        ],
+        "runtime_validated_count": 0,
+        "buckets": {
+          "confirmed": 1,
+          "needs_validation": 0,
+          "unverified_candidates": 1,
+          "rejected": 0
+        },
+        "status": "completed_with_residuals",
+        "stop_reason": "lead_declared_residual_risk",
+        "tokens": {
+          "prompt": 218302,
+          "completion": 20638,
+          "total": 238940
+        },
+        "wall_time_seconds": 107.49,
+        "agents_total": 8,
+        "coverage": {
+          "code_files_total": 3,
+          "code_files_read": 3,
+          "unread_code_files": [],
+          "coverage_pct": 100.0
+        }
+      },
+      "eval_path": "evaluations/2026-12-27/micro/file-boundaries/eval.json"
+    },
+    {
+      "label": "capabilities",
+      "run_id": "run_232239_e5b20a",
+      "target": "examples/benchmark-capabilities/target",
+      "truth": "examples/benchmark-capabilities/evaluator/truth.json",
+      "error": null,
+      "status": "completed",
+      "stop_reason": null,
+      "summary": {
+        "positives_total": 4,
+        "negatives_total": 4,
+        "tp_cases": 4,
+        "fn_cases": 0,
+        "fp_cases": 0,
+        "tn_cases": 4,
+        "recall": 1.0,
+        "negative_fp_rate": 0.0,
+        "recall_cases": [
+          "case_001",
+          "case_003",
+          "case_005",
+          "case_007"
+        ],
+        "fn_case_ids": [],
+        "fp_case_ids": [],
+        "tn_case_ids": [
+          "case_002",
+          "case_004",
+          "case_006",
+          "case_008"
+        ],
+        "confirmed_total": 4,
+        "confirmed_true_positives": 4,
+        "confirmed_false_positives": 0,
+        "confirmed_out_of_scope": 0,
+        "candidate_precision": 1.0,
+        "duplicate_candidates": 0,
+        "duplicate_groups": [],
+        "runtime_validated_count": 0,
+        "buckets": {
+          "confirmed": 4,
+          "needs_validation": 0,
+          "unverified_candidates": 0,
+          "rejected": 0
+        },
+        "status": "completed",
+        "stop_reason": null,
+        "tokens": {
+          "prompt": 519147,
+          "completion": 81446,
+          "total": 600593
+        },
+        "wall_time_seconds": 313.55,
+        "agents_total": 16,
+        "coverage": {
+          "code_files_total": 4,
+          "code_files_read": 4,
+          "unread_code_files": [],
+          "coverage_pct": 100.0
+        }
+      },
+      "eval_path": "evaluations/2026-12-27/micro/capabilities/eval.json"
+    }
+  ],
+  "totals": {
+    "tp_cases": 5,
+    "positives_total": 5,
+    "fp_cases": 0,
+    "negatives_total": 5,
+    "duplicate_candidates": 1,
+    "tokens_total": 839533,
+    "errors": 0
+  }
+}
