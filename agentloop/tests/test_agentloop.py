@@ -358,7 +358,7 @@ class ServerApiTests(TempCase):
             with urllib.request.urlopen(base + "/", timeout=5) as r:
                 html = r.read().decode("utf-8")
             self.assertIn("Graph Agent", html)
-            self.assertIn("spawn_subagent", Path(__import__("agentloop").__file__).parent.joinpath("runtime.py").read_text())
+            self.assertIn("spawn_subagent", Path(__import__("agentloop").__file__).parent.joinpath("harness", "loop.py").read_text())
 
             res = post_json("/api/runs", {"backend": "scripted", "scripted_step_delay_ms": 45})
             run_id = res["run_id"]
