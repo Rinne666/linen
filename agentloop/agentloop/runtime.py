@@ -20,7 +20,7 @@ import time
 
 from .backends import BackendError, build_backend
 from .capabilities import apply_tool_overrides, load_tool_overrides
-from .context import estimate_tokens, trim_messages_for_budget
+from .context import build_context_pack, estimate_tokens, trim_messages_for_budget
 from .gates import (
     candidate_review_pair, evaluate_candidate, obligations_brief, review_obligations,
 )
@@ -78,20 +78,28 @@ def _fn(name: str, description: str, props: dict, required: list[str]) -> dict:
 
 def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, allow_nested: bool) -> list[dict]:
     schemas = [
-        _fn("list_files", "List files in the frozen snapshot matching a glob pattern.", {"pattern": {"type": "string"}}, []),
-        _fn("query_subgraph", "Traverse the semantic evidence graph around root_fact_ids (or latest facts of fact_type). Follows derived_from/supports/refutes/traces_to/covers/assesses/references edges with bounded depth and node count; returns candidate derived statuses and compact edges.", {
+        _fn("list_files", "List files in the frozen snapshot matching a glob pattern. Supports cursor pagination via next_cursor.", {"pattern": {"type": "string"}, "cursor": {"type": "integer", "description": "Offset for pagination (from previous next_cursor)."}}, []),
+        _fn("query_subgraph", "Traverse the semantic evidence graph around root_fact_ids (or latest facts of fact_type). Follows derived_from/supports/refutes/traces_to/covers/assesses/references edges with bounded depth and node count; returns candidate derived statuses and compact edges (detail omitted by default; set include_detail=true or call get_fact for full text).", {
             "root_fact_ids": {"type": "array", "maxItems": 20, "items": {"type": "string"}},
             "fact_type": {"type": "string", "enum": ["observation", "candidate", "verdict", "coverage", "coverage_unit", "runtime_verification"]},
             "depth": {"type": "integer", "minimum": 1, "maximum": 3},
             "max_nodes": {"type": "integer", "minimum": 1, "maximum": 80},
+            "include_detail": {"type": "boolean", "description": "Include full fact detail/citations for each node (default false; costs more tokens)."},
             "edge_types": {"type": "array", "maxItems": 8, "items": {"type": "string", "enum": ["derived_from", "supports", "refutes", "traces_to", "covers", "assesses", "references"]}},
         }, []),
         _fn("read_code_slice", "Read a line range from a snapshot file (returns at most 100 lines per call; max 4 slice calls per turn). Returns exact line numbers and verbatim code. Use grep_source to locate lines first, then read narrow 20-60 line windows.", {
             "file": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"},
         }, ["file"]),
-        _fn("grep_source", "Regex search across frozen snapshot files. Returns file, line and code preview.", {
-            "pattern": {"type": "string"}, "file_glob": {"type": "string"}, "max_results": {"type": "integer"},
+        _fn("grep_source", "Regex search across frozen snapshot files. Returns file, line and code preview. Supports cursor pagination via next_cursor.", {
+            "pattern": {"type": "string"}, "file_glob": {"type": "string"},
+            "max_results": {"type": "integer", "description": "Page size (default 30, max 200)."},
+            "cursor": {"type": "integer", "description": "Offset for pagination (from previous next_cursor)."},
         }, ["pattern"]),
+        _fn("read_artifact", "Read a slice of a full artifact (content-addressed by sha256) spilled by tool-output truncation. Use the sha256 from the capture notice; paginate with offset/limit.", {
+            "sha256": {"type": "string"},
+            "offset": {"type": "integer", "minimum": 0},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 8000},
+        }, ["sha256"]),
         _fn("query_graph", "Query shared graph facts. Candidate facts include derived status (unverified/pending_record/confirmed/rejected/needs_validation).", {
             "fact_type": {"type": "string", "enum": ["observation", "candidate", "verdict", "coverage", "note", "coverage_unit", "runtime_verification"]},
             "only_unverified": {"type": "boolean", "description": "Only candidates still awaiting candidate_review gate."},
@@ -261,6 +269,12 @@ class RunConfig:
     context_keep_recent_tool_turns: int = 3
     max_concurrent_api_calls: int = 6  # OR5: global in-flight model-call backpressure
     review_candidates_per_task: int = 1
+    # Review-slot quotas: at most N reviewer agents per (candidate, gate); reviewers must
+    # leave `reproducer_reserve_agents` slots free so a dynamic reproducer can still spawn.
+    max_review_attempts_per_gate: int = 2
+    reproducer_reserve_agents: int = 1
+    # MA2: 0 means use per-role defaults from context.CONTEXT_PACK_BUDGET_BY_ROLE.
+    context_pack_token_budget: int = 0
     max_runtime_verifications: int = 6
     sandbox_timeout_seconds: int = 45
     sandbox_image: str = "python:3.12-slim-bookworm"
@@ -337,6 +351,8 @@ class AgentLoopRunner:
         # content-addressed spill storage for capture-once truncation.
         self._tool_nonce = make_nonce()
         self._artifact_store = ArtifactStore(self.run_dir / "artifacts")
+        self._read_slices_lock = threading.Lock()
+        self._read_slices: dict[str, set[tuple]] = {}
 
     def _remaining_run_time(self) -> float:
         return self._run_deadline - time.monotonic()
@@ -448,18 +464,39 @@ class AgentLoopRunner:
         sys_prompt += "\n" + nonce_instruction(self._tool_nonce)
 
         ctx_nodes = []
+        all_facts_for_ctx = self._all_facts()
+        latest_verdict_by_target: dict[str, dict] = {}
+        for vf in sorted(all_facts_for_ctx, key=lambda n: (n.get("seq") or 0, n.get("id") or "")):
+            if vf.get("fact_type") == "verdict":
+                tid = (vf.get("meta") or {}).get("target_fact_id")
+                if tid:
+                    latest_verdict_by_target[str(tid)] = vf
         for fid in (context_fact_ids or [])[:8]:
             n = self.store.get_node(self.run_id, fid)
             if n and n["kind"] == "fact":
+                v = latest_verdict_by_target.get(n["id"]) if n["fact_type"] == "candidate" else None
                 ctx_nodes.append({
-                    "fact_id": n["id"], "fact_type": n["fact_type"], "title": n["title"],
+                    "id": n["id"], "fact_type": n["fact_type"], "title": n["title"],
                     "detail": n["detail"], "citations": n["citations"], "meta": n["meta"],
+                    "verdict_summary": (
+                        f"{((v.get('meta') or {}).get('gate') or 'candidate_review')}:{((v.get('meta') or {}).get('decision') or '')}"
+                        if v else ""
+                    ),
                 })
+        pack_budget = int(self.cfg.context_pack_token_budget or 0) or None
+        ctx_pack, ctx_pack_stats = build_context_pack(ctx_nodes, role=role, token_budget=pack_budget)
+        if ctx_pack:
+            self.store.record_agent_telemetry(
+                self.run_id, agent_id,
+                context_pack_items=ctx_pack_stats["items_out"],
+                context_pack_tokens=ctx_pack_stats["tokens"],
+                context_pack_truncated=1 if (ctx_pack_stats["claim_truncated"] or ctx_pack_stats["citation_code_stripped"] or ctx_pack_stats["dropped_items"]) else 0,
+            )
         user_prompt = f"MISSION:\n{mission}\n"
         if is_root and self.backend_name != "scripted":
             user_prompt += LEAD_PLAYBOOK
-        if ctx_nodes:
-            user_prompt += "\n父代理交接给你的上下文事实（独立核验，不要盲信结论）：\nCONTEXT_FACTS_JSON:\n" + json.dumps(ctx_nodes, ensure_ascii=False) + "\n"
+        if ctx_pack:
+            user_prompt += "\n父代理交接给你的上下文事实（独立核验，不要盲信结论；结构化 ContextPack，file/line 定位始终保留）：\nCONTEXT_FACTS_JSON:\n" + json.dumps(ctx_pack, ensure_ascii=False, separators=(",", ":")) + "\n"
         can_prompt_spawn = depth < self.cfg.max_depth and self.cfg.max_depth >= 1 and (is_root or (self.cfg.allow_nested_spawn and role == "hunter"))
         if can_prompt_spawn:
             user_prompt += f"\n你当前委派深度 depth={depth}，最大深度 {self.cfg.max_depth}；" + ("可通过 spawn_subagent 并行发放子 agent 分工。" if is_root else "仅在跨文件追符号或极独立子域确有必要时可少量发放 trace/hunter，否则请直接亲手完成。") + "\n"
@@ -510,6 +547,14 @@ class AgentLoopRunner:
                 )
                 self.store.record_step(self.run_id, agent_id, step_no, "context_compacted",
                                        text=json.dumps(ctx_stats, ensure_ascii=False))
+                # CC6 compression telemetry
+                self.store.record_agent_telemetry(
+                    self.run_id, agent_id,
+                    context_budget_hits=1,
+                    archived_tool_results=int(ctx_stats.get("archived_tool_results") or 0),
+                    compactions=1,
+                )
+            prompt_est = estimate_tokens(messages) + estimate_tokens([{"role": "system", "content": json.dumps(tools, ensure_ascii=False, default=str)}])
 
             call_timeout = min(self.cfg.per_api_call_timeout, remaining)
             try:
@@ -534,6 +579,11 @@ class AgentLoopRunner:
             self.tokens.add(usage)
             calls = reply.get("tool_calls") or []
             self.store.update_agent_progress(self.run_id, agent_id, usage=usage, step_delta=1, tool_delta=len(calls))
+            self.store.record_agent_telemetry(
+                self.run_id, agent_id, model_calls=1,
+                context_tokens_peak=prompt_est,
+                cached_prompt_tokens=int(usage.get("cached") or 0),
+            )
 
             asst_msg: dict = {
                 "role": "assistant",
@@ -543,7 +593,7 @@ class AgentLoopRunner:
                 asst_msg["tool_calls"] = [
                     {
                         "id": c["id"], "type": "function",
-                        "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)},
+                        "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False, separators=(",", ":"))},
                     }
                     for c in calls
                 ]
@@ -602,7 +652,7 @@ class AgentLoopRunner:
                 wire_result = {k: v for k, v in raw_results[-1].items() if not k.startswith("_")}
                 if is_root and name in ("query_graph", "query_subgraph", "get_fact", "spawn_subagent", "spawn_subagents", "spawn_reviewers", "coverage_status"):
                     wire_result.setdefault("open_review_obligations", obligations_brief(self._all_facts(), self.cfg.require_record_review))
-                wire_json = json.dumps(wire_result, ensure_ascii=False, default=str)
+                wire_json = json.dumps(wire_result, ensure_ascii=False, default=str, separators=(",", ":"))
                 step_results.append({"name": name, "content": wire_json})
                 # Model-facing tool output goes through capture-once (single
                 # truncation point + artifact spill) and the nonce-tagged
@@ -689,7 +739,17 @@ class AgentLoopRunner:
         try:
             if name == "list_files":
                 files = self.source.list_files(str(args.get("pattern") or "*"))
-                return {"ok": True, "count": len(files), "files": files[:400]}
+                try:
+                    offset = max(0, int(args.get("cursor") or 0))
+                except (TypeError, ValueError):
+                    offset = 0
+                page = files[offset: offset + 400]
+                out = {"ok": True, "count": len(files), "returned": len(page), "files": page}
+                if offset + len(page) < len(files):
+                    out["next_cursor"] = offset + len(page)
+                return out
+            if name == "read_artifact":
+                return self._tool_read_artifact(args)
             if name == "read_code_slice":
                 is_live_llm = self.backend_name != "scripted"
                 max_lines = max(10, int(self.cfg.max_slice_lines or 100)) if is_live_llm else 200
@@ -705,15 +765,36 @@ class AgentLoopRunner:
                 res = self.source.read_slice(args.get("file", ""), args.get("start_line", 1), args.get("end_line"), max_lines=max_lines)
                 if res.get("ok"):
                     self.store.record_file_access(self.run_id, agent_id, [res["file"]], "read")
+                    # CC5: mark repeats for the same agent without breaking verbatim citation needs.
+                    rkey = (res["file"], res["start_line"], res["end_line"])
+                    with self._read_slices_lock:
+                        seen = self._read_slices.setdefault(agent_id, set())
+                        if rkey in seen:
+                            res["already_read_by_you"] = True
+                            res["note"] = "该区间你此前已读过；可直接复用先前返回的 lines 作为逐字引用，无需再读。"
+                        else:
+                            seen.add(rkey)
                 return res
             if name == "grep_source":
                 try:
-                    max_hits = max(1, min(200, int(args.get("max_results") or 30)))
+                    page_size = max(1, min(200, int(args.get("max_results") or 30)))
                 except (TypeError, ValueError):
-                    max_hits = 30
-                res = self.source.grep(str(args.get("pattern") or ""), args.get("file_glob"), max_hits)
+                    page_size = 30
+                try:
+                    offset = max(0, int(args.get("cursor") or 0))
+                except (TypeError, ValueError):
+                    offset = 0
+                res = self.source.grep(str(args.get("pattern") or ""), args.get("file_glob"), offset + page_size + 1)
                 if res.get("ok"):
-                    hit_files = sorted({h["file"] for h in res.get("hits") or []})
+                    all_hits = res.get("hits") or []
+                    page = all_hits[offset: offset + page_size]
+                    has_more = len(all_hits) > offset + page_size
+                    res["hits"] = page
+                    res["returned"] = len(page)
+                    res["truncated"] = bool(res.get("truncated") or has_more)
+                    if has_more:
+                        res["next_cursor"] = offset + page_size
+                    hit_files = sorted({h["file"] for h in page})
                     self.store.record_file_access(self.run_id, agent_id, hit_files, "grep")
                 return res
             if name == "coverage_status":
@@ -817,8 +898,42 @@ class AgentLoopRunner:
             max_nodes=_int_arg("max_nodes", 40),
             require_record_review=self.cfg.require_record_review,
         )
+        if args.get("include_detail"):
+            for node in out.get("nodes") or []:
+                full = self.store.get_node(self.run_id, node["fact_id"])
+                if full is not None:
+                    node["detail"] = str(full.get("detail") or "")[:1200]
+                    node["citations"] = full.get("citations") or []
         if not out["seed_ids"] and not out["missing_fact_ids"]:
             out["hint"] = "提供 root_fact_ids（已知 fact_id 列表）或 fact_type 作为子图起点。"
+        return out
+
+    def _tool_read_artifact(self, args: dict) -> dict:
+        sha = str(args.get("sha256") or "").strip()
+        try:
+            offset = max(0, int(args.get("offset") or 0))
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            limit = max(1, min(8000, int(args.get("limit") or 4000)))
+        except (TypeError, ValueError):
+            limit = 4000
+        try:
+            data = self._artifact_store.get_bytes(sha)
+        except Exception as exc:
+            return {
+                "ok": False, "error": "artifact_unavailable", "detail": str(exc)[:300], "retryable": False,
+                "hint": "sha256 必须是 64 位小写十六进制且存在于本 run 的 artifacts/；从 capture 提示中的 how_to_fetch 复制。",
+            }
+        text = data.decode("utf-8", errors="replace")
+        chunk = text[offset: offset + limit]
+        out = {
+            "ok": True, "sha256": sha, "total_chars": len(text), "bytes": len(data),
+            "offset": offset, "returned_chars": len(chunk), "text": chunk,
+            "truncated": offset + len(chunk) < len(text),
+        }
+        if out["truncated"]:
+            out["next_offset"] = offset + len(chunk)
         return out
 
     def _tool_get_fact(self, fact_id: str) -> dict:
@@ -1020,7 +1135,29 @@ class AgentLoopRunner:
 
         per_task = _clamped_int(args.get("candidates_per_task"), self.cfg.review_candidates_per_task, 1, 2)
         max_tasks = _clamped_int(args.get("max_tasks"), 6, 1, max(1, int(self.cfg.max_spawn_tasks_per_call)))
-        selected = pool[: max_tasks * per_task]
+        reviewer_role = "verifier" if active_gate == "candidate_review" else "record_verifier"
+        max_attempts = max(1, int(getattr(self.cfg, "max_review_attempts_per_gate", 2) or 2))
+        attempts: dict[str, int] = {}
+        for a in self.store.list_nodes(self.run_id, "agent"):
+            if a.get("role") != reviewer_role:
+                continue
+            for cid in a.get("context_fact_ids") or []:
+                attempts[str(cid)] = attempts.get(str(cid), 0) + 1
+        dispatchable = [g for g in pool if attempts.get(g["candidate_fact_id"], 0) < max_attempts]
+        exhausted = [g["candidate_fact_id"] for g in pool if attempts.get(g["candidate_fact_id"], 0) >= max_attempts]
+        if not dispatchable:
+            return {
+                "ok": True, "spawned": 0, "gate": active_gate,
+                "message": (
+                    f"{active_gate} 的待复核候选都已有 {max_attempts} 次独立复核仍无定论（attempts_exhausted）；"
+                    "不再自动追加复核员以免耗尽 agent 槽位。请由 Lead 依据已有 verdict 决定："
+                    "保持未决并在 finish(residual_risk=true) 中披露，或改派新的定向 hunter 补充证据后再复核。"
+                ),
+                "exhausted_candidates": exhausted[:20],
+                "open_review_obligations": obligations_brief(all_facts, self.cfg.require_record_review),
+            }
+        skipped_by_attempts = [g["candidate_fact_id"] for g in pool if attempts.get(g["candidate_fact_id"], 0) >= max_attempts]
+        selected = dispatchable[: max_tasks * per_task]
         chunks = [selected[i : i + per_task] for i in range(0, len(selected), per_task)]
 
         tasks = []
@@ -1048,7 +1185,9 @@ class AgentLoopRunner:
             fresh = self._all_facts()
             res["gate"] = active_gate
             res["requested_candidates"] = len(selected)
-            res["unassigned_in_this_call"] = max(0, len(pool) - len(selected))
+            res["unassigned_in_this_call"] = max(0, len(dispatchable) - len(selected))
+            if skipped_by_attempts:
+                res["skipped_attempts_exhausted"] = skipped_by_attempts[:20]
             res["open_review_obligations"] = obligations_brief(fresh, self.cfg.require_record_review)
         return res
 
@@ -1186,6 +1325,22 @@ class AgentLoopRunner:
         configured = max(0, configured)
         return min(configured, max(0, int(self.cfg.max_agents)) // 4)
 
+    def _effective_reproducer_reserve(self) -> int:
+        """Slots reviewers must leave free so a reproducer can still be spawned.
+
+        A fraction of the review reserve (at least 1 when the reserve is >= 2), so
+        small max_agents configs keep allowing a verifier in the last slot.
+        """
+        reserve = self._effective_review_reserve()
+        try:
+            configured = int(self.cfg.reproducer_reserve_agents)
+        except (TypeError, ValueError):
+            configured = 0
+        configured = max(0, configured)
+        if reserve < 2:
+            return 0
+        return min(configured, max(1, reserve // 2))
+
     @staticmethod
     def _task_sig(role: str, mission: str, context_fact_ids: list | None) -> tuple:
         norm_mission = " ".join(str(mission or "").split()).lower()
@@ -1310,26 +1465,45 @@ class AgentLoopRunner:
             # fallthrough path below includes deduped entries in final results
             pass
 
-        review_roles = ("verifier", "record_verifier", "reproducer")
+        reviewer_only_roles = ("verifier", "record_verifier")
         with self._spawn_lock:
             existing_agents = self.store.count_agents(self.run_id)
             remaining = max(0, self.cfg.max_agents - existing_agents)
             reserve = self._effective_review_reserve() if remaining > 0 else 0
+            repro_reserve = self._effective_reproducer_reserve() if remaining > 0 else 0
             other_budget = max(0, remaining - reserve)
-            # Review roles can use any free slot; non-review roles may only use slots
-            # left after keeping `reserve` free for review.
+            # Non-review roles may only use slots left after keeping `reserve` free for
+            # review; verifier/record_verifier must leave `repro_reserve` free for a
+            # reproducer; reproducer can use any remaining slot.
             allowed = []
             other_used = 0
+            reviewer_used = 0
+            repro_used = 0
+            blocked_reason = None
             for t in clean_tasks:
                 if len(allowed) >= remaining:
                     break
-                if t["role"] in review_roles:
+                if t["role"] == "reproducer":
                     allowed.append(t)
+                    repro_used += 1
+                elif t["role"] in reviewer_only_roles:
+                    free_after = remaining - len(allowed)
+                    still_need_repro = max(0, repro_reserve - repro_used)
+                    if free_after > still_need_repro:
+                        allowed.append(t)
+                        reviewer_used += 1
+                    else:
+                        blocked_reason = "reproducer_slots_reserved"
                 elif other_used < other_budget:
                     allowed.append(t)
                     other_used += 1
+                else:
+                    blocked_reason = "review_slots_reserved"
             overflow = len(clean_tasks) - len(allowed)
-            blocked_by_reserve = overflow > 0 and other_used >= other_budget and remaining > other_budget
+            blocked_by_reserve = (
+                overflow > 0 and blocked_reason == "review_slots_reserved"
+                and other_used >= other_budget and remaining > other_budget
+            )
             spawned_nodes = []
             for t in allowed:
                 aid = new_id("ag")
@@ -1349,6 +1523,17 @@ class AgentLoopRunner:
                         "待复核完成释放槽位后再发放新的猎查/侦察子代理。"
                     ),
                     "reserved_for_review": reserve,
+                    "reserved_for_reproducer": repro_reserve,
+                    "open_review_obligations": obligations_brief(all_facts, self.cfg.require_record_review),
+                }
+            if blocked_reason == "reproducer_slots_reserved":
+                return {
+                    "ok": False, "error": "reproducer_slots_reserved",
+                    "detail": (
+                        f"复核员槽位受限：max_agents={self.cfg.max_agents}，其中必须保留 {repro_reserve} 个槽位给 "
+                        "role='reproducer' 做运行时差分验证。请先用已释放/剩余槽位发放 reproducer，或增大 max_agents。"
+                    ),
+                    "reserved_for_reproducer": repro_reserve,
                     "open_review_obligations": obligations_brief(all_facts, self.cfg.require_record_review),
                 }
             return {"ok": False, "error": "max_agents_reached", "detail": f"已达到子代理总数上限 max_agents={self.cfg.max_agents}（requested {len(clean_tasks)}）。"}

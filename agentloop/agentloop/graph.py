@@ -276,7 +276,7 @@ class GraphStore:
                 "id": lead_agent_id, "kind": "agent", "label": "Lead · 主控循环",
                 "role": "lead", "mission": goal, "parent_id": None, "depth": 0,
                 "state": "running", "steps_used": 0, "tool_calls": 0,
-                "tokens": {"prompt": 0, "completion": 0, "total": 0},
+                "tokens": {"prompt": 0, "completion": 0, "total": 0, "cached": 0},
                 "summary": "", "error": None, "files_read": [], "rejections": 0,
                 "started_at": now, "finished_at": None,
             }
@@ -355,7 +355,8 @@ class GraphStore:
                 "id": agent_id, "kind": "agent", "label": f"{role} · {agent_id[-4:]}",
                 "role": role, "mission": mission, "parent_id": parent_id, "depth": depth,
                 "state": "running", "steps_used": 0, "tool_calls": 0,
-                "tokens": {"prompt": 0, "completion": 0, "total": 0},
+                "tokens": {"prompt": 0, "completion": 0, "total": 0, "cached": 0},
+                "context_fact_ids": [str(x) for x in (context_fact_ids or [])],
                 "summary": "", "error": None, "files_read": [], "rejections": 0,
                 "started_at": now, "finished_at": None,
             }
@@ -403,13 +404,35 @@ class GraphStore:
             if files_read:
                 d["files_read"] = sorted(set(d.get("files_read") or []) | set(files_read))[:500]
             if usage:
-                t = d.setdefault("tokens", {"prompt": 0, "completion": 0, "total": 0})
-                for k in ("prompt", "completion", "total"):
+                t = d.setdefault("tokens", {"prompt": 0, "completion": 0, "total": 0, "cached": 0})
+                for k in ("prompt", "completion", "total", "cached"):
                     t[k] = int(t.get(k, 0)) + int(usage.get(k, 0) or 0)
             seq = self._emit(run_id, "agent.progress", {
                 "agent_id": agent_id, "steps_used": d["steps_used"], "tokens": d["tokens"],
                 "tool_calls": d["tool_calls"], "files_read_count": len(d.get("files_read") or []),
             })
+            self._update_node(run_id, d, seq)
+            return d
+        return self._tx(work)
+
+    def record_agent_telemetry(self, run_id: str, agent_id: str, **deltas) -> dict | None:
+        """Accumulate compression/context telemetry counters on the agent node.
+
+        Numeric values are summed; ``*_peak`` keys use max (per-agent peaks).
+        """
+        def work():
+            d = self._get_agent_data(run_id, agent_id)
+            if d is None:
+                return None
+            tel = d.setdefault("telemetry", {})
+            for key, value in deltas.items():
+                if value is None:
+                    continue
+                if key.endswith("_peak"):
+                    tel[key] = max(int(tel.get(key, 0) or 0), int(value))
+                else:
+                    tel[key] = int(tel.get(key, 0) or 0) + int(value)
+            seq = self._emit(run_id, "agent.telemetry", {"agent_id": agent_id, **{k: tel.get(k) for k in deltas}})
             self._update_node(run_id, d, seq)
             return d
         return self._tx(work)

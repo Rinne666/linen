@@ -97,18 +97,42 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
     unread_code = sorted(set(code_files) - read_files)
     coverage_pct = round(100.0 * len(read_code) / len(code_files), 2) if code_files else 100.0
 
-    tokens = {"prompt": 0, "completion": 0, "total": 0}
+    tokens = {"prompt": 0, "completion": 0, "total": 0, "cached": 0}
     by_role: dict[str, int] = {}
     by_state: dict[str, int] = {}
     max_depth = 0
+    peak_by_role: dict[str, int] = {}
+    archived_tool_results = 0
+    compactions = 0
+    budget_hits = 0
+    model_calls = 0
+    pack_truncated = 0
     for a in agents:
         t = a.get("tokens") or {}
         for k in tokens:
             tokens[k] += int(t.get(k) or 0)
-        by_role[a.get("role", "unknown")] = by_role.get(a.get("role", "unknown"), 0) + 1
+        role = a.get("role", "unknown")
+        by_role[role] = by_role.get(role, 0) + 1
         st = a.get("state", "unknown")
         by_state[st] = by_state.get(st, 0) + 1
         max_depth = max(max_depth, int(a.get("depth") or 0))
+        tel = a.get("telemetry") or {}
+        peak_by_role[role] = max(peak_by_role.get(role, 0), int(tel.get("context_tokens_peak") or 0))
+        archived_tool_results += int(tel.get("archived_tool_results") or 0)
+        compactions += int(tel.get("compactions") or 0)
+        budget_hits += int(tel.get("context_budget_hits") or 0)
+        model_calls += int(tel.get("model_calls") or 0)
+        pack_truncated += int(tel.get("context_pack_truncated") or 0)
+    prompt_total = int(tokens.get("prompt") or 0)
+    cached_total = int(tokens.get("cached") or 0)
+    context_metrics = {
+        "context_tokens_peak_by_role": peak_by_role,
+        "archived_tool_results": archived_tool_results,
+        "compactions": compactions,
+        "context_budget_hits": budget_hits,
+        "context_budget_hit_rate": round(budget_hits / model_calls, 4) if model_calls else 0.0,
+        "context_pack_truncated": pack_truncated,
+    }
 
     now = time.time()
     created_at = float(run.get("created_at") or now)
@@ -118,7 +142,11 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
     metrics = {
         "agents_total": len(agents), "agents_by_role": by_role, "agents_by_state": by_state,
         "facts_total": len(facts), "max_depth": max_depth,
-        "tokens": tokens, "citation_rejections": rejections,
+        "tokens": tokens,
+        "prompt_cache_hit_tokens": cached_total,
+        "prompt_cache_hit_rate": round(cached_total / prompt_total, 4) if prompt_total else 0.0,
+        "context": context_metrics,
+        "citation_rejections": rejections,
         "wall_time_seconds": round(max(0.0, finished_at - created_at), 2),
         "candidate_counts": {k: len(v) for k, v in buckets.items()},
         "runtime_verifications": {

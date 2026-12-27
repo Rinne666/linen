@@ -147,3 +147,139 @@ def trim_messages_for_budget(
 
     stats["tokens_after"] = estimate_tokens(out)
     return out, stats
+
+
+# ---------------------------------------------------------------------------
+# MA2: structured ContextPack for spawn handoffs (fixed schema, bounded size)
+# ---------------------------------------------------------------------------
+
+CONTEXT_PACK_BUDGET_BY_ROLE = {
+    "lead": 4000,
+    "recon": 1600,
+    "hunter": 2200,
+    "trace": 2000,
+    "verifier": 3600,
+    "record_verifier": 3600,
+    "critic": 1500,
+    "reproducer": 3200,
+}
+DEFAULT_CONTEXT_PACK_TOKENS = 3000
+_MIN_CLAIM_CHARS = 120
+_MIN_TITLE_CHARS = 40
+
+
+def _pack_item(n: dict) -> dict:
+    meta = n.get("meta") or {}
+    cites = []
+    for c in (n.get("citations") or [])[:8]:
+        if not isinstance(c, dict):
+            continue
+        cites.append({
+            "file": c.get("file"),
+            "line_start": c.get("line_start"),
+            "line_end": c.get("line_end"),
+            "code": c.get("code") or "",
+        })
+    return {
+        "fact_id": n.get("id") or n.get("fact_id"),
+        "type": n.get("fact_type"),
+        "title": str(n.get("title") or ""),
+        "claim": str(n.get("detail") or ""),
+        "severity": meta.get("severity"),
+        "cwe": meta.get("cwe"),
+        "verdict_summary": str(n.get("verdict_summary") or _verdict_summary(n) or ""),
+        "citations": cites,
+        "open_question": str(meta.get("open_question") or ""),
+    }
+
+
+def _verdict_summary(n: dict) -> str:
+    if n.get("fact_type") == "verdict":
+        meta = n.get("meta") or {}
+        return f"{meta.get('gate', 'candidate_review')}:{meta.get('decision', '')}"
+    return ""
+
+
+def pack_tokens(pack: list[dict]) -> int:
+    return estimate_tokens([{"role": "user", "content": json.dumps(pack, ensure_ascii=False, separators=(",", ":"))}])
+
+
+def build_context_pack(
+    nodes: list[dict], *, role: str = "hunter", token_budget: int | None = None,
+) -> tuple[list[dict], dict]:
+    """Build a fixed-schema, token-bounded context pack for a spawn handoff.
+
+    Truncation order is strict: ``claim`` (detail) -> citation ``code`` bodies ->
+    extra items. ``file`` + ``line_start`` + ``line_end`` locators are NEVER
+    dropped or altered, and ``fact_id`` always survives. Returns (pack, stats).
+    """
+    budget = int(token_budget or CONTEXT_PACK_BUDGET_BY_ROLE.get(role, DEFAULT_CONTEXT_PACK_TOKENS))
+    budget = max(300, budget)
+    pack = [_pack_item(n) for n in nodes if isinstance(n, dict)]
+    stats = {
+        "budget": budget, "items_in": len(pack), "items_out": len(pack),
+        "claim_truncated": 0, "citation_code_stripped": 0, "dropped_items": 0,
+        "tokens": 0, "role": role,
+    }
+    if not pack:
+        stats["tokens"] = 0
+        return pack, stats
+
+    # Phase 1: shrink the longest claims first (strictly decreasing each pass).
+    for _ in range(64):
+        if pack_tokens(pack) <= budget:
+            break
+        candidates = [it for it in pack if len(it["claim"]) > _MIN_CLAIM_CHARS + 1]
+        if not candidates:
+            break
+        longest = max(candidates, key=lambda it: len(it["claim"]))
+        cur_len = len(longest["claim"])
+        overflow_chars = max(0, pack_tokens(pack) - budget) * 4
+        keep = max(_MIN_CLAIM_CHARS, cur_len - max(80, overflow_chars))
+        keep = min(keep, max(_MIN_CLAIM_CHARS, cur_len - 2))
+        longest["claim"] = longest["claim"][:keep].rstrip() + "…"
+        stats["claim_truncated"] += 1
+
+    # Phase 2: strip citation code bodies (locators stay intact).
+    if pack_tokens(pack) > budget:
+        items_sorted = sorted(
+            (it for it in pack for c in it["citations"] if c.get("code")),
+            key=lambda it: -max((len(c.get("code") or "") for c in it["citations"]), default=0),
+        )
+        for it in items_sorted:
+            if pack_tokens(pack) <= budget:
+                break
+            for c in it["citations"]:
+                if c.get("code"):
+                    c["code"] = ""
+                    c["code_omitted"] = True
+                    stats["citation_code_stripped"] += 1
+                    if pack_tokens(pack) <= budget:
+                        break
+
+    # Phase 3: shorten titles/claims of remaining items.
+    if pack_tokens(pack) > budget:
+        for it in pack:
+            if pack_tokens(pack) <= budget:
+                break
+            it["title"] = it["title"][:_MIN_TITLE_CHARS]
+            it["claim"] = it["claim"][:60]
+            it["verdict_summary"] = it["verdict_summary"][:80]
+            it["open_question"] = it["open_question"][:80]
+            if pack_tokens(pack) > budget:
+                for c in it["citations"]:
+                    c.pop("code", None)
+                    c["code_omitted"] = True
+
+    # Phase 4: drop trailing whole items (keep at least one), but report dropped ids.
+    dropped_ids: list[str] = []
+    while len(pack) > 1 and pack_tokens(pack) > budget:
+        dropped = pack.pop()
+        dropped_ids.append(str(dropped.get("fact_id")))
+        stats["dropped_items"] += 1
+    stats["items_out"] = len(pack)
+    stats["tokens"] = pack_tokens(pack)
+    stats["within_budget"] = stats["tokens"] <= budget
+    if dropped_ids:
+        stats["dropped_fact_ids"] = dropped_ids
+    return pack, stats

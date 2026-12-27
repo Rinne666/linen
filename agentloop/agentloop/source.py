@@ -48,6 +48,14 @@ class FrozenSource:
         self.snapshot_dir = Path(snapshot_dir).resolve()
         self.manifest = manifest
         self.source_digest = source_digest
+        # MA4 read cache. Integrity is still verified against the manifest on every
+        # file read (sha256), so a tampered snapshot is still rejected; only line
+        # splitting and slice/grep serialization are memoized (bounded LRU-ish dicts).
+        self._lines_cache: dict[tuple[str, str], list[str]] = {}
+        self._slice_cache: dict[tuple, dict] = {}
+        self._grep_cache: dict[tuple, dict] = {}
+        self._cache_max = 128
+        self.cache_stats = {"slice_hits": 0, "grep_hits": 0, "line_hits": 0}
 
     @classmethod
     def build(cls, target_dir: str | Path, dest_dir: str | Path) -> "FrozenSource":
@@ -119,9 +127,19 @@ class FrozenSource:
             data = p.read_bytes()
         except OSError as exc:
             raise SourceAccessError(f"cannot read snapshot file {rel}: {exc}") from exc
-        if _sha256(data) != self.manifest[rel]["sha256"]:
+        sha = self.manifest[rel]["sha256"]
+        if _sha256(data) != sha:
             raise SourceAccessError(f"snapshot integrity check failed for {rel}")
-        return data.decode("utf-8", errors="replace").splitlines()
+        key = (rel, sha)
+        cached = self._lines_cache.get(key)
+        if cached is not None:
+            self.cache_stats["line_hits"] += 1
+            return cached
+        lines = data.decode("utf-8", errors="replace").splitlines()
+        if len(self._lines_cache) >= self._cache_max:
+            self._lines_cache.pop(next(iter(self._lines_cache)))
+        self._lines_cache[key] = lines
+        return lines
 
     def list_files(self, pattern: str = "*") -> list[str]:
         pat = (pattern or "*").strip()
@@ -134,6 +152,18 @@ class FrozenSource:
         self, file_path: str, start_line: int = 1, end_line: int | None = None, max_lines: int = 200,
     ) -> dict:
         rel = self._safe_rel(file_path)
+        sha = self.manifest[rel]["sha256"]
+        # Normalize the cache key from raw args before reading; the verified read
+        # below still happens on a miss and still raises if the file was tampered.
+        try:
+            s_key = max(1, int(start_line))
+        except (TypeError, ValueError):
+            s_key = 1
+        try:
+            e_key = None if end_line is None else min(int(self.manifest[rel]["lines"]), int(end_line))
+        except (TypeError, ValueError):
+            e_key = None
+        ckey = (rel, sha, s_key, e_key, int(max_lines))
         lines = self._read_lines_verified(rel)
         total = len(lines)
         try:
@@ -156,29 +186,58 @@ class FrozenSource:
         truncated = (e - s + 1) > max_lines
         if truncated:
             e = s + max_lines - 1
+        cached = self._slice_cache.get(ckey)
+        if cached is not None and cached.get("start_line") == s and cached.get("end_line") == e \
+                and cached.get("truncated") == truncated:
+            self.cache_stats["slice_hits"] += 1
+            out = dict(cached)
+            out["lines"] = [dict(r) for r in cached["lines"]]
+            out["cached"] = True
+            return out
         rows = [{"no": i, "code": lines[i - 1]} for i in range(s, e + 1)]
-        return {
+        out = {
             "ok": True, "file": rel, "start_line": s, "end_line": e,
             "total_lines": total, "truncated": truncated, "lines": rows,
+            "sha256": sha,
         }
+        if len(self._slice_cache) >= self._cache_max:
+            self._slice_cache.pop(next(iter(self._slice_cache)))
+        self._slice_cache[ckey] = {**out, "lines": [dict(r) for r in rows]}
+        return out
 
     def grep(self, pattern: str, file_glob: str | None = None, max_results: int = 30) -> dict:
         if not pattern:
             return {"ok": False, "error": "empty pattern"}
+        gkey = (pattern, file_glob or "*", int(max_results))
+        cached = self._grep_cache.get(gkey)
+        if cached is not None:
+            self.cache_stats["grep_hits"] += 1
+            out = dict(cached)
+            out["hits"] = [dict(h) for h in cached["hits"]]
+            out["cached"] = True
+            return out
         try:
             rx = re.compile(pattern)
         except re.error as exc:
             return {"ok": False, "error": f"invalid regex: {exc}"}
         files = self.list_files(file_glob or "*")
         hits: list[dict] = []
+        truncated = False
         for rel in files:
             lines = self._read_lines_verified(rel)
             for idx, line in enumerate(lines, 1):
                 if rx.search(line):
                     hits.append({"file": rel, "line": idx, "code": line.strip()[:240]})
                     if len(hits) >= max_results:
-                        return {"ok": True, "pattern": pattern, "hits": hits, "truncated": True}
-        return {"ok": True, "pattern": pattern, "hits": hits, "truncated": False}
+                        truncated = True
+                        break
+            if truncated:
+                break
+        out = {"ok": True, "pattern": pattern, "hits": hits, "truncated": truncated}
+        if len(self._grep_cache) >= self._cache_max:
+            self._grep_cache.pop(next(iter(self._grep_cache)))
+        self._grep_cache[gkey] = {**out, "hits": [dict(h) for h in hits]}
+        return out
 
     def verify_citations(self, citations: list[dict] | None) -> list[dict]:
         if not isinstance(citations, list) or not citations:

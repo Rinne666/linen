@@ -135,7 +135,7 @@ def capture_once(
     stored = artifact_store.put_bytes(data) if artifact_store is not None else digest
     notice = (
         f"\n[agentloop capture: truncated to {max_chars} of {total} chars; "
-        f"full output sha256={stored}]"
+        f"full output sha256={stored}; how_to_fetch=read_artifact(sha256={stored},offset=...,limit=...)]"
     )
     return CaptureResult(
         text=text[:max_chars] + notice,

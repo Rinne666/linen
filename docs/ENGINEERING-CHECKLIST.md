@@ -1,12 +1,14 @@
 # ENGINEERING-CHECKLIST.md — agentloop 工程化深度优化清单
 
-基线：`main` @ `7b63ce1`（2026-12-27，P0 修复见后续提交）。12,142 行 Python + JS；115 个离线 unittest（112 过 + 3 Docker skip）；`make test-docker` 3/3；真实模型微基准 `5/5` 正例、`0/5` 负例误报（见 `docs/BENCHMARK-RESULTS.md`）。
+基线：`main` @ `7b63ce1`（2026-12-27，P0 修复见后续提交）。12,142 行 Python + JS；125 个离线 unittest（122 过 + 3 Docker skip）；`make test-docker` 3/3；真实模型微基准 `5/5` 正例、`0/5` 负例误报（见 `docs/BENCHMARK-RESULTS.md`）。
 
 优先级图例：**P0** = 正确性/安全事故或阻塞核心能力，先修；**P1** = 高杠杆，直接决定长程效果与成本；**P2** = 规模化/高级能力。
 
 > **2026-12-27 晚真实复跑验证**：`evaluations/2026-12-27/post-p1b/` 的 `capabilities` 复跑首次出现真实模型 `runtime_validated=true`（SEC1 生效，`trace_citations=[api.py:7-9]` + `doc_citations=[README.md:7-9]`），`status=completed`、TP 4/4、FP 0/4（评测器对照引用误报已修）、duplicate 1（MA1 阈值已再收紧）。细节与三轮对照见 `docs/BENCHMARK-RESULTS.md`。
 >
 > **P1 首批落地状态（已实现 + 测试）**：CC1 确定性上下文预算裁剪（`context.py`，默认 80k token；归档旧 tool 结果至 artifact/截断旧 assistant/整组丢弃，保留最近轮与 system+mission，`context_compacted` 事件）；MA1 候选指纹去重（引用行覆盖率 ≥0.75 + CWE 兼容，归并返回既有 fact_id + `candidate.deduplicated`）；LP2 重复工具调用护栏（同签名第三个回合拒绝 + `retryable=false`）；OR3 相同任务派发去重；OR5 `max_concurrent_api_calls` 全局信号量；LP4 工具错误统一 `retryable`/`hint`。P1 其余项（CC2/CC3/CC4、MA2/MA3/MA4、OR2/OR4、LP1/LP3/LP6-8、LH1-6、HR1-3/HR7-9、MM1-4、BM3-8、SEC5-10）待后续批次。
+>
+> **P1 第二批落地状态（已实现 + 测试，`tests/test_context_collab_p1.py`）**：CC3 前缀缓存友好与 cached-token 入账（OpenAI `prompt_tokens_details.cached_tokens` / Anthropic `cache_read_input_tokens` → 节点 tokens.cached → report `prompt_cache_hit_tokens`/`prompt_cache_hit_rate`；system+mission+tools 顺序跨步稳定单测）；CC4 工具输出瘦身（compact JSON、`query_subgraph` 默认省略 detail 可选 `include_detail`、`list_files`/`grep_source` cursor 分页、新增只读 `read_artifact` 二段取数、capture 提示附 `how_to_fetch`）；CC5/MA4 读缓存与重复读标记（`FrozenSource` 行/切片/grep 缓存 `cached=true`+sha，每 agent 重复读附 `already_read_by_you`，仍逐次核验快照 SHA，篡改仍拒绝）；CC6 压缩遥测（`metrics.context`: `context_tokens_peak_by_role`/`archived_tool_results`/`compactions`/`context_budget_hit_rate`）；MA2 结构化 ContextPack（`context.build_context_pack`，固定 schema、按角色 token 预算、截断序 claim→citation code→条目，file/line 定位永不丢）；复核配额（`max_review_attempts_per_gate` 每候选每门最多 N 次复核尝试 + `reproducer_reserve_agents` 复核员必须给 reproducer 留槽，修复 `max_agents` 被复核角色吃光导致 reproducer 未派发的问题）。实测（scripted 全流程 50 条唯一 tool 消息）：compact JSON 使工具输出字节 29,306→27,113（−7.5%）；远程缓存命中需真实 provider 返回 cached_tokens 才会计入。P1 其余项（CC2 属 P2、MA3/MA5/MA6、OR2/OR4/OR6/OR7、LP1/LP3/LP6-9、LH1-6、HR1-5/HR7-9、MM1-6、BM3-9、SEC5-11）待后续批次。
 >
 > **P0 落地状态（已实现 + 测试）**：SEC1（`verify.py` 引用分 `.py`/文档两类，≥1 条 `.py`，trace 只追 `.py` 区间）、SEC2（`backends.py` 禁重定向 + 301..399→`redirect` 不重试，双后端回归测）、OR1（`review_reserve_agents` 复核保留槽 + `review_slots_reserved`）、LP5（`budget_exhausted`/`incomplete` 语义，token/step 触顶不再冒充 completed）、BM1/BM2（`evaluation.py` + `score`/`benchmark` CLI + `make bench` + truth `line_ranges` + `evaluations/2026-12-27/micro/` + 两份基准 README）、SEC4（Host 白名单 `AGENTLOOP_ALLOWED_HOSTS`、413 请求体上限、CSP/nosniff/frame-ancestors 等安全头、`boot.js` 去内联脚本）、HR6（run 账本+报告记录 `harness_version`/`prompt_sha`/`tool_schema_sha`/`config_sha`/`tool_overrides_sha`，旧账本自动加列）与 CI 文档一致性测试。
 
@@ -154,7 +156,7 @@
 
 **优化项**
 - **HR1（P1）分层拆包**：`agentloop/harness/`：`loop.py`（状态机+预算，见 LP1）、`context.py`（CC1/CC2 构建与裁剪）、`tools.py`（registry+校验）、`policies.py`（角色/预算/预留槽）、`telemetry.py`（metrics 聚合）。`runtime.py` 保留 `AgentLoopRunner` 门面并 re-export，对外 API 与测试不动（第一步纯搬迁，行数下降 ≥60%）。
-- **HR2（P1）Tool Registry**：`@tool(name, roles=(), read_only=False, security_critical=False, timeout_s=..., max_output=...)` 装饰器注册；schema 单一来源；`build_tool_schemas` 与 `capabilities.build_tool_catalog` 从 registry 生成（消除手工矩阵漂移）；`_exec_tool` 查表；参数自动按 schema 校验并序列化紧凑 JSON。验收：catalog 测试仍 14 工具 × 8 角色；新增工具只需一处注册。
+- **HR2（P1）Tool Registry**：`@tool(name, roles=(), read_only=False, security_critical=False, timeout_s=..., max_output=...)` 装饰器注册；schema 单一来源；`build_tool_schemas` 与 `capabilities.build_tool_catalog` 从 registry 生成（消除手工矩阵漂移）；`_exec_tool` 查表；参数自动按 schema 校验并序列化紧凑 JSON。验收：catalog 测试仍 15 工具 × 8 角色（含 CC4 新增 read_artifact）；新增工具只需一处注册。
 - **HR3（P1）Hooks 中间件**：`PreToolUse`（拒绝/要求审批：写 `approval` 事实；对应控制台人类审批页）、`PostToolUse`（统一 envelope+capture，CH1）、`OnFactAdded/OnVerdict`（审计/指标）、`OnAgentStart/End`；hook 只能拒绝或记录，**不能提权**（权限仍在 handler）。验收：单测 hook 拒绝时工具不执行且记事件。
 - **HR4（P1）Context builder 纯函数**：`build_agent_messages(agent, graph_view, memory_hits, budget) -> list[dict]` 无 IO；nonce 帧仅边界 wrap；system prompt 常量带 `PROMPT_VERSION`；单测覆盖各角色/截断。
 - **HR5（P2）Backend 适配层**：`Backend` 协议：`chat`, `usage` 归一化（含 cached tokens）, `capabilities`（context_window/parallel_tool_calls/prompt_cache）、streaming 可选；OpenAI/Anthropic 差异集中；同一 fixture 的 conformance 测试断言归一化一致；`_estimate_tokens` 上移为共享预算工具（供 CC1）。

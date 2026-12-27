@@ -148,10 +148,15 @@ class OpenAIBackend:
                 u = data.get("usage") or {}
                 p = int(u.get("prompt_tokens") or 0)
                 c = int(u.get("completion_tokens") or 0)
+                details = u.get("prompt_tokens_details") or {}
+                cached = int(details.get("cached_tokens") or u.get("cached_tokens") or 0)
                 return {
                     "content": msg.get("content") or "",
                     "tool_calls": calls,
-                    "usage": {"prompt": p, "completion": c, "total": int(u.get("total_tokens") or (p + c))},
+                    "usage": {
+                        "prompt": p, "completion": c, "cached": cached,
+                        "total": int(u.get("total_tokens") or (p + c)),
+                    },
                     "finish_reason": choice.get("finish_reason") or "stop",
                 }
             except BackendError as exc:
@@ -236,9 +241,10 @@ class AnthropicBackend:
                 u = data.get("usage") or {}
                 p = int(u.get("input_tokens") or 0)
                 c = int(u.get("output_tokens") or 0)
+                cached = int(u.get("cache_read_input_tokens") or 0)
                 return {
                     "content": "\n".join(t for t in texts if t), "tool_calls": calls,
-                    "usage": {"prompt": p, "completion": c, "total": p + c},
+                    "usage": {"prompt": p, "completion": c, "cached": cached, "total": p + c},
                     "finish_reason": data.get("stop_reason") or "end_turn",
                 }
             except BackendError as exc:
@@ -320,9 +326,21 @@ def _context_facts_from_prompt(prompt: str) -> list[dict]:
     decoder = json.JSONDecoder()
     try:
         val, _ = decoder.raw_decode(tail[start:])
-        return val if isinstance(val, list) else []
     except json.JSONDecodeError:
         return []
+    if not isinstance(val, list):
+        return []
+    # Normalize ContextPack schema ({"type": ...}) to the internal fact view.
+    out = []
+    for item in val:
+        if not isinstance(item, dict):
+            continue
+        if "fact_type" not in item and "type" in item:
+            item = {**item, "fact_type": item.get("type")}
+        if "id" not in item and "fact_id" in item:
+            item = {**item, "id": item.get("fact_id")}
+        out.append(item)
+    return out
 
 
 def _cite_from_lines(file: str, rows: list[dict], idx_start: int, span: int = 3) -> dict:
