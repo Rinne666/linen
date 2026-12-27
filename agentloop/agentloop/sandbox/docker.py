@@ -59,6 +59,7 @@ def build_docker_command(
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
         f"--runtime={policy.runtime}",
+        "--ipc=none",
         f"--pids-limit={policy.pids_limit}",
         f"--memory={policy.memory}",
         f"--cpus={policy.cpus}",
@@ -192,7 +193,7 @@ def verify_attestation(
     add("publish_all_ports_false", hc.get("PublishAllPorts") in (None, False), False,
         hc.get("PublishAllPorts"))
     add("pid_mode_private", not hc.get("PidMode"), "", hc.get("PidMode"))
-    add("ipc_mode_private", hc.get("IpcMode") in ("", "private", None), "private", hc.get("IpcMode"))
+    add("ipc_mode_private", hc.get("IpcMode") in ("", "private", "none", None), "private/none", hc.get("IpcMode"))
     add("uts_mode_private", not hc.get("UTSMode"), "", hc.get("UTSMode"))
     add("userns_mode_safe", hc.get("UsernsMode") in ("", None), "", hc.get("UsernsMode"))
     restart = hc.get("RestartPolicy") if isinstance(hc.get("RestartPolicy"), dict) else {}

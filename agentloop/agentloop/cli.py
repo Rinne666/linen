@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--runs-root", default=None)
     p_serve.add_argument("--target", default=None)
     p_serve.add_argument("--auth", action="store_true", help="enable single-admin login (also AGENTLOOP_AUTH=1)")
+    p_serve.add_argument("--allow-insecure-bind", action="store_true", help="explicitly allow binding non-loopback without auth (dangerous)")
 
     p_run = sub.add_parser("run", help="Run one audit in the foreground and print the report")
     p_run.add_argument("--target", default=str(Path(__file__).resolve().parent.parent / "examples" / "sample_target"))
@@ -168,10 +169,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "serve":
         from .server import create_server
-        httpd = create_server(
-            args.host, args.port, runs_root=args.runs_root, default_target=args.target,
-            auth_enabled=True if getattr(args, "auth", False) else None,
-        )
+        try:
+            httpd = create_server(
+                args.host, args.port, runs_root=args.runs_root, default_target=args.target,
+                auth_enabled=True if getattr(args, "auth", False) else None,
+                allow_insecure_bind=bool(getattr(args, "allow_insecure_bind", False)),
+            )
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         print(f"agentloop serving on http://{args.host}:{args.port}/ (runs: {args.runs_root or here / '.runs'})", flush=True)
         try:
             httpd.serve_forever(poll_interval=0.2)

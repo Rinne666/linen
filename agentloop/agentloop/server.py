@@ -363,6 +363,8 @@ def make_handler(
     auth_mgr = auth or AuthManager(manager.runs_root, enabled=False)
     cap_store = cap_store or CapabilityStore(manager.runs_root)
     skill_store = skill_store or SkillStore(Path(__file__).resolve().parent.parent / "skills")
+    write_rate_lock = threading.Lock()
+    write_rate_hits: dict[str, list[float]] = {}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -430,6 +432,8 @@ def make_handler(
             base = f"{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" if not token else (
                 f"{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={int(max_age)}"
             )
+            if str(os.environ.get("AGENTLOOP_COOKIE_SECURE", "")).strip().lower() in ("1", "true", "yes", "on"):
+                base += "; Secure"
             return base
 
         def _serve_html(self, fp: Path) -> None:
@@ -485,6 +489,24 @@ def make_handler(
             if length > 0 and "application/json" not in (self.headers.get("Content-Type") or "").lower():
                 self._json(415, {"detail": "Content-Type must be application/json"})
                 return False
+            # SEC8: per-IP write rate limit (login keeps its dedicated persistent limiter).
+            parsed_path = urllib.parse.urlparse(self.path).path
+            if parsed_path != "/api/auth/login":
+                try:
+                    limit = int(os.environ.get("AGENTLOOP_WRITE_RATE_PER_MIN", "120"))
+                except ValueError:
+                    limit = 120
+                if limit > 0:
+                    ip = (self.client_address[0] if self.client_address else "") or "unknown"
+                    now = time.time()
+                    with write_rate_lock:
+                        hits = [t for t in write_rate_hits.get(ip, []) if now - t < 60.0]
+                        if len(hits) >= limit:
+                            write_rate_hits[ip] = hits
+                            self._json(429, {"detail": "write rate limit exceeded"}, headers={"Retry-After": "60"})
+                            return False
+                        hits.append(now)
+                        write_rate_hits[ip] = hits
             return True
 
         def do_GET(self):
@@ -527,6 +549,12 @@ def make_handler(
                 return
             if path == "/api/auth/status":
                 self._json(200, {"auth": auth_mgr.status(self._claims())})
+                return
+            if path == "/api/auth/sessions":
+                if auth_mgr.enabled and self._claims() is None:
+                    self._json(401, {"detail": "authentication required"})
+                    return
+                self._json(200, {"sessions": auth_mgr.list_sessions() if auth_mgr.enabled else []})
                 return
             if path == "/api/agents":
                 from .runtime import ROLE_DESCRIPTIONS, SPAWNABLE_ROLES, SYSTEM_BASE
@@ -747,6 +775,10 @@ def make_handler(
                     if path == "/api/auth/logout":
                         auth_mgr.logout(self._session_token())
                         self._json(200, {"ok": True}, headers={"Set-Cookie": self._cookie_header(None)})
+                        return
+                    if path == "/api/auth/revoke-all":
+                        auth_mgr.revoke_all()
+                        self._json(200, {"ok": True, "revoked_all": True}, headers={"Set-Cookie": self._cookie_header(None)})
                         return
                     if path == "/api/auth/change-password":
                         body = self._read_json()
@@ -995,12 +1027,19 @@ def create_server(
     runs_root: str | Path | None = None, default_target: str | Path | None = None,
     auth_enabled: bool | None = None, skills_root: str | Path | None = None,
     allowed_hosts: tuple[str, ...] | list[str] | None = None,
+    allow_insecure_bind: bool = False,
 ) -> ThreadingHTTPServer:
     here = Path(__file__).resolve().parent.parent
     target = default_target or str(here / "examples" / "sample_target")
     root = runs_root or str(here / ".runs")
     if auth_enabled is None:
         auth_enabled = str(os.environ.get("AGENTLOOP_AUTH", "")).strip().lower() in ("1", "true", "yes", "on")
+    _env_insecure = str(os.environ.get("AGENTLOOP_ALLOW_INSECURE_BIND", "")).strip().lower() in ("1", "true", "yes", "on")
+    if host not in ("127.0.0.1", "localhost", "::1") and not auth_enabled and not allow_insecure_bind and not _env_insecure:
+        raise ValueError(
+            f"refusing to bind non-loopback host {host!r} without auth; enable auth (--auth / AGENTLOOP_AUTH=1) "
+            "or explicitly pass --allow-insecure-bind"
+        )
     manager = RunManager(root, target)
     auth = AuthManager(root, enabled=bool(auth_enabled))
     cap_store = CapabilityStore(root)

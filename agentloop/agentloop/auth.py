@@ -121,6 +121,8 @@ class AuthManager:
         with self._db() as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS revoked (jti TEXT PRIMARY KEY, exp INTEGER NOT NULL, revoked_at INTEGER NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS login_failures (id INTEGER PRIMARY KEY AUTOINCREMENT, ip TEXT NOT NULL, ts REAL NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS sessions (jti TEXT PRIMARY KEY, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER)")
         for path in (self.db_path, self.key_path, self.setup_token_path):
             try:
                 if path.exists():
@@ -200,6 +202,12 @@ class AuthManager:
             "pv": self.password_version, "jti": secrets.token_hex(12),
         }
         token = self._jwt(payload)
+        with self._db() as conn:
+            conn.execute(
+                "INSERT INTO sessions(jti, issued_at, expires_at, revoked_at) VALUES(?,?,?,NULL)"
+                " ON CONFLICT(jti) DO NOTHING",
+                (payload["jti"], now, payload["exp"]),
+            )
         return {"token": token, "token_type": "Bearer", "username": USERNAME, "expires_at": payload["exp"], "password_version": payload["pv"]}
 
     def verify_token(self, token: str | None) -> dict | None:
@@ -265,20 +273,57 @@ class AuthManager:
         return {"ok": True}
 
     def _check_rate(self, ip: str) -> None:
-        now = time.monotonic()
-        with self._lock:
-            fails = [t for t in self._fails.get(ip, []) if now - t < FAIL_WINDOW_SECONDS]
-            self._fails[ip] = fails
-            if len(fails) >= FAIL_LIMIT:
+        # SEC8: failures are persisted in auth.sqlite3 so a restart cannot reset the limiter.
+        now = time.time()
+        with self._db() as conn:
+            conn.execute("DELETE FROM login_failures WHERE ts < ?", (now - FAIL_WINDOW_SECONDS,))
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM login_failures WHERE ip=? AND ts >= ?",
+                (ip, now - FAIL_WINDOW_SECONDS),
+            ).fetchone()
+            if int(row["c"] if row else 0) >= FAIL_LIMIT:
                 raise AuthError(429, "too many failed attempts; try again later")
 
     def _record_fail(self, ip: str) -> None:
-        with self._lock:
-            self._fails.setdefault(ip, []).append(time.monotonic())
+        now = time.time()
+        with self._db() as conn:
+            conn.execute("INSERT INTO login_failures(ip, ts) VALUES(?,?)", (ip, now))
+            conn.execute("DELETE FROM login_failures WHERE ts < ?", (now - FAIL_WINDOW_SECONDS,))
 
     def _clear_fails(self, ip: str) -> None:
+        with self._db() as conn:
+            conn.execute("DELETE FROM login_failures WHERE ip=?", (ip,))
+
+    def list_sessions(self) -> list[dict]:
+        if not self.enabled:
+            return []
+        now = int(time.time())
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT jti, issued_at, expires_at FROM sessions"
+                " WHERE revoked_at IS NULL AND expires_at > ? ORDER BY issued_at DESC",
+                (now,),
+            ).fetchall()
+        return [{"jti": r["jti"], "issued_at": r["issued_at"], "expires_at": r["expires_at"]} for r in rows]
+
+    def revoke_all(self) -> dict:
+        """SEC8: revoke every active session (logout everywhere) and bump password_version."""
+        if not self.enabled:
+            raise AuthError(400, "auth is disabled")
+        now = int(time.time())
+        revoked_count = 0
         with self._lock:
-            self._fails.pop(ip, None)
+            with self._db() as conn:
+                rows = conn.execute(
+                    "SELECT jti, expires_at FROM sessions WHERE revoked_at IS NULL AND expires_at > ?", (now,)
+                ).fetchall()
+                for r in rows:
+                    conn.execute("INSERT INTO revoked(jti,exp,revoked_at) VALUES(?,?,?) ON CONFLICT(jti) DO NOTHING",
+                                 (r["jti"], int(r["expires_at"]), now))
+                revoked_count = len(rows)
+                conn.execute("UPDATE sessions SET revoked_at=? WHERE revoked_at IS NULL", (now,))
+            self._set_meta("password_version", str(self.password_version + 1))
+        return {"ok": True, "revoked": revoked_count}
 
     def login(self, password: str, ip: str = "", username: str = USERNAME) -> dict:
         if not self.enabled:
@@ -306,6 +351,7 @@ class AuthManager:
                 "INSERT INTO revoked(jti,exp,revoked_at) VALUES(?,?,?) ON CONFLICT(jti) DO NOTHING",
                 (payload["jti"], int(payload["exp"]), now),
             )
+            conn.execute("UPDATE sessions SET revoked_at=? WHERE jti=?", (now, payload["jti"]))
 
     def change_password(self, token: str | None, current_password: str, new_password: str, ip: str = "") -> dict:
         if not self.enabled:

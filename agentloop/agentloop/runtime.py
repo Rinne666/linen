@@ -210,10 +210,16 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
             "mission": task_schema["properties"]["mission"],
             "context_fact_ids": task_schema["properties"]["context_fact_ids"],
         }, ["role", "mission"]))
-        schemas.append(_fn("spawn_subagents", "Spawn a parallel batch of fresh subagent loops and return their reports in order.", {
+        schemas.append(_fn("spawn_subagents", "Spawn a parallel batch of fresh subagent loops. By default (sync=true) waits for all reports in order; with sync=false returns immediately with running handles and you collect results via wait_subagents (non-blocking dispatch).", {
             "tasks": {"type": "array", "items": task_schema, "minItems": 1, "maxItems": 8},
+            "sync": {"type": "boolean", "description": "true (default) wait for all results; false return immediately with {agent_id,state:'running'} handles and use wait_subagents."},
         }, ["tasks"]))
 
+    if is_root:
+        schemas.append(_fn("wait_subagents", "Wait for background subagents started with spawn_subagents(sync=false). Returns completed reports in requested order and pending agent_ids; safe to poll until pending is empty.", {
+            "agent_ids": {"type": "array", "items": {"type": "string"}, "description": "Handles to wait for; omit to wait for all background subagents."},
+            "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
+        }, []))
     if is_root and can_spawn:
         schemas.append(_fn("spawn_reviewers", "Graph-obligation review dispatch: code reads open review obligations from the graph, picks one gate per wave (candidate_review before record_review before tiebreak when gate='auto'), auto-attaches exact context_fact_ids, and dispatches small independent reviewer batches (default 1 candidate per reviewer, hard cap 2). tiebreak dispatches a fresh independent verifier that must not inherit prior verdict reasoning. Returns fresh open_review_obligations after the wave finishes. Call again until all counts reach zero.", {
             "gate": {"type": "string", "enum": ["auto", "candidate_review", "record_review", "tiebreak"]},
@@ -340,6 +346,7 @@ class RunConfig:
     convergence_stagnant_steps: int = 3
     require_convergence: bool = False
     max_runtime_verifications: int = 6
+    max_runtime_attempts_per_candidate: int = 2
     sandbox_timeout_seconds: int = 45
     sandbox_image: str = "python:3.12-slim-bookworm"
     sandbox_runtime: str = "runc"
@@ -423,6 +430,10 @@ class AgentLoopRunner:
         self._role_tokens_lock = threading.Lock()
         self._role_tokens: dict[str, int] = {}
         self._slice_turn_lock = threading.Lock()
+        self._bg_lock = threading.Lock()
+        self._bg_threads: dict[str, threading.Thread] = {}
+        self._bg_done: dict[str, threading.Event] = {}
+        self._bg_results: dict[str, dict] = {}
         self._memory_store: MemoryStore | None = None
         self._memory_lock = threading.Lock()
 
@@ -613,6 +624,7 @@ class AgentLoopRunner:
                 agent_id=self.lead_agent_id, role="lead", mission=self.goal,
                 depth=0, parent_id=None, context_fact_ids=[], is_root=True,
             )
+            self._drain_background()
             time.sleep(0.05)  # allow parallel child threads to finish teardown writes
 
             cancelled = self.cancel_event.is_set()
@@ -1215,6 +1227,12 @@ class AgentLoopRunner:
                 if row is None:
                     return {"ok": False, "error": "memory_not_found", "detail": mid, "retryable": False}
                 return {"ok": True, "memory_id": mid, "status": row.get("status")}
+            if name == "wait_subagents":
+                if not is_root or role != "lead":
+                    self._record_injection(agent_id, role, name, "role_forbidden", "non-lead wait_subagents attempt")
+                    return {"ok": False, "error": "role_forbidden", "retryable": False,
+                            "detail": "只有 Lead 可以调用 wait_subagents。", "hint": "子代理请直接完成自己的使命。"}
+                return self._wait_subagents(args)
             if name == "list_files":
                 files = self.source.list_files(str(args.get("pattern") or "*"))
                 try:
@@ -1819,6 +1837,19 @@ class AgentLoopRunner:
         except SandboxError as exc:
             return {"ok": False, "error": "sandbox_policy_invalid", "detail": str(exc)}
 
+        per_cand_cap = max(1, int(getattr(self.cfg, "max_runtime_attempts_per_candidate", 2) or 2))
+        prior_attempts = sum(
+            1 for f in facts
+            if f.get("fact_type") == "runtime_verification"
+            and (f.get("meta") or {}).get("target_fact_id") == cid
+        )
+        if prior_attempts >= per_cand_cap:
+            return {
+                "ok": False, "error": "runtime_attempts_exhausted",
+                "detail": f"候选 {cid} 已执行 {prior_attempts} 次运行时验证（上限 {per_cand_cap}）；不再重复占用心跳沙箱预算。",
+                "retryable": False,
+                "hint": "依据已有 runtime_verification 事实收口；不要重复 verify_runtime。",
+            }
         max_rt = max(0, int(self.cfg.max_runtime_verifications or 0))
         with self._runtime_lock:
             if self._runtime_reserved >= max_rt:
@@ -2162,35 +2193,49 @@ class AgentLoopRunner:
                 }
             return {"ok": False, "error": "max_agents_reached", "detail": f"已达到子代理总数上限 max_agents={self.cfg.max_agents}（requested {len(clean_tasks)}）。"}
 
+        async_mode = tool_name == "spawn_subagents" and args.get("sync") is False
+        if async_mode:
+            out_handles = []
+            for node, t in spawned_nodes:
+                aid = node["id"]
+                ev = threading.Event()
+                with self._bg_lock:
+                    self._bg_done[aid] = ev
+                def _worker(node=node, t=t, ev=ev):
+                    try:
+                        res = self._execute_spawned_node(node, t, parent_agent_id, depth)
+                        with self._bg_lock:
+                            self._bg_results[node["id"]] = res
+                    finally:
+                        ev.set()
+                th = threading.Thread(target=_worker, daemon=True, name=f"bg-{aid[-6:]}")
+                with self._bg_lock:
+                    self._bg_threads[aid] = th
+                th.start()
+                out_handles.append({
+                    "ok": True, "agent_id": aid, "role": t["role"], "state": "running",
+                    "summary": "", "fact_ids": [], "suggested_followups": [],
+                })
+            payload: dict = {"ok": True, "async": True, "spawned": len(spawned_nodes),
+                             "results": deduped_results + out_handles}
+            if dedupe_info:
+                payload["deduplicated"] = dedupe_info
+            if overflow:
+                payload["dropped_by_budget"] = overflow
+            if role_quota_blocked:
+                payload["dropped_by_role_quota"] = role_quota_blocked
+            if dropped_ctx:
+                payload["dropped_unknown_context_fact_ids"] = dropped_ctx[:10]
+            if invalid_tasks:
+                payload["dropped_invalid_tasks"] = len(invalid_tasks)
+                payload["invalid_task_details"] = invalid_tasks[:5]
+            payload["hint"] = "后台子代理已启动；稍后用 wait_subagents(agent_ids=[...], timeout_seconds=...) 收取结果。"
+            return payload
+
         results: list[dict | None] = [None] * len(spawned_nodes)
 
         def run_one(idx: int, node: dict, t: dict):
-            if self.cancel_event.is_set():
-                self.store.finish_agent(self.run_id, node["id"], "cancelled", summary="派发前已取消", error="cancelled")
-                results[idx] = {"ok": False, "agent_id": node["id"], "state": "cancelled", "summary": "已取消", "fact_ids": []}
-                return
-            try:
-                results[idx] = self._run_agent_loop(
-                    node["id"], t["role"], t["mission"], depth + 1,
-                    parent_agent_id, t["context_fact_ids"], is_root=False,
-                )
-                # Auto-record unforgeable per-agent coverage ledger from actual tool read logs.
-                if t["role"] == "hunter" and not self.cancel_event.is_set():
-                    read_files = self.store.agent_read_files(self.run_id, node["id"])
-                    produced_cands = [
-                        fid for fid in (results[idx] or {}).get("fact_ids") or []
-                        if (self.store.get_node(self.run_id, fid) or {}).get("fact_type") == "candidate"
-                    ]
-                    self.store.add_fact(
-                        self.run_id, node["id"], "coverage_unit",
-                        f"猎查覆盖账本 · 精读 {len(read_files)} 个文件",
-                        f"依据工具账本，该猎查实际调用 read_code_slice 精读了 {len(read_files)} 个文件，提交 {len(produced_cands)} 个候选。",
-                        [], {"coverage_id": node["id"], "reviewed_paths": read_files, "disposition": "covered" if read_files else "partial", "candidate_count": len(produced_cands)},
-                        links=[{"target_fact_id": fid, "relation": "covers"} for fid in produced_cands[:8]],
-                    )
-            except Exception as exc:
-                self.store.finish_agent(self.run_id, node["id"], "failed", error=f"{type(exc).__name__}: {exc}")
-                results[idx] = {"ok": False, "agent_id": node["id"], "state": "failed", "error": str(exc), "summary": "", "fact_ids": []}
+            results[idx] = self._execute_spawned_node(node, t, parent_agent_id, depth)
 
         workers = min(self.cfg.max_parallel_batch, len(spawned_nodes))
         if workers <= 1:
@@ -2202,18 +2247,13 @@ class AgentLoopRunner:
                 for f in futs:
                     f.result()
 
-        out = []
-        for (node, t), res in zip(spawned_nodes, results):
-            res = res or {"ok": False, "agent_id": node["id"], "state": "failed", "summary": "no result"}
-            out.append({
-                "ok": res.get("ok", False), "agent_id": node["id"], "role": t["role"],
-                "state": res.get("state"), "summary": res.get("summary", ""),
-                "fact_ids": res.get("fact_ids", []), "suggested_followups": res.get("suggested_followups", []),
-                **({"error": res["error"]} if res.get("error") else {}),
-            })
+        out = [results[i] or {
+            "ok": False, "agent_id": node["id"], "role": t["role"], "state": "failed",
+            "summary": "no result", "fact_ids": [], "suggested_followups": [],
+        } for i, (node, t) in enumerate(spawned_nodes)]
         out = deduped_results + out
 
-        payload: dict = {"ok": True, "results": out}
+        payload = {"ok": True, "results": out}
         if dedupe_info:
             payload["deduplicated"] = dedupe_info
             payload["spawned"] = len(spawned_nodes)
@@ -2237,3 +2277,88 @@ class AgentLoopRunner:
                 single["invalid_task_details"] = invalid_tasks[:5]
             return single
         return payload
+
+    def _execute_spawned_node(self, node: dict, t: dict, parent_agent_id: str, depth: int) -> dict:
+        aid = node["id"]
+        if self.cancel_event.is_set():
+            self.store.finish_agent(self.run_id, aid, "cancelled", summary="派发前已取消", error="cancelled")
+            return {"ok": False, "agent_id": aid, "role": t["role"], "state": "cancelled",
+                    "summary": "已取消", "fact_ids": [], "suggested_followups": []}
+        try:
+            res = self._run_agent_loop(
+                aid, t["role"], t["mission"], depth + 1, parent_agent_id, t["context_fact_ids"], is_root=False,
+            )
+            if t["role"] == "hunter" and not self.cancel_event.is_set():
+                read_files = self.store.agent_read_files(self.run_id, aid)
+                produced_cands = [
+                    fid for fid in (res or {}).get("fact_ids") or []
+                    if (self.store.get_node(self.run_id, fid) or {}).get("fact_type") == "candidate"
+                ]
+                self.store.add_fact(
+                    self.run_id, aid, "coverage_unit",
+                    f"猎查覆盖账本 · 精读 {len(read_files)} 个文件",
+                    f"依据工具账本，该猎查实际调用 read_code_slice 精读了 {len(read_files)} 个文件，提交 {len(produced_cands)} 个候选。",
+                    [], {"coverage_id": aid, "reviewed_paths": read_files,
+                         "disposition": "covered" if read_files else "partial",
+                         "candidate_count": len(produced_cands)},
+                    links=[{"target_fact_id": fid, "relation": "covers"} for fid in produced_cands[:8]],
+                )
+        except Exception as exc:
+            self.store.finish_agent(self.run_id, aid, "failed", error=f"{type(exc).__name__}: {exc}")
+            res = {"ok": False, "agent_id": aid, "state": "failed", "error": str(exc), "summary": "", "fact_ids": []}
+        res = res or {"ok": False, "agent_id": aid, "state": "failed", "summary": "no result", "fact_ids": []}
+        return {
+            "ok": res.get("ok", False), "agent_id": aid, "role": t["role"],
+            "state": res.get("state"), "summary": res.get("summary", ""),
+            "fact_ids": res.get("fact_ids", []), "suggested_followups": res.get("suggested_followups", []),
+            **({"error": res["error"]} if res.get("error") else {}),
+        }
+
+    def _wait_subagents(self, args: dict) -> dict:
+        raw_ids = args.get("agent_ids")
+        want = [str(x) for x in raw_ids] if isinstance(raw_ids, list) and raw_ids else None
+        try:
+            timeout = float(args.get("timeout_seconds") or 30)
+        except (TypeError, ValueError):
+            timeout = 30.0
+        timeout = max(1.0, min(120.0, timeout))
+        with self._bg_lock:
+            targets = {aid: ev for aid, ev in self._bg_done.items() if want is None or aid in want}
+            if want:
+                for aid in want:
+                    if aid not in targets and aid not in self._bg_results:
+                        pass
+        if not targets:
+            return {"ok": True, "results": [], "pending": [], "completed": 0,
+                    "message": "没有待等待的后台子代理（可能已收取完毕或未使用 sync=false 派发）。"}
+        deadline = time.monotonic() + timeout
+        for aid, ev in targets.items():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            ev.wait(remaining)
+        done_results: list[dict] = []
+        pending: list[str] = []
+        with self._bg_lock:
+            for aid in targets:
+                if self._bg_results.get(aid) is not None:
+                    done_results.append(self._bg_results.pop(aid))
+                    self._bg_done.pop(aid, None)
+                    self._bg_threads.pop(aid, None)
+                else:
+                    pending.append(aid)
+        return {"ok": True, "results": done_results, "pending": pending,
+                "completed": len(done_results)}
+
+    def _drain_background(self, timeout: float | None = None) -> None:
+        with self._bg_lock:
+            threads = list(self._bg_threads.values())
+        if not threads:
+            return
+        limit = max(0.0, self._remaining_run_time() if timeout is None else timeout)
+        deadline = time.monotonic() + min(limit, 60.0)
+        for th in threads:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            th.join(rem)
