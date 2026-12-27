@@ -1,0 +1,260 @@
+{
+  "expected": [
+    "ext_001",
+    "ext_003",
+    "ext_005",
+    "ext_007",
+    "ext_009",
+    "ext_011",
+    "ext_013"
+  ],
+  "negative_controls": [
+    "ext_002",
+    "ext_004",
+    "ext_006",
+    "ext_008",
+    "ext_010",
+    "ext_012",
+    "ext_014"
+  ],
+  "labels": [
+    {
+      "id": "ext_001",
+      "vulnerable": true,
+      "category": "sqli",
+      "cwe": "CWE-89",
+      "source_path": "target/app.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "app.py",
+          "line_start": 8,
+          "line_end": 10
+        }
+      ]
+    },
+    {
+      "id": "ext_002",
+      "vulnerable": false,
+      "category": "sqli_safe",
+      "cwe": "CWE-89",
+      "source_path": "target/app.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "app.py",
+          "line_start": 13,
+          "line_end": 15
+        }
+      ]
+    },
+    {
+      "id": "ext_003",
+      "vulnerable": true,
+      "category": "command_injection",
+      "cwe": "CWE-78",
+      "source_path": "target/app.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "app.py",
+          "line_start": 18,
+          "line_end": 20
+        }
+      ]
+    },
+    {
+      "id": "ext_004",
+      "vulnerable": false,
+      "category": "command_safe",
+      "cwe": "CWE-78",
+      "source_path": "target/app.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "app.py",
+          "line_start": 23,
+          "line_end": 25
+        }
+      ]
+    },
+    {
+      "id": "ext_005",
+      "vulnerable": true,
+      "category": "path_traversal",
+      "cwe": "CWE-22",
+      "source_path": "target/app.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "app.py",
+          "line_start": 28,
+          "line_end": 32
+        }
+      ]
+    },
+    {
+      "id": "ext_006",
+      "vulnerable": false,
+      "category": "path_safe",
+      "cwe": "CWE-22",
+      "source_path": "target/app.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "app.py",
+          "line_start": 35,
+          "line_end": 41
+        }
+      ]
+    },
+    {
+      "id": "ext_007",
+      "vulnerable": true,
+      "category": "deserialization",
+      "cwe": "CWE-502",
+      "source_path": "target/app.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "app.py",
+          "line_start": 44,
+          "line_end": 45
+        }
+      ]
+    },
+    {
+      "id": "ext_008",
+      "vulnerable": false,
+      "category": "deserialization_safe",
+      "cwe": "CWE-502",
+      "source_path": "target/app.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "app.py",
+          "line_start": 48,
+          "line_end": 50
+        }
+      ]
+    },
+    {
+      "id": "ext_009",
+      "vulnerable": true,
+      "category": "code_injection",
+      "cwe": "CWE-95",
+      "source_path": "target/helpers.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "helpers.py",
+          "line_start": 5,
+          "line_end": 6
+        }
+      ]
+    },
+    {
+      "id": "ext_010",
+      "vulnerable": false,
+      "category": "eval_safe",
+      "cwe": "CWE-95",
+      "source_path": "target/helpers.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "helpers.py",
+          "line_start": 9,
+          "line_end": 11
+        }
+      ]
+    },
+    {
+      "id": "ext_011",
+      "vulnerable": true,
+      "category": "command_injection",
+      "cwe": "CWE-78",
+      "source_path": "target/helpers.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "helpers.py",
+          "line_start": 14,
+          "line_end": 15
+        }
+      ]
+    },
+    {
+      "id": "ext_012",
+      "vulnerable": false,
+      "category": "command_safe",
+      "cwe": "CWE-78",
+      "source_path": "target/helpers.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "helpers.py",
+          "line_start": 18,
+          "line_end": 22
+        }
+      ]
+    },
+    {
+      "id": "ext_013",
+      "vulnerable": true,
+      "category": "template_injection",
+      "cwe": "CWE-1336",
+      "source_path": "target/helpers.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "helpers.py",
+          "line_start": 25,
+          "line_end": 26
+        }
+      ]
+    },
+    {
+      "id": "ext_014",
+      "vulnerable": false,
+      "category": "template_safe",
+      "cwe": "CWE-1336",
+      "source_path": "target/helpers.py",
+      "dimensions": [
+        "benchmark-extended"
+      ],
+      "line_ranges": [
+        {
+          "file": "helpers.py",
+          "line_start": 29,
+          "line_end": 30
+        }
+      ]
+    }
+  ]
+}

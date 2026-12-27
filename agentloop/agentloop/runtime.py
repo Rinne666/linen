@@ -29,6 +29,7 @@ from .statemachine import advance as phase_advance
 from .graph import GraphStore, new_id
 from .harness import capture_once, make_nonce, nonce_instruction, scrub_untrusted_text, wrap_untrusted_output
 from .memory import MemoryStore
+from .context_builder import build_agent_messages
 from .redact import redact_text
 from .sandbox import SandboxError, SandboxPolicy
 from .sandbox.artifacts import ArtifactStore
@@ -384,7 +385,7 @@ class AgentLoopRunner:
         backend_name: str = "scripted", model: str | None = None, config: dict | RunConfig | None = None,
         cancel_event: threading.Event | None = None, backend=None,
         api_key: str | None = None, base_url: str | None = None,
-        sandbox_runner=None,
+        sandbox_runner=None, hooks=None,
     ):
         self.run_id = run_id
         self.goal = goal
@@ -417,6 +418,7 @@ class AgentLoopRunner:
         self._residual_risk = False
         self._prepared = False
         self.sandbox_runner = sandbox_runner
+        self.hooks = hooks
         self._runtime_lock = threading.Lock()
         self._runtime_reserved = 0
         self._api_sem = threading.BoundedSemaphore(max(1, int(self.cfg.max_concurrent_api_calls or 1)))
@@ -792,36 +794,22 @@ class AgentLoopRunner:
                 context_pack_tokens=ctx_pack_stats["tokens"],
                 context_pack_truncated=1 if (ctx_pack_stats["claim_truncated"] or ctx_pack_stats["citation_code_stripped"] or ctx_pack_stats["dropped_items"]) else 0,
             )
-        user_prompt = f"MISSION:\n{mission}\n"
-        if is_root and self.backend_name != "scripted":
-            user_prompt += LEAD_PLAYBOOK
-        if ctx_pack:
-            user_prompt += "\n父代理交接给你的上下文事实（独立核验，不要盲信结论；结构化 ContextPack，file/line 定位始终保留）：\nCONTEXT_FACTS_JSON:\n" + json.dumps(ctx_pack, ensure_ascii=False, separators=(",", ":")) + "\n"
-        # MM4: target-scoped memory recall (NOT_EVIDENCE, token-bounded, emits memory.recalled).
         memory_hits = self._recall_memories(limit=5, token_budget=1500)
         if memory_hits:
-            user_prompt += (
-                "\n跨 run 记忆召回（NOT_EVIDENCE：仅为历史经验提示，不是源码证据；不得作为引用/裁决依据，必须回源码独立验证）：\n"
-                "MEMORY_NOT_EVIDENCE_JSON:\n"
-                + json.dumps(memory_hits, ensure_ascii=False, separators=(",", ":")) + "\n"
-            )
             try:
                 self.store.record_memory_recalled(self.run_id, agent_id, [h["id"] for h in memory_hits], detail=f"count={len(memory_hits)}")
             except Exception:
                 pass
-        can_prompt_spawn = depth < self.cfg.max_depth and self.cfg.max_depth >= 1 and (is_root or (self.cfg.allow_nested_spawn and role == "hunter"))
-        if can_prompt_spawn:
-            user_prompt += f"\n你当前委派深度 depth={depth}，最大深度 {self.cfg.max_depth}；" + ("可通过 spawn_subagent 并行发放子 agent 分工。" if is_root else "仅在跨文件追符号或极独立子域确有必要时可少量发放 trace/hunter，否则请直接亲手完成。") + "\n"
-        else:
-            user_prompt += "\n你是一次性叶子执行子代理，不能继续发放子 agent；请亲手用工具完成本使命、report_fact 落库并 finish_subagent。\n"
 
         if initial_messages:
             messages: list[dict] = [dict(m) for m in initial_messages]
         else:
-            messages = [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_prompt},
-            ]
+            messages = build_agent_messages(
+                role=role, mission=mission, sys_prompt=sys_prompt,
+                ctx_pack=ctx_pack or None, memory_hits=memory_hits or None,
+                is_root=is_root, backend_name=self.backend_name, playbook=LEAD_PLAYBOOK,
+                depth=depth, max_depth=self.cfg.max_depth, can_nested_spawn=self.cfg.allow_nested_spawn,
+            )
         produced_fact_ids: list[str] = []
         local_tokens = 0
         final_summary = ""
@@ -1111,6 +1099,23 @@ class AgentLoopRunner:
                     else:
                         seen_steps.add(step_no)
                 pre_results.append(pre)
+            if self.hooks is not None:
+                for idx, tc in enumerate(calls):
+                    if pre_results[idx] is not None:
+                        continue
+                    hctx = {"agent_id": agent_id, "role": role, "tool": tc["name"],
+                            "arguments": tc["arguments"], "is_root": is_root, "step_no": step_no}
+                    denial = self.hooks.before_tool(hctx)
+                    if denial:
+                        pre_results[idx] = {
+                            "ok": False, "error": "hook_denied", "retryable": False,
+                            "detail": denial, "hint": "PreToolUse hook denied this call; adjust plan or use another tool.",
+                        }
+                        try:
+                            self.store.record_step(self.run_id, agent_id, step_no, "hook_denied",
+                                                   text=f"{tc['name']}: {denial}")
+                        except Exception:
+                            pass
             # LP3: batches of read-only tools run concurrently (<=4) and refill in original order;
             # side-effect tools and mixed batches stay strictly sequential.
             if (
@@ -1141,6 +1146,15 @@ class AgentLoopRunner:
                         ))
             for tc, result in zip(calls, exec_results):
                 name = tc["name"]
+                if self.hooks is not None:
+                    try:
+                        self.hooks.after_tool(
+                            {"agent_id": agent_id, "role": role, "tool": name,
+                             "arguments": tc["arguments"], "is_root": is_root, "step_no": step_no},
+                            result if isinstance(result, dict) else {"value": result},
+                        )
+                    except Exception:
+                        pass
                 raw_results.append(result if isinstance(result, dict) else {"value": result})
                 wire_result = {k: v for k, v in raw_results[-1].items() if not k.startswith("_")}
                 if is_root and name in ("query_graph", "query_subgraph", "get_fact", "spawn_subagent", "spawn_subagents", "spawn_reviewers", "coverage_status"):

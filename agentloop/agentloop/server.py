@@ -682,13 +682,13 @@ def make_handler(
                     self._json(503, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"})
                 return
             if path == "/api/config":
-                has_openai = bool(__import__("os").environ.get("OPENAI_API_KEY") or __import__("os").environ.get("HARNESS_API_KEY"))
-                has_anthropic = bool(__import__("os").environ.get("ANTHROPIC_API_KEY"))
-                default_openai_model = __import__("os").environ.get("OPENAI_MODEL") or __import__("os").environ.get("HARNESS_MODEL") or DEFAULT_OPENAI_MODEL
+                has_openai = bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("HARNESS_API_KEY"))
+                has_anthropic = bool(os.environ.get("ANTHROPIC_API_KEY"))
+                default_openai_model = os.environ.get("OPENAI_MODEL") or os.environ.get("HARNESS_MODEL") or DEFAULT_OPENAI_MODEL
                 self._json(200, {
                     "default_goal": DEFAULT_GOAL,
                     "default_target": manager.default_target,
-                    "openai_base_url": __import__("os").environ.get("OPENAI_BASE_URL") or __import__("os").environ.get("HARNESS_BASE_URL") or DEFAULT_OPENAI_BASE_URL,
+                    "openai_base_url": os.environ.get("OPENAI_BASE_URL") or os.environ.get("HARNESS_BASE_URL") or DEFAULT_OPENAI_BASE_URL,
                     "default_openai_model": default_openai_model,
                     "openai_env_key_present": has_openai,
                     "model_presets": [

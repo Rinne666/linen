@@ -8,10 +8,15 @@
       "target": "examples/benchmark-file-boundaries/target",
       "truth": "examples/benchmark-file-boundaries/evaluator/truth.json",
       "config": {
-        "max_depth": 2, "max_agents": 8, "max_parallel_batch": 3,
-        "max_steps_lead": 18, "max_steps_subagent": 12,
-        "timeout_seconds": 600, "agent_timeout_seconds": 300,
-        "max_runtime_verifications": 2, "max_tokens_total": 1500000,
+        "max_depth": 2,
+        "max_agents": 8,
+        "max_parallel_batch": 3,
+        "max_steps_lead": 18,
+        "max_steps_subagent": 12,
+        "timeout_seconds": 600,
+        "agent_timeout_seconds": 300,
+        "max_runtime_verifications": 2,
+        "max_tokens_total": 1500000,
         "max_tokens_per_agent": 400000
       }
     },
@@ -20,12 +25,22 @@
       "target": "examples/benchmark-capabilities/target",
       "truth": "examples/benchmark-capabilities/evaluator/truth.json",
       "config": {
-        "max_depth": 3, "max_agents": 16, "max_parallel_batch": 4,
-        "max_steps_lead": 24, "max_steps_subagent": 14,
-        "timeout_seconds": 900, "agent_timeout_seconds": 360,
-        "max_runtime_verifications": 4, "max_tokens_total": 3000000,
+        "max_depth": 3,
+        "max_agents": 16,
+        "max_parallel_batch": 4,
+        "max_steps_lead": 24,
+        "max_steps_subagent": 14,
+        "timeout_seconds": 900,
+        "agent_timeout_seconds": 360,
+        "max_runtime_verifications": 4,
+        "max_tokens_total": 3000000,
         "max_tokens_per_agent": 500000
       }
+    },
+    {
+      "label": "benchmark-extended",
+      "target": "examples/benchmark-extended/target",
+      "truth": "examples/benchmark-extended/evaluator/truth.json"
     }
   ]
 }

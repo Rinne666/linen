@@ -15,7 +15,9 @@ Scoring is deliberately deterministic and dependency-free:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import shutil
 import time
 import uuid
 
@@ -24,6 +26,27 @@ MICRO_GOAL = (
     "对目标源码执行一次完整安全审计：侦察、分线猎查、独立复核，找出真实的安全漏洞并"
     "用逐字代码引用证明；不要把已有正确校验或约束的实现误报为漏洞。"
 )
+
+
+def prepare_blind_target(target_dir: str | Path, work_root: str | Path) -> Path:
+    """BM5: copy only the auditable source tree to a blind working dir (no truth/evaluator)."""
+    src = Path(target_dir).resolve()
+    dst = Path(work_root).resolve()
+    if dst.exists():
+        shutil.rmtree(dst)
+    def _ignore(directory, names):
+        ignored = []
+        for n in names:
+            low = n.lower()
+            if low in ("evaluator", ".git", "__pycache__") or low == "truth.json" or low.endswith(".truth.json"):
+                ignored.append(n)
+        return ignored
+    shutil.copytree(src, dst, ignore=_ignore)
+    for p in dst.rglob("*"):
+        rel_parts = {x.lower() for x in p.relative_to(dst).parts}
+        if "evaluator" in rel_parts or p.name.lower() == "truth.json":
+            raise ValueError(f"truth leaked into blind target: {p}")
+    return dst
 
 
 def _env_float(name: str, default: float = 0.0) -> float:
@@ -318,8 +341,9 @@ def run_suite(
         error = None
         report = None
         try:
+            blind_dir = prepare_blind_target(target_dir, rr / "_blind_targets" / run_id)
             runner = AgentLoopRunner(
-                run_id, str(t.get("goal") or suite.get("goal") or MICRO_GOAL), target_dir, run_dir,
+                run_id, str(t.get("goal") or suite.get("goal") or MICRO_GOAL), blind_dir, run_dir,
                 backend_name=str(t.get("backend") or suite.get("backend") or "openai"),
                 model=model, base_url=base_url, api_key=api_key, config=cfg,
             )

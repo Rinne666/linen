@@ -117,7 +117,7 @@ class EvaluationMappingTests(unittest.TestCase):
 
     def test_suite_file_is_valid_and_targets_exist(self):
         suite = load_suite(REPO / "agentloop" / "benchmarks" / "micro.json")
-        self.assertEqual([t["label"] for t in suite["targets"]], ["file-boundaries", "capabilities"])
+        self.assertEqual([t["label"] for t in suite["targets"]], ["file-boundaries", "capabilities", "benchmark-extended"])
         for t in suite["targets"]:
             self.assertTrue((REPO / t["target"]).is_dir(), t["target"])
             self.assertTrue((REPO / t["truth"]).is_file(), t["truth"])
