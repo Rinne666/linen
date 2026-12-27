@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 import time
 
-from .gates import candidate_review_pair, evaluate_candidate
+from .gates import (
+    candidate_review_pair, evaluate_candidate, latest_questions, latest_plan_items, open_plan_items, open_questions, verdict_conflicts,
+)
 from .runtime import CODE_EXTS
 
 
@@ -34,11 +36,28 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
         if f.get("fact_type") == "runtime_verification":
             v = str((f.get("meta") or {}).get("verdict") or "unknown")
             rt_counts[v] = rt_counts.get(v, 0) + 1
-    buckets = {"confirmed": [], "needs_validation": [], "unverified": [], "rejected": []}
+    buckets = {"confirmed": [], "needs_validation": [], "unverified": [], "rejected": [], "needs_tiebreak": []}
     for c in candidates:
         st = evaluate_candidate(c, facts, require_record_review)
         t1, t2 = candidate_review_pair(c["id"], facts)
         v = t2 or t1
+        verdict_history = [
+            {
+                "fact_id": vf["id"], "gate": (vf.get("meta") or {}).get("gate")
+                or ("record_review" if vf.get("author_role") == "record_verifier" else "candidate_review"),
+                "decision": (vf.get("meta") or {}).get("decision"),
+                "author_agent_id": vf.get("author_agent_id"),
+                "arbitrates_fact_id": (vf.get("meta") or {}).get("arbitrates_fact_id"),
+                "seq": vf.get("seq"),
+            }
+            for vf in sorted(
+                (f for f in facts if f.get("fact_type") == "verdict" and (f.get("meta") or {}).get("target_fact_id") == c["id"]),
+                key=lambda n: (n.get("seq") or 0, n.get("id") or ""),
+            )
+        ]
+        conflicts = verdict_conflicts(c["id"], facts)
+        if not require_record_review:
+            conflicts = [cf for cf in conflicts if cf["gate"] == "candidate_review"]
         rt = rt_by_cand.get(c["id"])
         rt_meta = (rt or {}).get("meta") or {}
         # Only a code-written runtime_verification fact from an independent reproducer
@@ -70,6 +89,9 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
             "detail": c["detail"],
             "status": "unverified" if st == "pending_record" else st,
             "raw_status": st,
+            "verdict_history": verdict_history,
+            "conflicts": conflicts,
+            "needs_tiebreak": st == "needs_tiebreak",
             "citations": c["citations"],
             "author_agent_id": c.get("author_agent_id"),
             "severity": (c.get("meta") or {}).get("severity"),
@@ -89,6 +111,8 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
             ),
         }
         key = "unverified" if st == "pending_record" else st
+        if key not in buckets:
+            key = "unverified"
         buckets[key].append(entry)
 
     read_files, touched_files = store.coverage_files(run_id)
@@ -160,7 +184,22 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
         "assumption_space_exhaustiveness": "not_proven",
     }
 
-    markdown = _render_markdown(status, stop_reason, lead_summary, buckets, metrics)
+    all_q = latest_questions(facts)
+    plan_items = latest_plan_items(facts)
+    open_q = [q for q in all_q if q.get("status") == "open"]
+    plan_open = open_plan_items(facts)
+    metrics["open_questions_count"] = len(open_q)
+    metrics["plan_items_count"] = len(plan_items)
+    metrics["plan_open_items_count"] = len(plan_open)
+    metrics["conflicts_arbitrated"] = sum(
+        1 for items in buckets.values() for it in items
+        for cf in it.get("conflicts", []) if cf.get("resolved")
+    )
+    metrics["conflicts_unresolved"] = sum(
+        1 for items in buckets.values() for it in items
+        for cf in it.get("conflicts", []) if not cf.get("resolved")
+    )
+    markdown = _render_markdown(status, stop_reason, lead_summary, buckets, metrics, all_q, plan_items)
     return {
         "schema_version": "agentloop.report.v1",
         "run_id": run_id,
@@ -177,14 +216,17 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
             "needs_validation": buckets["needs_validation"],
             "unverified_candidates": buckets["unverified"],
             "rejected": buckets["rejected"],
+            "needs_tiebreak": buckets["needs_tiebreak"],
         },
+        "plan_items": plan_items,
+        "open_questions": all_q,
         "coverage": metrics["coverage"],
         "metrics": metrics,
         "markdown": markdown,
     }
 
 
-def _render_markdown(status: str, stop_reason: str | None, lead_summary: str, buckets: dict, m: dict) -> str:
+def _render_markdown(status: str, stop_reason: str | None, lead_summary: str, buckets: dict, m: dict, all_q: list | None = None, plan_items: list | None = None) -> str:
     lines = [
         "# Agent Loop 子代理审计报告",
         "",
@@ -199,6 +241,7 @@ def _render_markdown(status: str, stop_reason: str | None, lead_summary: str, bu
         ("needs_validation", "复核未决（needs_validation，缺上游/可达性观察）"),
         ("unverified", "未完成独立双门复核候选（禁止计入 confirmed）"),
         ("rejected", "已被独立复核驳回（rejected）"),
+        ("needs_tiebreak", "同门裁决冲突待独立仲裁（needs_tiebreak）"),
     ]
     for key, heading in sections:
         lines += [f"## {heading}（{len(buckets[key])}）", ""]
@@ -216,6 +259,16 @@ def _render_markdown(status: str, stop_reason: str | None, lead_summary: str, bu
                 rvi = item["runtime_verification"]
                 rt_line += f"（最近运行时裁决 `{rvi.get('verdict')}`，result_artifact `{str(rvi.get('result_artifact') or '')[:16]}`）"
             lines.append(rt_line)
+        lines.append("")
+    if plan_items:
+        lines += [f"## 审计计划账本（{sum(1 for it in plan_items if it.get('status') == 'open')} open / {len(plan_items)} 项）", ""]
+        for it in plan_items:
+            lines.append(f"- [{it.get('status')}] `{it.get('id')}` {it.get('text')}")
+        lines.append("")
+    if all_q:
+        lines += [f"## 未决问题（{sum(1 for q in all_q if q.get('status') == 'open')} open / {len(all_q)} 项）", ""]
+        for q in all_q:
+            lines.append(f"- [{q.get('status')}] `{q.get('question_id')}` {q.get('question')}" + (f"（owner: {q.get('owner')}）" if q.get("owner") else ""))
         lines.append("")
     unread = m["coverage"]["unread_code_files"]
     lines += [

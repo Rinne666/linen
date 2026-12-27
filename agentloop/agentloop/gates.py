@@ -25,6 +25,51 @@ def candidate_review_pair(candidate_id: str, verdict_nodes: list[dict]) -> tuple
     return tier1, tier2
 
 
+def _gate_of(v: dict) -> str:
+    meta = v.get("meta") or {}
+    return meta.get("gate") or ("record_review" if v.get("author_role") == "record_verifier" else "candidate_review")
+
+
+def gate_verdicts(candidate_id: str, all_facts: list[dict], gate: str) -> list[dict]:
+    """Ordered verdict facts for one candidate at one gate."""
+    out = [
+        f for f in all_facts
+        if f.get("fact_type") == "verdict"
+        and (f.get("meta") or {}).get("target_fact_id") == candidate_id
+        and _gate_of(f) == gate
+    ]
+    return sorted(out, key=lambda v: (v.get("seq") or 0, v.get("id") or ""))
+
+
+def verdict_conflicts(candidate_id: str, all_facts: list[dict]) -> list[dict]:
+    """Detect conflicting supported/rejected verdicts within the same gate (MA3).
+
+    A gate that has BOTH a supported and a rejected verdict on record is in
+    conflict until the latest verdict explicitly arbitrates it
+    (``meta.arbitrates_fact_id`` set by an independent tiebreak re-review).
+    """
+    conflicts: list[dict] = []
+    for gate in ("candidate_review", "record_review"):
+        hist = gate_verdicts(candidate_id, all_facts, gate)
+        if not hist:
+            continue
+        decisions = [(v.get("meta") or {}).get("decision") for v in hist]
+        if "supported" in decisions and "rejected" in decisions:
+            latest = hist[-1]
+            latest_dec = (latest.get("meta") or {}).get("decision")
+            arb = (latest.get("meta") or {}).get("arbitrates_fact_id")
+            opposite = [v["id"] for v in hist[:-1] if (v.get("meta") or {}).get("decision") != latest_dec]
+            conflicts.append({
+                "gate": gate,
+                "latest_verdict_id": latest["id"],
+                "latest_decision": latest_dec,
+                "conflicting_verdict_ids": opposite,
+                "arbitrates_fact_id": arb,
+                "resolved": bool(arb),
+            })
+    return conflicts
+
+
 def evaluate_candidate(candidate: dict, all_facts: list[dict], require_record_review: bool = True) -> str:
     """Derive candidate status from immutable verdict facts."""
     cid = candidate["id"]
@@ -35,22 +80,27 @@ def evaluate_candidate(candidate: dict, all_facts: list[dict], require_record_re
         if active is None:
             return "unverified"
         dec = (active.get("meta") or {}).get("decision")
-        return "confirmed" if dec == "supported" else ("rejected" if dec == "rejected" else "needs_validation")
-    if tier2 is not None:
+        base = "confirmed" if dec == "supported" else ("rejected" if dec == "rejected" else "needs_validation")
+    elif tier2 is not None:
         dec = (tier2.get("meta") or {}).get("decision")
-        if dec == "supported":
-            return "confirmed"
+        base = "confirmed" if dec == "supported" else ("rejected" if dec == "rejected" else "needs_validation")
+    elif tier1 is None:
+        base = "unverified"
+    else:
+        dec = (tier1.get("meta") or {}).get("decision")
         if dec == "rejected":
-            return "rejected"
-        return "needs_validation"
-    if tier1 is None:
-        return "unverified"
-    dec = (tier1.get("meta") or {}).get("decision")
-    if dec == "rejected":
-        return "rejected"
-    if dec == "unresolved":
-        return "needs_validation"
-    return "pending_record"
+            base = "rejected"
+        elif dec == "unresolved":
+            base = "needs_validation"
+        else:
+            base = "pending_record"
+    # MA3: an unresolved same-gate supported<->rejected flip never settles state.
+    conflicts = verdict_conflicts(cid, all_facts)
+    if not require_record_review:
+        conflicts = [c for c in conflicts if c["gate"] == "candidate_review"]
+    if any(not c["resolved"] for c in conflicts):
+        return "needs_tiebreak"
+    return base
 
 
 def review_obligations(all_facts: list[dict], require_record_review: bool = True) -> dict:
@@ -62,12 +112,23 @@ def review_obligations(all_facts: list[dict], require_record_review: bool = True
     """
     cand_review: list[dict] = []
     rec_review: list[dict] = []
+    tiebreak: list[dict] = []
     settled = {"confirmed": 0, "rejected": 0, "needs_validation": 0}
     for n in all_facts:
         if n.get("fact_type") != "candidate":
             continue
         st = evaluate_candidate(n, all_facts, require_record_review)
-        if st == "unverified":
+        if st == "needs_tiebreak":
+            conflict = next(
+                (c for c in verdict_conflicts(n["id"], all_facts) if not c["resolved"]),
+                {},
+            )
+            tiebreak.append({
+                "candidate_fact_id": n["id"], "role": "verifier", "title": str(n.get("title") or "")[:80],
+                "gate": conflict.get("gate"), "conflict_verdict_id": conflict.get("latest_verdict_id"),
+                "conflicting_verdict_ids": conflict.get("conflicting_verdict_ids") or [],
+            })
+        elif st == "unverified":
             cand_review.append({"candidate_fact_id": n["id"], "role": "verifier", "title": str(n.get("title") or "")[:80]})
         elif st == "pending_record" and require_record_review:
             rec_review.append({"candidate_fact_id": n["id"], "role": "record_verifier", "title": str(n.get("title") or "")[:80]})
@@ -76,7 +137,8 @@ def review_obligations(all_facts: list[dict], require_record_review: bool = True
     return {
         "candidate_review": cand_review,
         "record_review": rec_review,
-        "total_open": len(cand_review) + len(rec_review),
+        "tiebreak": tiebreak,
+        "total_open": len(cand_review) + len(rec_review) + len(tiebreak),
         "settled": settled,
     }
 
@@ -85,12 +147,57 @@ def obligations_brief(all_facts: list[dict], require_record_review: bool = True)
     obs = review_obligations(all_facts, require_record_review)
     c_ids = [x["candidate_fact_id"] for x in obs["candidate_review"]]
     r_ids = [x["candidate_fact_id"] for x in obs["record_review"]]
+    t_ids = [x["candidate_fact_id"] for x in obs["tiebreak"]]
     out = {
         "unverified_count": len(c_ids),
         "pending_record_count": len(r_ids),
+        "needs_tiebreak_count": len(t_ids),
         "unverified_sample_ids": c_ids[:4],
         "pending_record_sample_ids": r_ids[:4],
+        "needs_tiebreak_sample_ids": t_ids[:4],
     }
-    if c_ids or r_ids:
+    if c_ids or r_ids or t_ids:
         out["hint"] = "调用 spawn_reviewers 由代码自动按门派发小批量独立复核，无需手工拼 context_fact_ids。"
     return out
+
+
+# ---------------------------------------------------------------------------
+# LH3: long-horizon plan / open-question ledgers (pure projections over facts)
+# ---------------------------------------------------------------------------
+
+def latest_plan_items(all_facts: list[dict]) -> list[dict]:
+    plans = sorted(
+        (f for f in all_facts if f.get("fact_type") == "plan"),
+        key=lambda f: (f.get("seq") or 0, f.get("id") or ""),
+    )
+    if not plans:
+        return []
+    items = (plans[-1].get("meta") or {}).get("items")
+    return [it for it in (items or []) if isinstance(it, dict)]
+
+
+def open_plan_items(all_facts: list[dict]) -> list[dict]:
+    return [it for it in latest_plan_items(all_facts) if str(it.get("status") or "open") == "open"]
+
+
+def latest_questions(all_facts: list[dict]) -> list[dict]:
+    latest: dict[str, dict] = {}
+    ordered = sorted(
+        (f for f in all_facts if f.get("fact_type") == "open_question"),
+        key=lambda f: (f.get("seq") or 0, f.get("id") or ""),
+    )
+    for f in ordered:
+        meta = f.get("meta") or {}
+        qid = str(meta.get("question_id") or f.get("id"))
+        latest[qid] = {
+            "question_id": qid,
+            "question": str(f.get("detail") or f.get("title") or ""),
+            "owner": meta.get("owner") or "",
+            "status": str(meta.get("status") or "open"),
+            "fact_id": f.get("id"),
+        }
+    return list(latest.values())
+
+
+def open_questions(all_facts: list[dict]) -> list[dict]:
+    return [q for q in latest_questions(all_facts) if q.get("status") == "open"]

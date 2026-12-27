@@ -25,12 +25,12 @@ from .gates import evaluate_candidate
 
 FACT_TYPES = {
     "observation", "candidate", "verdict", "coverage", "note", "source_snapshot",
-    "coverage_unit", "summary", "runtime_verification",
+    "coverage_unit", "summary", "runtime_verification", "plan", "open_question",
 }
 VERDICT_DECISIONS = {"supported", "rejected", "unresolved"}
-SEMANTIC_LINK_RELATIONS = frozenset({"supports", "refutes", "derived_from", "traces_to", "covers"})
+SEMANTIC_LINK_RELATIONS = frozenset({"supports", "refutes", "derived_from", "traces_to", "covers", "arbitrates"})
 DEFAULT_SUBGRAPH_EDGE_TYPES = frozenset({
-    "derived_from", "supports", "refutes", "traces_to", "covers", "assesses", "references",
+    "derived_from", "supports", "refutes", "traces_to", "covers", "assesses", "references", "arbitrates",
 })
 
 _SCHEMA = """
@@ -437,6 +437,14 @@ class GraphStore:
             return d
         return self._tx(work)
 
+    def record_phase(self, run_id: str, agent_id: str, phase: str, event: str, detail: str = "") -> None:
+        """LP1: persist an explicit state-machine transition for replay/resume/tests."""
+        def work():
+            self._emit(run_id, "agent.phase", {
+                "agent_id": agent_id, "phase": phase, "event": event, "detail": str(detail or "")[:300],
+            })
+        self._tx(work)
+
     def record_step(self, run_id: str, agent_id: str, step_no: int, kind: str, text: str = "", tool_calls: list | None = None, results: list | None = None) -> None:
         compact_tools = [
             {"name": tc.get("name"), "arguments": json.dumps(tc.get("arguments"), ensure_ascii=False, default=str) if not isinstance(tc.get("arguments"), str) else tc.get("arguments")}
@@ -561,7 +569,11 @@ class GraphStore:
 
         digest = hashlib.sha256(
             json.dumps(
-                [fact_type, title.strip(), citations, meta.get("target_fact_id"), meta.get("decision"), meta.get("execution_id")],
+                [
+                    fact_type, title.strip(), citations, meta.get("target_fact_id"), meta.get("decision"),
+                    meta.get("execution_id"), meta.get("arbitrates_fact_id"),
+                    meta.get("status"), meta.get("question_id"), meta.get("owner"), meta.get("items"),
+                ],
                 sort_keys=True, ensure_ascii=False,
             ).encode("utf-8")
         ).hexdigest()[:16]

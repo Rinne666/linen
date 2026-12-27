@@ -11,7 +11,7 @@ primitives are:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 import hashlib
 import json
 from pathlib import Path
@@ -23,7 +23,9 @@ from .capabilities import apply_tool_overrides, load_tool_overrides
 from .context import build_context_pack, estimate_tokens, trim_messages_for_budget
 from .gates import (
     candidate_review_pair, evaluate_candidate, obligations_brief, review_obligations,
+    verdict_conflicts, latest_questions, open_plan_items, open_questions,
 )
+from .statemachine import advance as phase_advance
 from .graph import GraphStore, new_id
 from .harness import capture_once, make_nonce, nonce_instruction, wrap_untrusted_output
 from .sandbox import SandboxError, SandboxPolicy
@@ -37,6 +39,14 @@ CODE_EXTS = {
 }
 
 SPAWNABLE_ROLES = ("recon", "hunter", "trace", "verifier", "record_verifier", "critic", "reproducer")
+
+# LH1: default per-role share of max_tokens_total (95% assigned; 5% unallocated reserve).
+DEFAULT_ROLE_TOKEN_QUOTA = {
+    "lead": 0.10, "recon": 0.05, "hunter": 0.40, "trace": 0.05,
+    "verifier": 0.10, "record_verifier": 0.10, "critic": 0.10, "reproducer": 0.05,
+}
+# MA3: mission marker that identifies independent tiebreak re-reviews.
+TIEBREAK_MARKER = "TIEBREAK_GATE"
 
 ROLE_DESCRIPTIONS = {
     "lead": "主控编排循环：通过 spawn_subagent / spawn_subagents 发放子 agent，读取共享图，决定补查与收敛。",
@@ -85,7 +95,7 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
             "depth": {"type": "integer", "minimum": 1, "maximum": 3},
             "max_nodes": {"type": "integer", "minimum": 1, "maximum": 80},
             "include_detail": {"type": "boolean", "description": "Include full fact detail/citations for each node (default false; costs more tokens)."},
-            "edge_types": {"type": "array", "maxItems": 8, "items": {"type": "string", "enum": ["derived_from", "supports", "refutes", "traces_to", "covers", "assesses", "references"]}},
+            "edge_types": {"type": "array", "maxItems": 9, "items": {"type": "string", "enum": ["derived_from", "supports", "refutes", "traces_to", "covers", "assesses", "references", "arbitrates"]}},
         }, []),
         _fn("read_code_slice", "Read a line range from a snapshot file (returns at most 100 lines per call; max 4 slice calls per turn). Returns exact line numbers and verbatim code. Use grep_source to locate lines first, then read narrow 20-60 line windows.", {
             "file": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"},
@@ -133,6 +143,7 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
             "cwe": {"type": "string"},
             "citations": citation_schema,
             "meta_extra": {"type": "object"},
+            "arbitrates_fact_id": {"type": "string", "description": "仅用于 tiebreak 独立重判：填被仲裁的冲突 verdict fact_id（同门冲突时必需）。"},
             "context_fact_ids": {"type": "array", "items": {"type": "string"}},
             "links": {
                 "type": "array", "maxItems": 8,
@@ -141,7 +152,7 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
                     "type": "object",
                     "properties": {
                         "target_fact_id": {"type": "string"},
-                        "relation": {"type": "string", "enum": ["supports", "refutes", "derived_from", "traces_to"]},
+                        "relation": {"type": "string", "enum": ["supports", "refutes", "derived_from", "traces_to", "covers", "arbitrates"]},
                     },
                     "required": ["target_fact_id", "relation"],
                 },
@@ -190,13 +201,34 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
         }, ["tasks"]))
 
     if is_root and can_spawn:
-        schemas.append(_fn("spawn_reviewers", "Graph-obligation review dispatch: code reads open review obligations from the graph, picks one gate per wave (candidate_review before record_review when gate='auto'), auto-attaches exact context_fact_ids, and dispatches small independent reviewer batches (default 1 candidate per reviewer, hard cap 2). Returns fresh open_review_obligations after the wave finishes. Call again until both counts reach zero.", {
-            "gate": {"type": "string", "enum": ["auto", "candidate_review", "record_review"]},
+        schemas.append(_fn("spawn_reviewers", "Graph-obligation review dispatch: code reads open review obligations from the graph, picks one gate per wave (candidate_review before record_review before tiebreak when gate='auto'), auto-attaches exact context_fact_ids, and dispatches small independent reviewer batches (default 1 candidate per reviewer, hard cap 2). tiebreak dispatches a fresh independent verifier that must not inherit prior verdict reasoning. Returns fresh open_review_obligations after the wave finishes. Call again until all counts reach zero.", {
+            "gate": {"type": "string", "enum": ["auto", "candidate_review", "record_review", "tiebreak"]},
             "max_tasks": {"type": "integer", "minimum": 1, "maximum": 8},
             "candidates_per_task": {"type": "integer", "minimum": 1, "maximum": 2},
         }, []))
     if is_root:
-        schemas.append(_fn("finish", "Finish the whole audit run. Refused if unverified candidates remain unless residual_risk=true.", {
+        schemas.append(_fn("update_plan", "Record/update the audit plan ledger (latest call wins). Items with status='open' block finish unless residual_risk=true. Use evidence_fact_ids to bind completed items to graph facts.", {
+            "items": {
+                "type": "array", "maxItems": 20,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "text": {"type": "string"},
+                        "status": {"type": "string", "enum": ["open", "done", "dropped"]},
+                        "evidence_fact_ids": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["id", "text", "status"],
+                },
+            },
+        }, ["items"]))
+        schemas.append(_fn("update_question", "Record/update an open question ledger entry (latest state per question_id wins). status='open' blocks finish unless residual_risk=true.", {
+            "question_id": {"type": "string"},
+            "question": {"type": "string"},
+            "owner": {"type": "string"},
+            "status": {"type": "string", "enum": ["open", "resolved", "dropped"]},
+        }, ["question", "status"]))
+        schemas.append(_fn("finish", "Finish the whole audit run. Refused if unverified/needs_tiebreak candidates or open plan items / open questions remain unless residual_risk=true.", {
             "summary": {"type": "string"}, "residual_risk": {"type": "boolean"},
         }, ["summary"]))
     return schemas
@@ -275,6 +307,11 @@ class RunConfig:
     reproducer_reserve_agents: int = 1
     # MA2: 0 means use per-role defaults from context.CONTEXT_PACK_BUDGET_BY_ROLE.
     context_pack_token_budget: int = 0
+    # LH1: optional overrides; empty role_token_quota uses DEFAULT_ROLE_TOKEN_QUOTA.
+    role_token_quota: dict = field(default_factory=dict)
+    max_agents_by_role: dict = field(default_factory=dict)
+    # LH5: 0 means auto = min(max(30, 10% * timeout), 25% * timeout).
+    finalize_grace_seconds: float = 0.0
     max_runtime_verifications: int = 6
     sandbox_timeout_seconds: int = 45
     sandbox_image: str = "python:3.12-slim-bookworm"
@@ -353,9 +390,50 @@ class AgentLoopRunner:
         self._artifact_store = ArtifactStore(self.run_dir / "artifacts")
         self._read_slices_lock = threading.Lock()
         self._read_slices: dict[str, set[tuple]] = {}
+        # LH1 per-role token accounting (thread-safe; shared across parallel subagents).
+        self._role_tokens_lock = threading.Lock()
+        self._role_tokens: dict[str, int] = {}
 
     def _remaining_run_time(self) -> float:
         return self._run_deadline - time.monotonic()
+
+    def _effective_finalize_grace(self) -> float:
+        timeout = float(self.cfg.timeout_seconds or 0)
+        if timeout <= 0:
+            return 0.0
+        try:
+            configured = float(self.cfg.finalize_grace_seconds or 0)
+        except (TypeError, ValueError):
+            configured = 0.0
+        grace = configured if configured > 0 else max(30.0, 0.10 * timeout)
+        return min(grace, timeout * 0.25)
+
+    def _role_quota_fraction(self, role: str) -> float:
+        configured = self.cfg.role_token_quota or {}
+        try:
+            raw = configured.get(role)
+            if raw is None:
+                raw = DEFAULT_ROLE_TOKEN_QUOTA.get(role, 0.0)
+            return max(0.0, min(1.0, float(raw)))
+        except (TypeError, ValueError, AttributeError):
+            return 0.0
+
+    def _role_token_limit(self, role: str) -> int:
+        """Hard per-role token cap derived from max_tokens_total (0 = unlimited)."""
+        total = int(self.cfg.max_tokens_total or 0)
+        if total <= 0:
+            return 0
+        return int(total * self._role_quota_fraction(role))
+
+    def _add_role_tokens(self, role: str, total_tokens: int) -> None:
+        if total_tokens <= 0:
+            return
+        with self._role_tokens_lock:
+            self._role_tokens[role] = self._role_tokens.get(role, 0) + int(total_tokens)
+
+    def _role_tokens_used(self, role: str) -> int:
+        with self._role_tokens_lock:
+            return self._role_tokens.get(role, 0)
 
     def _chat(self, messages: list[dict], tools: list[dict], timeout: float, allow_tools: bool = True) -> dict:
         """Single throttled model-call entry so parallel subagents share one backpressure gate."""
@@ -443,9 +521,9 @@ class AgentLoopRunner:
         for f in facts:
             if f.get("fact_type") == "candidate":
                 st = evaluate_candidate(f, facts, self.cfg.require_record_review)
-                if st in ("unverified", "pending_record", "needs_validation"):
+                if st in ("unverified", "pending_record", "needs_validation", "needs_tiebreak"):
                     return True
-        return False
+        return bool(open_plan_items(facts) or open_questions(facts))
 
     # ---------------------------------------------------------- agent loop
 
@@ -519,32 +597,84 @@ class AgentLoopRunner:
             "spawn_reviewers", "verify_runtime", "report_fact",
         }
         call_seen_steps: dict[str, set[int]] = {}
+        phase = "init"
+
+        def _advance(event: str, detail: str = "") -> str:
+            nonlocal phase
+            nxt = phase_advance(phase, event)
+            if nxt != phase:
+                phase = nxt
+                self.store.record_phase(self.run_id, agent_id, phase, event, detail)
+            return phase
+
+        finalize_notice = [""]
+
+        def _enter_finalize_window(step_no: int, seconds_left: float) -> str:
+            msg = (
+                f"仅剩 {max(0, int(seconds_left))} 秒：已进入收尾宽限窗口，禁止再 spawn 新子代理/复核员，"
+                "请立即汇总已确认结论并调用 finish / finish_subagent（未决项写入 summary 或显式 residual_risk）。"
+            )
+            self.store.record_step(self.run_id, agent_id, step_no, "finalize_window", text=msg)
+            # Never break assistant(tool_calls)->tool pairing: only append a user message
+            # when the transcript is not waiting for tool replies; otherwise carry the
+            # notice inside the next tool result payload.
+            last = messages[-1] if messages else {}
+            if last.get("role") == "user" or (last.get("role") == "assistant" and not last.get("tool_calls")):
+                messages.append({"role": "user", "content": msg})
+            else:
+                finalize_notice[0] = msg
+            return msg
+
+        _advance("start")
+        finalize_grace = self._effective_finalize_grace()
+        finalize_warned = False
+        finalize_window = False
 
         for step_no in range(1, max_steps + 1):
             remaining = agent_deadline - time.monotonic()
             if self.cancel_event.is_set():
+                _advance("cancel")
                 self.store.finish_agent(self.run_id, agent_id, "cancelled", summary="用户停止运行", error="cancelled")
                 return {"ok": False, "agent_id": agent_id, "state": "cancelled", "summary": "已取消", "fact_ids": produced_fact_ids}
             if remaining <= 0 or self._remaining_run_time() <= 0:
+                _advance("timeout")
                 summary = f"达到墙钟截止时间，已记录 {len(produced_fact_ids)} 条已验证事实。"
                 self.store.finish_agent(self.run_id, agent_id, "timeout", summary=summary, error="deadline_exceeded")
                 return {"ok": False, "agent_id": agent_id, "state": "timeout", "summary": summary, "fact_ids": produced_fact_ids}
             if self.tokens.exhausted() or (self.cfg.max_tokens_per_agent > 0 and local_tokens >= self.cfg.max_tokens_per_agent):
+                _advance("budget")
                 summary = f"token 预算触顶强制收口；已记录 {len(produced_fact_ids)} 条已验证事实。"
                 self.store.finish_agent(self.run_id, agent_id, "budget_exhausted", summary=summary, error="token_budget_reached")
                 return {
                     "ok": False, "agent_id": agent_id, "state": "budget_exhausted",
                     "error": "token_budget_reached", "summary": summary, "fact_ids": produced_fact_ids,
                 }
+            # LH1: per-role token quota hard cap (when max_tokens_total > 0).
+            role_limit = self._role_token_limit(role)
+            if role_limit > 0 and self._role_tokens_used(role) >= role_limit:
+                _advance("budget")
+                summary = f"角色 {role} 的 token 配额已用完（{role_limit}）；已记录 {len(produced_fact_ids)} 条已验证事实。"
+                self.store.finish_agent(self.run_id, agent_id, "budget_exhausted", summary=summary, error="role_token_quota_exhausted")
+                return {
+                    "ok": False, "agent_id": agent_id, "state": "budget_exhausted",
+                    "error": "role_token_quota_exhausted", "summary": summary, "fact_ids": produced_fact_ids,
+                }
+            # LH5: finalize grace window — warn once, then block new spawns.
+            if finalize_grace > 0 and remaining <= finalize_grace and not finalize_warned:
+                finalize_warned = True
+                finalize_window = True
+                _enter_finalize_window(step_no, remaining)
 
             # CC1: deterministic working-context trimming before every model call.
             ctx_budget = int(self.cfg.agent_context_token_budget or 0)
             if ctx_budget > 0 and estimate_tokens(messages) > ctx_budget:
+                _advance("compact")
                 messages, ctx_stats = trim_messages_for_budget(
                     messages, ctx_budget,
                     spill=lambda raw: self._artifact_store.put_bytes(raw),
                     keep_recent_tool_turns=int(self.cfg.context_keep_recent_tool_turns),
                 )
+                _advance("resume")
                 self.store.record_step(self.run_id, agent_id, step_no, "context_compacted",
                                        text=json.dumps(ctx_stats, ensure_ascii=False))
                 # CC6 compression telemetry
@@ -567,16 +697,19 @@ class AgentLoopRunner:
                     time.sleep(min(2.0, 0.5 * api_retries))
                     continue
                 err = f"{exc.kind}: {exc}"
+                _advance("error", err)
                 self.store.finish_agent(self.run_id, agent_id, "failed", summary="", error=err)
                 return {"ok": False, "agent_id": agent_id, "state": "failed", "error": err, "summary": "", "fact_ids": produced_fact_ids}
             except Exception as exc:  # custom backends in tests
                 err = f"backend_exception: {type(exc).__name__}: {exc}"
+                _advance("error", err)
                 self.store.finish_agent(self.run_id, agent_id, "failed", error=err)
                 return {"ok": False, "agent_id": agent_id, "state": "failed", "error": err, "summary": "", "fact_ids": produced_fact_ids}
 
             usage = reply.get("usage") or {}
             local_tokens += int(usage.get("total") or 0)
             self.tokens.add(usage)
+            self._add_role_tokens(role, int(usage.get("total") or 0))
             calls = reply.get("tool_calls") or []
             self.store.update_agent_progress(self.run_id, agent_id, usage=usage, step_delta=1, tool_delta=len(calls))
             self.store.record_agent_telemetry(
@@ -603,11 +736,14 @@ class AgentLoopRunner:
                 # Natural text termination: route through finish policy.
                 content = reply.get("content") or ""
                 if is_root:
+                    _advance("finish")
                     fin_res = self._exec_finish(agent_id, content, residual_risk=False)
                     if not fin_res.get("accepted"):
+                        _advance("refused")
                         self.store.record_step(self.run_id, agent_id, step_no, "assistant_text_refused", text=content)
                         messages.append({"role": "user", "content": f"不能直接结束：{fin_res.get('detail')}"})
                         continue
+                    _advance("accepted")
                     final_summary = content
                     break
                 if text_nudges < 1 and role in ("hunter", "verifier", "record_verifier"):
@@ -622,10 +758,18 @@ class AgentLoopRunner:
                         self.store.record_step(self.run_id, agent_id, step_no, "assistant_text_nudge", text=content)
                         messages.append({"role": "user", "content": nudge})
                         continue
+                _advance("finish")
+                _advance("subagent_done")
                 final_summary = content.strip() or f"{role} 返回文本结论（未调用 finish_subagent）。"
                 self.store.record_step(self.run_id, agent_id, step_no, "assistant_text", text=content)
                 break
 
+            _advance("model_ok")
+            remaining_now = agent_deadline - time.monotonic()
+            if finalize_grace > 0 and remaining_now <= finalize_grace and not finalize_warned:
+                finalize_warned = True
+                finalize_window = True
+                _enter_finalize_window(step_no, remaining_now)
             step_results = []
             raw_results = []
             turn_state: dict = {}
@@ -645,13 +789,24 @@ class AgentLoopRunner:
                         }
                     else:
                         seen_steps.add(step_no)
-                        result = self._exec_tool(agent_id, role, depth, is_root, name, args, produced_fact_ids, turn_state=turn_state)
+                        result = self._exec_tool(agent_id, role, depth, is_root, name, args, produced_fact_ids, turn_state=turn_state, finalize_window=finalize_window)
                 else:
-                    result = self._exec_tool(agent_id, role, depth, is_root, name, args, produced_fact_ids, turn_state=turn_state)
+                    result = self._exec_tool(agent_id, role, depth, is_root, name, args, produced_fact_ids, turn_state=turn_state, finalize_window=finalize_window)
                 raw_results.append(result if isinstance(result, dict) else {"value": result})
                 wire_result = {k: v for k, v in raw_results[-1].items() if not k.startswith("_")}
                 if is_root and name in ("query_graph", "query_subgraph", "get_fact", "spawn_subagent", "spawn_subagents", "spawn_reviewers", "coverage_status"):
                     wire_result.setdefault("open_review_obligations", obligations_brief(self._all_facts(), self.cfg.require_record_review))
+                # LH1/LH5: periodic budget + finalize-window hints on every tool result.
+                rl = self._role_token_limit(role)
+                wire_result["budget_remaining"] = {
+                    "steps_left": max(0, max_steps - step_no + 1),
+                    "role": role,
+                    "role_tokens_left": (max(0, rl - self._role_tokens_used(role)) if rl > 0 else None),
+                    "run_tokens_left": (max(0, self.tokens.limit - self.tokens.used) if self.tokens.limit > 0 else None),
+                    "finalize_window": finalize_window,
+                }
+                if finalize_notice[0]:
+                    wire_result["finalize_notice"] = finalize_notice[0]
                 wire_json = json.dumps(wire_result, ensure_ascii=False, default=str, separators=(",", ":"))
                 step_results.append({"name": name, "content": wire_json})
                 # Model-facing tool output goes through capture-once (single
@@ -673,6 +828,7 @@ class AgentLoopRunner:
                 for tc, r in zip(calls, raw_results)
             )
             if finish_accepted:
+                _advance("finish_accepted")
                 final_summary = self._finish_summary
                 break
             sub_done = next(
@@ -680,11 +836,14 @@ class AgentLoopRunner:
                 None,
             )
             if sub_done is not None:
+                _advance("subagent_done")
                 final_summary = sub_done.get("summary") or ""
                 break
+            _advance("tool_ok")
 
         else:
             # Step budget exhausted: one forced no-tools conclusion attempt.
+            _advance("budget")
             forced_text = ""
             remaining = agent_deadline - time.monotonic()
             if remaining > 0 and not self.cancel_event.is_set():
@@ -734,9 +893,18 @@ class AgentLoopRunner:
     def _exec_tool(
         self, agent_id: str, role: str, depth: int, is_root: bool,
         name: str, args: dict, produced_fact_ids: list[str], turn_state: dict | None = None,
+        finalize_window: bool = False,
     ) -> dict:
         args = args if isinstance(args, dict) else {}
         try:
+            if name == "update_plan":
+                if not is_root:
+                    return {"ok": False, "error": "role_forbidden", "detail": "只有 Lead 可以更新审计计划账本。", "retryable": False, "hint": "请直接 report_fact 提交证据，计划由 Lead 维护。"}
+                return self._tool_update_plan(args)
+            if name == "update_question":
+                if not is_root:
+                    return {"ok": False, "error": "role_forbidden", "detail": "只有 Lead 可以更新未决问题账本。", "retryable": False, "hint": "请在结论中说明未决问题，由 Lead 记录。"}
+                return self._tool_update_question(args)
             if name == "list_files":
                 files = self.source.list_files(str(args.get("pattern") or "*"))
                 try:
@@ -810,11 +978,11 @@ class AgentLoopRunner:
                     return {"ok": False, "error": "role_forbidden", "detail": "Lead 负责编排分工，请通过 spawn_subagent 让子代理提交事实。"}
                 return self._tool_report_fact(agent_id, role, args, produced_fact_ids)
             if name in ("spawn_subagent", "spawn_subagents"):
-                return self._tool_spawn(agent_id, role, depth, is_root, name, args)
+                return self._tool_spawn(agent_id, role, depth, is_root, name, args, finalize_window=finalize_window)
             if name == "spawn_reviewers":
                 if not is_root:
                     return {"ok": False, "error": "role_forbidden", "detail": "只有 Lead 可以调用 spawn_reviewers 派发复核门。"}
-                return self._tool_spawn_reviewers(agent_id, role, depth, is_root, args)
+                return self._tool_spawn_reviewers(agent_id, role, depth, is_root, args, finalize_window=finalize_window)
             if name == "verify_runtime":
                 return self._tool_verify_runtime(agent_id, role, args, produced_fact_ids)
             if name == "finish":
@@ -952,6 +1120,50 @@ class AgentLoopRunner:
             out["status"] = evaluate_candidate(n, self._all_facts(), self.cfg.require_record_review)
         return {"ok": True, "fact": out}
 
+    def _tool_update_plan(self, args: dict) -> dict:
+        raw_items = args.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            return {"ok": False, "error": "invalid_plan", "detail": "items 必须是非空数组（每项含 id/text/status）。", "retryable": False}
+        items = []
+        seen_ids = set()
+        for idx, it in enumerate(raw_items[:20]):
+            if not isinstance(it, dict):
+                return {"ok": False, "error": "invalid_plan_item", "detail": f"items[{idx}] 必须是对象", "retryable": False}
+            iid = str(it.get("id") or f"p{idx + 1}").strip()[:40]
+            text = str(it.get("text") or "").strip()[:300]
+            status = str(it.get("status") or "open").strip()
+            if not iid or not text or status not in ("open", "done", "dropped"):
+                return {"ok": False, "error": "invalid_plan_item", "detail": f"items[{idx}] 需要非空 id/text 且 status∈open|done|dropped", "retryable": False}
+            if iid in seen_ids:
+                return {"ok": False, "error": "duplicate_plan_item_id", "detail": f"plan item id 重复: {iid}", "retryable": False}
+            seen_ids.add(iid)
+            ev = [str(x) for x in (it.get("evidence_fact_ids") or [])][:8] if isinstance(it.get("evidence_fact_ids"), list) else []
+            items.append({"id": iid, "text": text, "status": status, "evidence_fact_ids": ev})
+        open_count = sum(1 for it in items if it["status"] == "open")
+        detail = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+        node, created = self.store.add_fact(
+            self.run_id, self.lead_agent_id, "plan",
+            f"审计计划 · {len(items)} 项（open {open_count}）", detail, [],
+            {"items": items, "open_count": open_count},
+        )
+        return {"ok": True, "fact_id": node["id"], "created": created, "item_count": len(items), "open_count": open_count}
+
+    def _tool_update_question(self, args: dict) -> dict:
+        qtext = str(args.get("question") or "").strip()[:500]
+        status = str(args.get("status") or "open").strip()
+        if not qtext or status not in ("open", "resolved", "dropped"):
+            return {"ok": False, "error": "invalid_question", "detail": "question 非空且 status∈open|resolved|dropped。", "retryable": False}
+        qid = str(args.get("question_id") or "").strip()[:60]
+        if not qid:
+            qid = "q_" + hashlib.sha1(qtext.encode("utf-8")).hexdigest()[:8]
+        owner = str(args.get("owner") or "").strip()[:60]
+        node, created = self.store.add_fact(
+            self.run_id, self.lead_agent_id, "open_question",
+            qtext[:120], qtext, [],
+            {"question_id": qid, "owner": owner, "status": status},
+        )
+        return {"ok": True, "fact_id": node["id"], "created": created, "question_id": qid, "status": status}
+
     def _tool_report_fact(self, agent_id: str, role: str, args: dict, produced_fact_ids: list[str]) -> dict:
         if role == "reproducer":
             return {
@@ -1018,7 +1230,7 @@ class AgentLoopRunner:
             }
 
         meta_extra = args.get("meta_extra") if isinstance(args.get("meta_extra"), dict) else {}
-        meta = {k: v for k, v in meta_extra.items() if k not in ("target_fact_id", "decision", "runtime_validated")}
+        meta = {k: v for k, v in meta_extra.items() if k not in ("target_fact_id", "decision", "runtime_validated", "arbitrates_fact_id")}
         meta["runtime_validated"] = False  # v1 static review never claims runtime validation
 
         if ft == "candidate":
@@ -1037,6 +1249,18 @@ class AgentLoopRunner:
                 return {"ok": False, "error": "missing_target_fact_id", "detail": "verdict 必须提供 target_fact_id（candidate 的 fact_id）"}
             if decision == "unresolved":
                 meta.pop("severity", None)  # unresolved findings carry no inflated severity
+            arbitrates = str(args.get("arbitrates_fact_id") or meta_extra.get("arbitrates_fact_id") or "").strip()
+            if arbitrates:
+                av = self.store.get_node(self.run_id, arbitrates)
+                if not av or av.get("kind") != "fact" or av.get("fact_type") != "verdict" \
+                        or (av.get("meta") or {}).get("target_fact_id") != target:
+                    self.store.record_fact_rejection(self.run_id, agent_id, "invalid_arbitrates_fact_id", arbitrates)
+                    return {
+                        "ok": False, "error": "invalid_arbitrates_fact_id",
+                        "detail": "arbitrates_fact_id 必须是同一候选的既有 verdict fact_id",
+                        "retryable": False,
+                    }
+                meta["arbitrates_fact_id"] = arbitrates
             meta["decision"] = decision
             meta["target_fact_id"] = target
             meta["gate"] = "record_review" if role == "record_verifier" else "candidate_review"
@@ -1044,6 +1268,11 @@ class AgentLoopRunner:
         ctx_ids = [str(x) for x in (args.get("context_fact_ids") or [])][:8]
         raw_links = args.get("links") if isinstance(args.get("links"), list) else []
         links = list(raw_links)
+        if ft == "verdict" and meta.get("arbitrates_fact_id") and not any(
+            isinstance(l, dict) and str(l.get("target_fact_id")) == meta["arbitrates_fact_id"]
+            and str(l.get("relation")) == "arbitrates" for l in links
+        ):
+            links.append({"target_fact_id": meta["arbitrates_fact_id"], "relation": "arbitrates"})
         # Auto-link produced conclusions to the context facts this subagent was spawned with.
         if ft != "verdict":
             seen_pairs = {
@@ -1072,52 +1301,80 @@ class AgentLoopRunner:
 
     def _exec_finish(self, agent_id: str, summary: str, residual_risk: bool) -> dict:
         summary = summary.strip() or "Lead 结束审计。"
-        if self.cfg.require_independent_verification and not residual_risk:
+        if not residual_risk:
             all_facts = self._all_facts()
-            unverified, pending_rec = [], []
-            for n in all_facts:
-                if n.get("fact_type") != "candidate":
-                    continue
-                st = evaluate_candidate(n, all_facts, self.cfg.require_record_review)
-                if st == "unverified":
-                    unverified.append(n["id"])
-                elif st == "pending_record":
-                    pending_rec.append(n["id"])
-            if unverified or pending_rec:
+            if self.cfg.require_independent_verification:
+                unverified, pending_rec, tiebreak = [], [], []
+                for n in all_facts:
+                    if n.get("fact_type") != "candidate":
+                        continue
+                    st = evaluate_candidate(n, all_facts, self.cfg.require_record_review)
+                    if st == "unverified":
+                        unverified.append(n["id"])
+                    elif st == "pending_record":
+                        pending_rec.append(n["id"])
+                    elif st == "needs_tiebreak":
+                        tiebreak.append(n["id"])
+                if unverified or pending_rec or tiebreak:
+                    parts = []
+                    if unverified:
+                        parts.append(f"{len(unverified)} 个候选未经候选复核门裁决（fact_ids: {', '.join(unverified[:6])}），请发放 role='verifier'")
+                    if pending_rec:
+                        parts.append(f"{len(pending_rec)} 个候选已过初核但未过记录复核门（fact_ids: {', '.join(pending_rec[:6])}），请发放 role='record_verifier'")
+                    if tiebreak:
+                        parts.append(f"{len(tiebreak)} 个候选存在同门相反裁决冲突（needs_tiebreak，fact_ids: {', '.join(tiebreak[:6])}），需用 spawn_reviewers(gate='tiebreak') 派独立仲裁 verifier 重判并写 arbitrates_fact_id")
+                    detail = (
+                        "；".join(parts)
+                        + "。可直接调用 spawn_reviewers（代码自动按门补齐 context_fact_ids 并小批量派发）完成闭环；若确认不再复核，需显式传 residual_risk=true 将其披露为未验证残余。"
+                    )
+                    self.store.record_step(self.run_id, agent_id, 0, "finish_refused", text=detail)
+                    return {
+                        "ok": False, "accepted": False, "error": "unverified_candidates_remain", "detail": detail,
+                        "open_review_obligations": obligations_brief(all_facts, self.cfg.require_record_review),
+                    }
+            # LH3: open plan items / open questions block a clean finish.
+            open_plan = open_plan_items(all_facts)
+            open_qs = open_questions(all_facts)
+            if open_plan or open_qs:
                 parts = []
-                if unverified:
-                    parts.append(f"{len(unverified)} 个候选未经候选复核门裁决（fact_ids: {', '.join(unverified[:6])}），请发放 role='verifier'")
-                if pending_rec:
-                    parts.append(f"{len(pending_rec)} 个候选已过初核但未过记录复核门（fact_ids: {', '.join(pending_rec[:6])}），请发放 role='record_verifier'")
-                detail = (
-                    "；".join(parts)
-                    + "。可直接调用 spawn_reviewers（代码自动按门补齐 context_fact_ids 并小批量派发）完成闭环；若确认不再复核，需显式传 residual_risk=true 将其披露为未验证残余。"
-                )
+                if open_plan:
+                    parts.append(
+                        f"{len(open_plan)} 个 plan 项仍为 open（{', '.join(str(it.get('id') or '?') for it in open_plan[:6])}），请用 update_plan 标记 done/dropped 或补齐证据"
+                    )
+                if open_qs:
+                    parts.append(
+                        f"{len(open_qs)} 个未决问题仍为 open（{', '.join(q['question_id'] for q in open_qs[:6])}），请用 update_question 关闭或说明残余"
+                    )
+                detail = "；".join(parts) + "；若确认作为残余保留，需显式传 residual_risk=true。"
                 self.store.record_step(self.run_id, agent_id, 0, "finish_refused", text=detail)
                 return {
-                    "ok": False, "accepted": False, "error": "unverified_candidates_remain", "detail": detail,
-                    "open_review_obligations": obligations_brief(all_facts, self.cfg.require_record_review),
+                    "ok": False, "accepted": False, "error": "open_plan_or_questions_remain", "detail": detail,
+                    "open_plan_items": open_plan[:10],
+                    "open_questions": open_qs[:10],
                 }
         self._finish_summary = summary
         self._residual_risk = bool(residual_risk)
         return {"ok": True, "accepted": True, "summary": summary, "residual_risk": self._residual_risk}
 
-    def _tool_spawn_reviewers(self, agent_id: str, role: str, depth: int, is_root: bool, args: dict) -> dict:
+    def _tool_spawn_reviewers(self, agent_id: str, role: str, depth: int, is_root: bool, args: dict, finalize_window: bool = False) -> dict:
         all_facts = self._all_facts()
         obs = review_obligations(all_facts, self.cfg.require_record_review)
         gate_arg = str(args.get("gate") or "auto").strip()
-        if gate_arg not in ("auto", "candidate_review", "record_review"):
-            return {"ok": False, "error": "invalid_gate", "detail": "gate 必须是 auto | candidate_review | record_review"}
+        if gate_arg not in ("auto", "candidate_review", "record_review", "tiebreak"):
+            return {"ok": False, "error": "invalid_gate", "detail": "gate 必须是 auto | candidate_review | record_review | tiebreak"}
 
-        if not obs["candidate_review"] and not obs["record_review"]:
+        if not obs["candidate_review"] and not obs["record_review"] and not obs["tiebreak"]:
             return {
                 "ok": True, "spawned": 0, "gate": gate_arg,
-                "message": "图上没有待完成的复核义务（unverified=0，pending_record=0）。",
+                "message": "图上没有待完成的复核义务（unverified=0，pending_record=0，needs_tiebreak=0）。",
                 "open_review_obligations": obligations_brief(all_facts, self.cfg.require_record_review),
             }
         active_gate = gate_arg
         if gate_arg == "auto":
-            active_gate = "candidate_review" if obs["candidate_review"] else "record_review"
+            active_gate = (
+                "candidate_review" if obs["candidate_review"]
+                else ("record_review" if obs["record_review"] else "tiebreak")
+            )
         pool = obs[active_gate]
         if not pool:
             return {
@@ -1134,12 +1391,19 @@ class AgentLoopRunner:
             return max(lo, min(hi, v))
 
         per_task = _clamped_int(args.get("candidates_per_task"), self.cfg.review_candidates_per_task, 1, 2)
+        if active_gate == "tiebreak":
+            per_task = 1  # one conflicting candidate per independent arbitrator
         max_tasks = _clamped_int(args.get("max_tasks"), 6, 1, max(1, int(self.cfg.max_spawn_tasks_per_call)))
-        reviewer_role = "verifier" if active_gate == "candidate_review" else "record_verifier"
+        reviewer_role = "verifier" if active_gate in ("candidate_review", "tiebreak") else "record_verifier"
         max_attempts = max(1, int(getattr(self.cfg, "max_review_attempts_per_gate", 2) or 2))
         attempts: dict[str, int] = {}
         for a in self.store.list_nodes(self.run_id, "agent"):
             if a.get("role") != reviewer_role:
+                continue
+            is_tie = TIEBREAK_MARKER in str(a.get("mission") or "")
+            if active_gate == "tiebreak" and not is_tie:
+                continue
+            if active_gate != "tiebreak" and is_tie:
                 continue
             for cid in a.get("context_fact_ids") or []:
                 attempts[str(cid)] = attempts.get(str(cid), 0) + 1
@@ -1171,16 +1435,29 @@ class AgentLoopRunner:
                     "每核实完 1 个候选立即用 report_fact(fact_type='verdict', target_fact_id=..., decision='supported'|'rejected'|'unresolved', citations=[逐字代码行]) 签发裁决，"
                     "全部处理完立即 finish_subagent，不要积攒到最后一轮。"
                 )
-            else:
+            elif active_gate == "record_review":
                 mission = (
                     f"图义务自动派发 · 终核门 record_review：独立终审已过初核的候选 {titles}（fact_id={ids}）。"
                     "使命上下文已附候选与初核裁决；请用 read_code_slice 核对引用原文、触发链与初核理由是否一致充分，"
                     "每个候选核对后立即 report_fact(fact_type='verdict', target_fact_id=..., decision='supported'|'rejected'|'unresolved', citations=[逐字代码行])，"
                     "完成即 finish_subagent。你的 supported 才使其成为 confirmed。"
                 )
-            tasks.append({"role": "verifier" if active_gate == "candidate_review" else "record_verifier", "mission": mission, "context_fact_ids": ids})
+            else:
+                conflict_vid = group[0].get("conflict_verdict_id") or ""
+                mission = (
+                    f"图义务自动派发 · 独立仲裁 gate=tiebreak （{TIEBREAK_MARKER}）：候选 {titles}（fact_id={ids}）在同一复核门出现相反裁决（supported 与 rejected 并存），"
+                    "必须由你独立从源码重新判定。不要继承、复述或信任既有 verdict 的理由（上下文只给候选，不给旧裁决）；"
+                    "请用 read_code_slice 重新读取引用区间及周边代码，独立核对触发链/防护与可利用性，"
+                    f"然后调用 report_fact(fact_type='verdict', target_fact_id='{ids[0]}', decision='supported'|'rejected'|'unresolved', "
+                    f"arbitrates_fact_id='{conflict_vid}', citations=[逐字代码行]) 签发仲裁裁决（arbitrates_fact_id 必填：{conflict_vid}），"
+                    "完成即 finish_subagent。"
+                )
+            tasks.append({
+                "role": "verifier" if active_gate in ("candidate_review", "tiebreak") else "record_verifier",
+                "mission": mission, "context_fact_ids": ids,
+            })
 
-        res = self._tool_spawn(agent_id, role, depth, is_root, "spawn_subagents", {"tasks": tasks})
+        res = self._tool_spawn(agent_id, role, depth, is_root, "spawn_subagents", {"tasks": tasks}, finalize_window=finalize_window)
         if isinstance(res, dict):
             fresh = self._all_facts()
             res["gate"] = active_gate
@@ -1346,12 +1623,18 @@ class AgentLoopRunner:
         norm_mission = " ".join(str(mission or "").split()).lower()
         return (str(role or ""), norm_mission, tuple(sorted(str(x) for x in (context_fact_ids or []))))
 
-    def _tool_spawn(self, parent_agent_id: str, role: str, depth: int, is_root: bool, tool_name: str, args: dict) -> dict:
+    def _tool_spawn(self, parent_agent_id: str, role: str, depth: int, is_root: bool, tool_name: str, args: dict, finalize_window: bool = False) -> dict:
         can_spawn = (depth < self.cfg.max_depth) and (is_root or (self.cfg.allow_nested_spawn and role == "hunter")) and self.cfg.max_depth >= 1
         if not can_spawn:
             return {"ok": False, "error": "spawn_depth_limit", "detail": f"当前角色 {role}（depth={depth}）不允许继续发放子 agent（叶子执行层须亲手完成本使命并落库 Fact）。"}
         if self.cancel_event.is_set():
             return {"ok": False, "error": "cancelled"}
+        if finalize_window:
+            return {
+                "ok": False, "error": "finalize_window_active", "retryable": False,
+                "detail": "已进入收尾宽限窗口，禁止再派发新子代理/复核员；请立即汇总已有事实并调用 finish/finish_subagent。",
+                "hint": "不要再 spawn；直接 finish(summary=...) 或在已有结果基础上收口。",
+            }
 
         if tool_name == "spawn_subagent":
             raw_tasks = [{
@@ -1475,6 +1758,13 @@ class AgentLoopRunner:
             # Non-review roles may only use slots left after keeping `reserve` free for
             # review; verifier/record_verifier must leave `repro_reserve` free for a
             # reproducer; reproducer can use any remaining slot.
+            role_caps = {str(k): int(v) for k, v in (self.cfg.max_agents_by_role or {}).items() if str(v).strip().isdigit() or isinstance(v, int)}
+            role_counts: dict[str, int] = {}
+            for a in self.store.list_nodes(self.run_id, "agent"):
+                r_role = str(a.get("role") or "")
+                role_counts[r_role] = role_counts.get(r_role, 0) + 1
+            role_used_batch: dict[str, int] = {}
+            role_quota_blocked = 0
             allowed = []
             other_used = 0
             reviewer_used = 0
@@ -1483,6 +1773,11 @@ class AgentLoopRunner:
             for t in clean_tasks:
                 if len(allowed) >= remaining:
                     break
+                cap = role_caps.get(t["role"])
+                if cap is not None and (role_counts.get(t["role"], 0) + role_used_batch.get(t["role"], 0)) >= cap:
+                    role_quota_blocked += 1
+                    blocked_reason = blocked_reason or "role_quota_reached"
+                    continue
                 if t["role"] == "reproducer":
                     allowed.append(t)
                     repro_used += 1
@@ -1494,14 +1789,17 @@ class AgentLoopRunner:
                         reviewer_used += 1
                     else:
                         blocked_reason = "reproducer_slots_reserved"
+                        continue
                 elif other_used < other_budget:
                     allowed.append(t)
                     other_used += 1
                 else:
                     blocked_reason = "review_slots_reserved"
+                    continue
+                role_used_batch[t["role"]] = role_used_batch.get(t["role"], 0) + 1
             overflow = len(clean_tasks) - len(allowed)
             blocked_by_reserve = (
-                overflow > 0 and blocked_reason == "review_slots_reserved"
+                role_quota_blocked == 0 and blocked_reason == "review_slots_reserved"
                 and other_used >= other_budget and remaining > other_budget
             )
             spawned_nodes = []
@@ -1525,6 +1823,12 @@ class AgentLoopRunner:
                     "reserved_for_review": reserve,
                     "reserved_for_reproducer": repro_reserve,
                     "open_review_obligations": obligations_brief(all_facts, self.cfg.require_record_review),
+                }
+            if role_quota_blocked and role_quota_blocked == len(clean_tasks):
+                return {
+                    "ok": False, "error": "role_quota_reached",
+                    "detail": f"角色配额已满（max_agents_by_role={role_caps}）；无法派发 {[t['role'] for t in clean_tasks][:4]}。",
+                    "retryable": False, "max_agents_by_role": role_caps,
                 }
             if blocked_reason == "reproducer_slots_reserved":
                 return {
@@ -1595,6 +1899,8 @@ class AgentLoopRunner:
             payload["spawned"] = len(spawned_nodes)
         if overflow:
             payload["dropped_by_budget"] = overflow
+        if role_quota_blocked:
+            payload["dropped_by_role_quota"] = role_quota_blocked
         if dropped_ctx:
             payload["dropped_unknown_context_fact_ids"] = dropped_ctx[:10]
         if invalid_tasks:
@@ -1604,6 +1910,8 @@ class AgentLoopRunner:
             single = dict(out[0])
             if overflow:
                 single["dropped_by_budget"] = overflow
+            if role_quota_blocked:
+                single["dropped_by_role_quota"] = role_quota_blocked
             if invalid_tasks:
                 single["dropped_invalid_tasks"] = len(invalid_tasks)
                 single["invalid_task_details"] = invalid_tasks[:5]

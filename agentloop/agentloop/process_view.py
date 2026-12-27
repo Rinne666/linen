@@ -106,6 +106,10 @@ def radial_fact_type(node: dict) -> tuple[str, str | None, str | None]:
         if dec == "rejected":
             return "finding_record", "not_supported", "初核驳回"
         return "finding_record", "needs_validation", "初核未决"
+    if ft == "plan":
+        return "coverage_plan", None, "审计计划"
+    if ft == "open_question":
+        return "coverage_gap", None, "未决问题"
     if ft == "summary":
         return "skill_audit_summary", None, "报告"
     return "note", None, "记录"

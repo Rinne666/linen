@@ -298,7 +298,8 @@ class ReviewObligationDispatchTests(BaseRunnerCase):
             w = r._exec_tool(r.lead_agent_id, "lead", 0, True, "spawn_reviewers", {"gate": "auto"}, [])
             brief = w["open_review_obligations"]
             waves += 1
-        self.assertEqual(brief, {"unverified_count": 0, "pending_record_count": 0, "unverified_sample_ids": [], "pending_record_sample_ids": []})
+        self.assertEqual(brief, {"unverified_count": 0, "pending_record_count": 0, "needs_tiebreak_count": 0,
+                                 "unverified_sample_ids": [], "pending_record_sample_ids": [], "needs_tiebreak_sample_ids": []})
 
     def test_role_boundaries_on_new_tools(self):
         r = self.make_runner()
