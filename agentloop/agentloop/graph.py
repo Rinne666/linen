@@ -455,6 +455,34 @@ class GraphStore:
             })
         self._tx(work)
 
+    def record_checkpoint(self, run_id: str, agent_id: str, step_no: int, artifact_sha: str, phase: str = "tool_exec") -> None:
+        def work():
+            self._emit(run_id, "agent.checkpoint", {
+                "agent_id": agent_id, "step_no": int(step_no), "phase": phase,
+                "artifact_sha": artifact_sha,
+            })
+        self._tx(work)
+
+    def mark_interrupted_agents(self, run_id: str) -> list[str]:
+        """LH2: on resume, mark agents left 'running' by a crash as interrupted."""
+        interrupted: list[str] = []
+
+        def work():
+            for a in self.list_nodes(run_id, "agent"):
+                if a.get("state") != "running":
+                    continue
+                d = dict(a)
+                d["state"] = "interrupted"
+                d["error"] = "process_interrupted"
+                d["finished_at"] = _now()
+                cur = self._conn.execute("SELECT seq FROM nodes WHERE run_id=? AND id=?", (run_id, a["id"])).fetchone()
+                seq = int(cur["seq"]) if cur is not None else 0
+                self._emit(run_id, "agent.interrupted", {"agent_id": a["id"], "role": a.get("role"), "state": "interrupted"})
+                self._update_node(run_id, d, seq + 1)
+                interrupted.append(a["id"])
+        self._tx(work)
+        return interrupted
+
     def record_phase(self, run_id: str, agent_id: str, phase: str, event: str, detail: str = "") -> None:
         """LP1: persist an explicit state-machine transition for replay/resume/tests."""
         def work():

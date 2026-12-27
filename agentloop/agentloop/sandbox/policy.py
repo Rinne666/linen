@@ -150,7 +150,7 @@ class SandboxPolicy:
     them raise :class:`SandboxError` instead of silently degrading.
     """
 
-    image: str = "python:3.12-slim-bookworm"
+    image: str = "python:3.12-slim-bookworm@sha256:392307d22300de8b5986851a12d9176dfc0fc073e65bf6523ebd7dcbeb23564e"
     timeout_seconds: int = 60
     memory: str = "256m"
     cpus: str = "1.0"

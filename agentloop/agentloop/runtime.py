@@ -348,7 +348,7 @@ class RunConfig:
     max_runtime_verifications: int = 6
     max_runtime_attempts_per_candidate: int = 2
     sandbox_timeout_seconds: int = 45
-    sandbox_image: str = "python:3.12-slim-bookworm"
+    sandbox_image: str = "python:3.12-slim-bookworm@sha256:392307d22300de8b5986851a12d9176dfc0fc073e65bf6523ebd7dcbeb23564e"
     sandbox_runtime: str = "runc"
     require_independent_verification: bool = True
     require_record_review: bool = True
@@ -615,15 +615,74 @@ class AgentLoopRunner:
         )
         self._prepared = True
 
-    def run(self) -> dict:
+    @classmethod
+    def resume_run(
+        cls, run_id: str, *, runs_root: str | Path, backend=None, model: str | None = None,
+        api_key: str | None = None, base_url: str | None = None, sandbox_runner=None,
+        config_overrides: dict | None = None,
+    ) -> "AgentLoopRunner":
+        """LH2: rebuild a runner from an existing run ledger without re-freezing source."""
+        run_dir = Path(runs_root) / run_id
+        store = GraphStore(run_dir / "graph.sqlite3")
+        try:
+            run = store.get_run(run_id)
+        finally:
+            store.close()
+        if run is None:
+            raise ValueError(f"run not found: {run_id}")
+        cfg = dict(run.get("config") or {})
+        cfg.update(dict(config_overrides or {}))
+        r = cls(
+            run_id, run.get("goal") or "", run.get("target_dir") or "", run_dir,
+            backend_name=run.get("backend") or "scripted", model=model or run.get("model"),
+            config=cfg, backend=backend, api_key=api_key, base_url=base_url,
+            sandbox_runner=sandbox_runner,
+        )
+        r.source = FrozenSource(Path(run["snapshot_dir"]), run["manifest"], run["source_digest"])
+        r.harness_fingerprint = run.get("harness") or {}
+        r._prepared = True
+        return r
+
+    def resume(self) -> dict:
+        """Continue the Lead loop from the latest checkpoint; interrupted agents are marked."""
+        interrupted = self.store.mark_interrupted_agents(self.run_id)
+        events = self.store.events_since(self.run_id)
+        cps = [
+            e["payload"] for e in events
+            if e["type"] == "agent.checkpoint" and e["payload"].get("agent_id") == self.lead_agent_id
+        ]
+        if not cps:
+            raise ValueError("no lead checkpoint found for this run")
+        cp = cps[-1]
+        try:
+            payload = json.loads(self._artifact_store.get_bytes(cp["artifact_sha"]).decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"checkpoint artifact unreadable: {exc}") from exc
+        if isinstance(payload.get("tool_nonce"), str):
+            self._tool_nonce = payload["tool_nonce"]
+        return self.run(resume_payload={
+            "messages": payload.get("messages") or [],
+            "step_no": int(payload.get("step_no") or cp.get("step_no") or 0),
+            "interrupted": interrupted,
+        })
+
+    def run(self, resume_payload: dict | None = None) -> dict:
         from .report import build_report
 
         self.prepare()
         try:
-            root_result = self._run_agent_loop(
-                agent_id=self.lead_agent_id, role="lead", mission=self.goal,
-                depth=0, parent_id=None, context_fact_ids=[], is_root=True,
-            )
+            if resume_payload:
+                root_result = self._run_agent_loop(
+                    agent_id=self.lead_agent_id, role="lead", mission=self.goal,
+                    depth=0, parent_id=None, context_fact_ids=[], is_root=True,
+                    initial_messages=resume_payload.get("messages") or [],
+                    start_step=int(resume_payload.get("step_no") or 0) + 1,
+                )
+            else:
+                root_result = self._run_agent_loop(
+                    agent_id=self.lead_agent_id, role="lead", mission=self.goal,
+                    depth=0, parent_id=None, context_fact_ids=[], is_root=True,
+                )
             self._drain_background()
             time.sleep(0.05)  # allow parallel child threads to finish teardown writes
 
@@ -687,6 +746,7 @@ class AgentLoopRunner:
     def _run_agent_loop(
         self, agent_id: str, role: str, mission: str, depth: int,
         parent_id: str | None, context_fact_ids: list[str], is_root: bool,
+        initial_messages: list[dict] | None = None, start_step: int = 1,
     ) -> dict:
         default_steps = self.cfg.max_steps_lead if is_root else (min(self.cfg.max_steps_subagent, self.cfg.max_steps_critic) if role == "critic" else self.cfg.max_steps_subagent)
         try:
@@ -755,10 +815,13 @@ class AgentLoopRunner:
         else:
             user_prompt += "\n你是一次性叶子执行子代理，不能继续发放子 agent；请亲手用工具完成本使命、report_fact 落库并 finish_subagent。\n"
 
-        messages: list[dict] = [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
+        if initial_messages:
+            messages: list[dict] = [dict(m) for m in initial_messages]
+        else:
+            messages = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": user_prompt},
+            ]
         produced_fact_ids: list[str] = []
         local_tokens = 0
         final_summary = ""
@@ -799,7 +862,11 @@ class AgentLoopRunner:
                 finalize_notice[0] = msg
             return msg
 
-        _advance("start")
+        if initial_messages:
+            phase = "model_call"
+            self.store.record_step(self.run_id, agent_id, 0, "resumed", text=f"resume from step {start_step}")
+        else:
+            _advance("start")
         finalize_grace = self._effective_finalize_grace()
         finalize_warned = False
         finalize_window = False
@@ -809,7 +876,7 @@ class AgentLoopRunner:
         last_progress = (len(self._all_facts()), len(self.store.coverage_files(self.run_id)[0]))
         convergence_announced = False
 
-        for step_no in range(1, max_steps + 1):
+        for step_no in range(max(1, int(start_step)), max_steps + 1):
             remaining = agent_deadline - time.monotonic()
             if self.cancel_event.is_set():
                 _advance("cancel")
@@ -1107,6 +1174,15 @@ class AgentLoopRunner:
                     "content": wrap_untrusted_output(captured.text, self._tool_nonce),
                 })
             self.store.record_step(self.run_id, agent_id, step_no, "tool_turn", text=reply.get("content") or "", tool_calls=calls, results=step_results)
+            # LH2: durable per-step checkpoint (messages + nonce + step) as a content-addressed artifact.
+            try:
+                cp_sha = self._artifact_store.put_json({
+                    "tool_nonce": self._tool_nonce, "step_no": step_no, "phase": "tool_exec",
+                    "messages": messages,
+                })
+                self.store.record_checkpoint(self.run_id, agent_id, step_no, cp_sha, phase="tool_exec")
+            except Exception:
+                pass
 
             finish_accepted = any(
                 tc["name"] == "finish" and r.get("accepted")

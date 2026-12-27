@@ -114,6 +114,16 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("--truth", required=True, help="Path to evaluator/truth.json (labels need line_ranges)")
     p_score.add_argument("--out", default=None, help="Optional path to write the full evaluation JSON")
 
+    p_bdiff = sub.add_parser("bench-diff", help="Compare two benchmark summary.json files (metric deltas + regression flag)")
+    p_bdiff.add_argument("--prev", required=True)
+    p_bdiff.add_argument("--cur", required=True)
+
+    p_resume = sub.add_parser("resume", help="Resume an interrupted run from its latest Lead checkpoint artifact")
+    p_resume.add_argument("--run-id", required=True)
+    p_resume.add_argument("--runs-root", required=True)
+    p_resume.add_argument("--api-key", default=None)
+    p_resume.add_argument("--base-url", default=None)
+
     p_prune = sub.add_parser("prune", help="Retention pruning for run ledgers: dry-run by default, moves eligible runs to _trash (never deletes)")
     p_prune.add_argument("--runs-root", default=str(Path(".runs")))
     p_prune.add_argument("--older-than-days", type=float, default=30.0)
@@ -137,6 +147,24 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_sandbox_doctor(args)
     if args.cmd == "verify-sandbox":
         return _cmd_verify_sandbox(args)
+    if args.cmd == "bench-diff":
+        from .evaluation import diff_summary
+        prev = json.loads(Path(args.prev).read_text(encoding="utf-8"))
+        cur = json.loads(Path(args.cur).read_text(encoding="utf-8"))
+        print(json.dumps(diff_summary(prev, cur), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "resume":
+        from .runtime import AgentLoopRunner as _ResumeRunner
+        runner = _ResumeRunner.resume_run(
+            args.run_id, runs_root=args.runs_root, api_key=args.api_key, base_url=args.base_url,
+        )
+        report = runner.resume()
+        print(json.dumps({
+            "run_id": report.get("run_id"), "status": report.get("status"),
+            "stop_reason": report.get("stop_reason"),
+            "candidate_counts": report.get("metrics", {}).get("candidate_counts"),
+        }, ensure_ascii=False, indent=2))
+        return 0
     if args.cmd == "prune":
         from .maintenance import prune_runs
         res = prune_runs(args.runs_root, args.older_than_days, apply=bool(args.apply))

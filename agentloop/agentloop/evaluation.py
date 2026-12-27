@@ -26,6 +26,47 @@ MICRO_GOAL = (
 )
 
 
+def _env_float(name: str, default: float = 0.0) -> float:
+    try:
+        return max(0.0, float(__import__("os").environ.get(name, "") or default))
+    except (TypeError, ValueError):
+        return default
+
+
+def diff_summary(prev: dict, cur: dict) -> dict:
+    """BM7: compare two benchmark summary.json files and report metric deltas."""
+    def _totals(obj):
+        return obj.get("totals") or {}
+
+    a, b = _totals(prev), _totals(cur)
+    keys = ("tp_cases", "positives_total", "fp_cases", "negatives_total",
+            "duplicate_candidates", "tokens_total", "cost_usd", "errors")
+    deltas = {}
+    for k in keys:
+        av, bv = a.get(k), b.get(k)
+        if av is None and bv is None:
+            continue
+        try:
+            deltas[k] = round(float(bv or 0) - float(av or 0), 6)
+        except (TypeError, ValueError):
+            deltas[k] = None
+    weights = ("tp_cases", "positives_total", "fp_cases", "negatives_total", "tokens_total")
+    better = all(deltas.get(k, 0) >= 0 for k in ("tp_cases",)) and all(
+        deltas.get(k, 0) <= 0 for k in ("fp_cases", "negatives_total", "duplicate_candidates")
+    )
+    regressed = any(
+        deltas.get(k, 0) < 0 for k in ("tp_cases",)
+    ) or any(deltas.get(k, 0) > 0 for k in ("fp_cases", "duplicate_candidates"))
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "prev_model": prev.get("model"), "cur_model": cur.get("model"),
+        "deltas": deltas,
+        "improved": bool(better and not regressed),
+        "regressed": bool(regressed),
+        "compared_keys": list(weights),
+    }
+
+
 def load_truth(path: str | Path) -> dict:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     labels = data.get("labels")
@@ -166,6 +207,13 @@ def evaluate_report(report: dict, truth: dict) -> dict:
     n_pos, n_neg = len(positive_ids), len(negative_ids)
 
     metrics = report.get("metrics") if isinstance(report.get("metrics"), dict) else {}
+    tokens = metrics.get("tokens") or {}
+    price_prompt = _env_float("AGENTLOOP_PRICE_PROMPT_PER_M")
+    price_completion = _env_float("AGENTLOOP_PRICE_COMPLETION_PER_M")
+    est_cost = (
+        int(tokens.get("prompt") or 0) / 1_000_000 * price_prompt
+        + int(tokens.get("completion") or 0) / 1_000_000 * price_completion
+    )
     prec_den = len(confirmed_tp) + len(confirmed_fp)
     summary = {
         "positives_total": n_pos,
@@ -191,7 +239,12 @@ def evaluate_report(report: dict, truth: dict) -> dict:
         "buckets": {b: len(v) for b, v in buckets.items() if isinstance(v, list)},
         "status": report.get("status"),
         "stop_reason": report.get("stop_reason"),
-        "tokens": metrics.get("tokens") or {},
+        "tokens": tokens,
+        "prompt_cache_hit_tokens": metrics.get("prompt_cache_hit_tokens", 0),
+        "prompt_cache_hit_rate": metrics.get("prompt_cache_hit_rate", 0.0),
+        "estimated_cost_usd": round(est_cost, 6),
+        "price_prompt_per_m": price_prompt,
+        "price_completion_per_m": price_completion,
         "wall_time_seconds": metrics.get("wall_time_seconds"),
         "agents_total": metrics.get("agents_total"),
         "coverage": metrics.get("coverage") or {},
@@ -248,6 +301,7 @@ def run_suite(
     rr = Path(runs_root).resolve() if runs_root else Path("/tmp") / "agentloop-bench-runs"
     rr.mkdir(parents=True, exist_ok=True)
 
+    started_at = time.time()
     entries = []
     for t in suite["targets"]:
         label = str(t["label"])
@@ -300,8 +354,12 @@ def run_suite(
             "negatives_total": sum((e["summary"] or {}).get("negatives_total", 0) for e in entries),
             "duplicate_candidates": sum((e["summary"] or {}).get("duplicate_candidates", 0) for e in entries),
             "tokens_total": sum(((e["summary"] or {}).get("tokens") or {}).get("total", 0) for e in entries),
+            "cost_usd": round(sum(float((e["summary"] or {}).get("estimated_cost_usd") or 0) for e in entries), 6),
             "errors": sum(1 for e in entries if e.get("error")),
         },
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(started_at)),
+        "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "wall_seconds": round(time.time() - started_at, 2),
     }
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     return summary

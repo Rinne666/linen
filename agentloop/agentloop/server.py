@@ -124,6 +124,50 @@ class RunManager:
         t.start()
         return run_id
 
+    def resume_run(self, run_id: str, payload: dict | None = None) -> str:
+        payload = payload if isinstance(payload, dict) else {}
+        with self._lock:
+            if run_id in self._runners:
+                raise ValueError("run is still active")
+        run_dir = self.runs_root / run_id
+        if not (run_dir / "graph.sqlite3").is_file():
+            raise ValueError(f"run not found: {run_id}")
+        cancel_event = threading.Event()
+        runner = AgentLoopRunner.resume_run(
+            run_id, runs_root=self.runs_root,
+            api_key=str(payload.get("api_key") or "").strip() or None,
+            base_url=str(payload.get("base_url") or "").strip() or None,
+            config_overrides=dict(payload.get("config") or {}),
+        )
+        runner.cancel_event = cancel_event
+        with self._lock:
+            self._runners[run_id] = runner
+
+        def work():
+            try:
+                runner.resume()
+            except Exception as exc:
+                try:
+                    from .report import build_report
+                    store = GraphStore(run_dir / "graph.sqlite3")
+                    if store.get_run(run_id) is not None:
+                        report = build_report(store, run_id, "incomplete", f"resume_exception:{type(exc).__name__}", "")
+                        store.finish_run(run_id, "incomplete", f"resume_exception:{type(exc).__name__}", report)
+                        (run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                        (run_dir / "report.md").write_text(report["markdown"], encoding="utf-8")
+                    store.close()
+                except Exception:
+                    pass
+            finally:
+                with self._lock:
+                    self._runners.pop(run_id, None)
+
+        t = threading.Thread(target=work, name=f"agentloop-resume-{run_id}", daemon=True)
+        with self._lock:
+            self._threads[run_id] = t
+        t.start()
+        return run_id
+
     def stop_run(self, run_id: str) -> dict:
         with self._lock:
             runner = self._runners.get(run_id)
@@ -886,6 +930,12 @@ def make_handler(
                         ok = manager.registry.delete_project(pid)
                         self._json(200 if ok else 404, {"ok": ok})
                         return
+                if path.startswith("/api/runs/") and path.endswith("/resume"):
+                    run_id = path.strip("/").split("/")[2]
+                    body = self._read_json()
+                    rid = manager.resume_run(run_id, body if isinstance(body, dict) else {})
+                    self._json(202, {"ok": True, "run_id": rid, "status": "resuming"})
+                    return
                 if path.startswith("/api/runs/") and path.endswith("/stop"):
                     run_id = path.strip("/").split("/")[2]
                     res = manager.stop_run(run_id)
