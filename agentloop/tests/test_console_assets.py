@@ -49,7 +49,9 @@ class ConsoleAssetTests(unittest.TestCase):
                                "/static/app.js", "/static/audit-radial.js",
                                "/static/views/radial.js", "/static/views/workbench.js",
                                "/static/views/tools.js", "/static/views/skills.js",
+                               "/static/views/extensions.js",
                                "href=\"#/settings/tools\"", "href=\"#/settings/skills\"",
+                               "href=\"#/settings/extensions\"", "data-nav=\"extensions\"",
                                "/static/views/run.js", "href=\"#/workbench\"",
                                "data-nav=\"overview\"", "data-nav=\"findings\"", "data-nav=\"workbench\""):
                     self.assertIn(needle, shell, needle)
@@ -58,10 +60,17 @@ class ConsoleAssetTests(unittest.TestCase):
                           "/static/views/radial.js", "/static/views/workbench.js",
                           "/static/views/run.js", "/static/views/findings.js",
                           "/static/views/settings.js", "/static/views/tools.js",
-                          "/static/views/skills.js"):
+                          "/static/views/skills.js", "/static/views/extensions.js"):
                     s, body = self._get(base, p)
                     self.assertEqual(s, 200, p)
                     self.assertGreater(len(body), 50, p)
+                s, ext_js = self._get(base, "/static/views/extensions.js")
+                self.assertEqual(s, 200)
+                self.assertIn('A.register("extensions"', ext_js)
+                self.assertIn("/api/extensions", ext_js)
+                s, app_js = self._get(base, "/static/app.js")
+                self.assertIn('view: "extensions"', app_js)
+                self.assertIn('resolved.view === "extensions"', app_js)
                 # Workbench merged into the console: legacy URLs redirect to in-console routes.
                 code, headers, _ = self._get_no_redirect(base, "/workbench")
                 self.assertEqual(code, 302)

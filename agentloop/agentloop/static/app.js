@@ -150,6 +150,7 @@
     if (resolved.view === "workbench") return "workbench";
     if (resolved.view === "tools") return "tools";
     if (resolved.view === "skills") return "skills";
+    if (resolved.view === "extensions") return "extensions";
     if (resolved.view === "findings") return "findings";
     if (resolved.view === "settings") {
       var t = resolved.params && resolved.params.tab;
@@ -198,6 +199,7 @@
     if (head === "settings") {
       if (p[1] === "tools") return { view: "tools", params: {}, root: "tools" };
       if (p[1] === "skills") return { view: "skills", params: {}, root: "skills" };
+      if (p[1] === "extensions") return { view: "extensions", params: {}, root: "extensions" };
       return { view: "settings", params: { tab: p[1] || "providers" }, root: "settings" };
     }
     if (head === "login") {

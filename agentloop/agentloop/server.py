@@ -378,6 +378,7 @@ STATIC_FILES = {
     "/static/views/settings.js": ("views/settings.js", "text/javascript; charset=utf-8"),
     "/static/views/tools.js": ("views/tools.js", "text/javascript; charset=utf-8"),
     "/static/views/skills.js": ("views/skills.js", "text/javascript; charset=utf-8"),
+    "/static/views/extensions.js": ("views/extensions.js", "text/javascript; charset=utf-8"),
     "/static/demo/audit-radial-sim-a.json": ("demo/audit-radial-sim-a.json", "application/json; charset=utf-8"),
     "/static/demo/audit-radial-sim-b.json": ("demo/audit-radial-sim-b.json", "application/json; charset=utf-8"),
     "/static/demo/audit-radial-sim-c.json": ("demo/audit-radial-sim-c.json", "application/json; charset=utf-8"),
