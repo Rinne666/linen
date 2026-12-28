@@ -289,8 +289,8 @@ class ReviewObligationDispatchTests(BaseRunnerCase):
 
         r._run_agent_loop = spy2
         w1 = r._exec_tool(r.lead_agent_id, "lead", 0, True, "spawn_reviewers", {"gate": "auto", "candidates_per_task": 99}, [])
-        # per_task hard-capped at 2 -> sizes [2, 1]; scripted reviewer may leave part of multi-candidate batch unfinished
-        self.assertEqual(seen, [2, 1])
+        # per_task hard-capped at 2 -> batch sizes {2, 1} (threads finish in either order)
+        self.assertEqual(sorted(seen), [1, 2])
         brief = w1["open_review_obligations"]
         waves = 0
         while brief["unverified_count"] or brief["pending_record_count"]:

@@ -85,6 +85,19 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--target", default=None)
     p_serve.add_argument("--auth", action="store_true", help="enable single-admin login (also AGENTLOOP_AUTH=1)")
     p_serve.add_argument("--allow-insecure-bind", action="store_true", help="explicitly allow binding non-loopback without auth (dangerous)")
+    p_serve.add_argument("--plugins-root", default=None, help="Plugin bundles directory (default agentloop/plugins or AGENTLOOP_PLUGINS_DIR)")
+    p_serve.add_argument("--mcp-config", default=None, help="MCP servers JSON (default agentloop/mcp_servers.json or AGENTLOOP_MCP_CONFIG)")
+
+    p_plug = sub.add_parser("plugins", help="Inspect and trust plugin bundles (plugin.json + optional skills/ + mcp.json)")
+    p_plug.add_argument("action", choices=["list", "trust", "untrust"])
+    p_plug.add_argument("name", nargs="?", default=None, help="Plugin name (required for trust/untrust)")
+    p_plug.add_argument("--runs-root", default=str(Path(__file__).resolve().parent.parent / ".runs"))
+    p_plug.add_argument("--plugins-root", default=None)
+
+    p_mcp = sub.add_parser("mcp-probe", help="Connect configured MCP servers, print exposed tool status, and exit")
+    p_mcp.add_argument("--runs-root", default=str(Path(__file__).resolve().parent.parent / ".runs"))
+    p_mcp.add_argument("--plugins-root", default=None)
+    p_mcp.add_argument("--config", default=None, help="MCP config JSON path (default agentloop/mcp_servers.json or AGENTLOOP_MCP_CONFIG)")
 
     p_run = sub.add_parser("run", help="Run one audit in the foreground and print the report")
     p_run.add_argument("--target", default=str(Path(__file__).resolve().parent.parent / "examples" / "sample_target"))
@@ -195,6 +208,42 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary["totals"], ensure_ascii=False))
         return 0 if summary["totals"]["errors"] == 0 else 2
 
+    if args.cmd == "plugins":
+        from .capabilities import CapabilityStore
+        from .plugins import PluginManager
+        pm = PluginManager(args.plugins_root, runs_root=args.runs_root)
+        if args.action == "list":
+            scan = pm.scan()
+            print(json.dumps({
+                "plugins": scan["plugins"],
+                "trust_store": str(pm.trust_path),
+            }, ensure_ascii=False, indent=2))
+            return 0
+        if not args.name:
+            print("error: plugin name is required for trust/untrust", file=sys.stderr)
+            return 2
+        if args.action == "trust":
+            try:
+                res = pm.trust(args.name)
+            except (ValueError, FileNotFoundError) as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            CapabilityStore(args.runs_root).record_audit("plugin", args.name, "trust", res.get("sha256", ""), actor="cli")
+            print(json.dumps(res, ensure_ascii=False))
+            return 0
+        existed = pm.untrust(args.name)
+        if existed:
+            CapabilityStore(args.runs_root).record_audit("plugin", args.name, "untrust", "", actor="cli")
+        print(json.dumps({"name": args.name, "removed": bool(existed)}, ensure_ascii=False))
+        return 0
+    if args.cmd == "mcp-probe":
+        from .extensions import ExtensionRuntime
+        ext = ExtensionRuntime(args.runs_root, plugins_root=args.plugins_root, mcp_config=args.config).connect()
+        try:
+            print(json.dumps(ext.status(), ensure_ascii=False, indent=2))
+        finally:
+            ext.close()
+        return 0
     if args.cmd == "serve":
         from .server import create_server
         try:
@@ -202,6 +251,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.host, args.port, runs_root=args.runs_root, default_target=args.target,
                 auth_enabled=True if getattr(args, "auth", False) else None,
                 allow_insecure_bind=bool(getattr(args, "allow_insecure_bind", False)),
+                plugins_root=args.plugins_root, mcp_config=args.mcp_config,
             )
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)

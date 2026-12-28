@@ -76,7 +76,7 @@
       var pageHead = h("div", { class: "page-head" },
         h("div", { class: "titles" },
           h("h2", { text: "技能库" }),
-          h("div", { class: "sub", text: "SKILL.md 审计方法资产（agentskills.io 风格 frontmatter，支持多文件）；运行时 Skill 元工具与按角色可见性尚未接入，当前作为可编辑参考库。" })
+          h("div", { class: "sub", text: "SKILL.md 审计方法资产（agentskills.io 风格 frontmatter，支持多文件）；运行时已接入渐进披露：agent 初始只看到名称+描述目录，正文通过 read_skill / read_skill_file 按需读取，技能只提供方法、不构成证据也不授予权限。" })
         ),
         h("div", { class: "page-actions" },
           h("button", { type: "button", class: "btn", text: "刷新", onclick: function () { reloadAll().catch(showErr); } }),

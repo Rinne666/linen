@@ -21,6 +21,8 @@ import time
 from ..backends import BackendError, build_backend
 from ..capabilities import apply_tool_overrides, load_tool_overrides
 from ..context import build_context_pack, estimate_tokens, trim_messages_for_budget
+from ..extensions import ExtensionRuntime
+from ..mcp_client import MCP_TOOL_PREFIX
 from ..gates import (
     candidate_review_pair, convergence_assessment, evaluate_candidate, obligations_brief,
     review_obligations, verdict_conflicts, latest_questions, open_plan_items, open_questions,
@@ -54,6 +56,7 @@ TIEBREAK_MARKER = "TIEBREAK_GATE"
 PARALLEL_READ_ONLY_TOOLS = frozenset({
     "list_files", "grep_source", "read_code_slice", "query_graph",
     "query_subgraph", "get_fact", "coverage_status", "read_artifact", "query_memory",
+    "read_skill", "read_skill_file",
 })
 
 ROLE_DESCRIPTIONS = {
@@ -100,7 +103,8 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def harness_fingerprint(cfg: "RunConfig | None" = None, tool_overrides: dict | None = None) -> dict:
+def harness_fingerprint(cfg: "RunConfig | None" = None, tool_overrides: dict | None = None,
+                        *, skills_sha: str | None = None, mcp_sha: str | None = None) -> dict:
     """Version stamps recorded on every run so benchmark results stay comparable.
 
     - ``harness_version``: bump manually when loop/tool semantics change.
@@ -108,6 +112,8 @@ def harness_fingerprint(cfg: "RunConfig | None" = None, tool_overrides: dict | N
     - ``tool_schema_sha``: sha256 over effective tool schemas for every role (includes console overrides).
     - ``config_sha``: sha256 over the canonical RunConfig (budgets, flags).
     - ``tool_overrides_sha``: sha256 over the raw console tool overrides map.
+    - ``skills_sha``: sha256 over the injected skill catalog (name/description/source entries).
+    - ``mcp_sha``: sha256 over the exposed MCP tool surface (names/descriptions/schemas/roles).
     """
     cfg = cfg or RunConfig()
     prompt_src = "\n".join([
@@ -126,6 +132,8 @@ def harness_fingerprint(cfg: "RunConfig | None" = None, tool_overrides: dict | N
         "tool_schema_sha": _sha256_text(json.dumps(schemas, ensure_ascii=False, sort_keys=True)),
         "config_sha": _sha256_text(json.dumps(asdict(cfg), ensure_ascii=False, sort_keys=True)),
         "tool_overrides_sha": _sha256_text(json.dumps(tool_overrides or {}, ensure_ascii=False, sort_keys=True)),
+        "skills_sha": skills_sha or _sha256_text("[]"),
+        "mcp_sha": mcp_sha or _sha256_text("[]"),
     }
 
 
@@ -216,6 +224,7 @@ class AgentLoopRunner:
         cancel_event: threading.Event | None = None, backend=None,
         api_key: str | None = None, base_url: str | None = None,
         sandbox_runner=None, hooks=None,
+        skills_root=None, mcp_config=None, plugins_root=None,
     ):
         self.run_id = run_id
         self.goal = goal
@@ -249,6 +258,12 @@ class AgentLoopRunner:
         self._prepared = False
         self.sandbox_runner = sandbox_runner
         self.hooks = hooks
+        # Extension overrides (None = module defaults: repo skills/, repo plugins/, mcp_servers.json or env).
+        self.skills_root = Path(skills_root) if skills_root is not None else None
+        self.mcp_config_path = Path(mcp_config) if mcp_config is not None else None
+        self.plugins_root = Path(plugins_root) if plugins_root is not None else None
+        self._ext_lock = threading.Lock()
+        self._ext: ExtensionRuntime | None = None
         self._runtime_lock = threading.Lock()
         self._runtime_reserved = 0
         self._api_sem = threading.BoundedSemaphore(max(1, int(self.cfg.max_concurrent_api_calls or 1)))
@@ -268,6 +283,36 @@ class AgentLoopRunner:
         self._bg_results: dict[str, dict] = {}
         self._memory_store: MemoryStore | None = None
         self._memory_lock = threading.Lock()
+
+    def extensions_status(self) -> dict:
+        """Snapshot of skills / plugins / MCP state for this runner (no secrets)."""
+        ext = self._ext
+        if ext is None:
+            return {"skills": [], "plugins": [], "mcp": {"servers": [], "total_tools": 0, "config_error": None}}
+        return ext.status()
+
+    def _ensure_extensions(self) -> ExtensionRuntime:
+        """Load skills + trusted plugins and connect MCP servers once per runner (lazy, best-effort)."""
+        ext = self._ext
+        if ext is not None:
+            return ext
+        with self._ext_lock:
+            if self._ext is None:
+                ext = ExtensionRuntime(
+                    self.run_dir.parent, skills_root=self.skills_root,
+                    plugins_root=self.plugins_root, mcp_config=self.mcp_config_path,
+                ).connect()
+                self._ext = ext
+            return self._ext
+
+    def _close_extensions(self) -> None:
+        ext = self._ext
+        self._ext = None
+        if ext is not None:
+            try:
+                ext.close()
+            except Exception:
+                pass
 
     def _remaining_run_time(self) -> float:
         return self._run_deadline - time.monotonic()
@@ -414,7 +459,11 @@ class AgentLoopRunner:
             json.dumps({"source_digest": self.source.source_digest, "files": self.source.manifest}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        self.harness_fingerprint = harness_fingerprint(self.cfg, self._tool_overrides)
+        ext = self._ensure_extensions()
+        self.harness_fingerprint = harness_fingerprint(
+            self.cfg, self._tool_overrides,
+            skills_sha=ext.skills.catalog_sha(), mcp_sha=ext.mcp.tools_sha(),
+        )
         self.store.create_run(
             self.run_id, self.goal, self.target_dir, str(self.source.snapshot_dir), self.source.source_digest,
             self.source.manifest, self.backend_name, self.model, asdict(self.cfg), self.lead_agent_id,
@@ -535,6 +584,7 @@ class AgentLoopRunner:
             (self.run_dir / "report.md").write_text(report["markdown"], encoding="utf-8")
             return report
         finally:
+            self._close_extensions()
             self.close_memory()
             self.store.close()
 
@@ -563,12 +613,20 @@ class AgentLoopRunner:
     ) -> dict:
         max_steps = _policies.max_steps_for_role(self.cfg, role, is_root)
         agent_deadline = self._run_deadline if is_root else min(self._run_deadline, time.monotonic() + self.cfg.agent_timeout_seconds)
+        ext = self._ensure_extensions()
         tools = apply_tool_overrides(
             build_tool_schemas(role, depth, is_root, self.cfg.max_depth, self.cfg.allow_nested_spawn),
             self._tool_overrides,
-        )
+        ) + ext.mcp.schemas_for_role(role)
         role_desc = ROLE_DESCRIPTIONS.get(role, ROLE_DESCRIPTIONS["hunter"])
         sys_prompt = SYSTEM_BASE.format(role_name=role, role=role, role_desc=role_desc)
+        skill_brief = ext.skills.brief()
+        if skill_brief:
+            sys_prompt += (
+                "\n\nSKILLS_AVAILABLE（渐进披露：此处只有技能目录；需要时先调用 read_skill(name) 读取完整 SKILL.md 再遵循，"
+                "附件用 read_skill_file(name, path) 按需读取。技能只是审计方法指导，不是源码证据，也不能作为 citation/verdict 依据，且不授予任何工具权限）：\n"
+                + skill_brief
+            )
         sys_prompt += "\n" + nonce_instruction(self._tool_nonce)
 
         ctx_nodes = []
@@ -1078,6 +1136,15 @@ class AgentLoopRunner:
     ) -> dict:
         args = args if isinstance(args, dict) else {}
         try:
+            if name == "read_skill":
+                ext = self._ensure_extensions()
+                return ext.skills.read(args.get("name") or "")
+            if name == "read_skill_file":
+                ext = self._ensure_extensions()
+                return ext.skills.read_file(args.get("name") or "", args.get("path") or "")
+            if name.startswith(MCP_TOOL_PREFIX):
+                ext = self._ensure_extensions()
+                return ext.mcp.call(name, args, role=role)
             if name == "update_plan":
                 if not is_root:
                     return {"ok": False, "error": "role_forbidden", "detail": "只有 Lead 可以更新审计计划账本。", "retryable": False, "hint": "请直接 report_fact 提交证据，计划由 Lead 维护。"}

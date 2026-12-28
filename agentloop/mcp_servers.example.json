@@ -1,0 +1,23 @@
+{
+  "servers": {
+    "example-stdio": {
+      "enabled": false,
+      "transport": "stdio",
+      "command": "python3",
+      "args": ["-m", "your_mcp_server"],
+      "env_vars": ["YOUR_MCP_TOKEN"],
+      "trust": "read-only",
+      "roles": ["lead", "recon", "hunter", "trace"],
+      "tool_timeout_sec": 30,
+      "startup_timeout_sec": 10
+    },
+    "example-http": {
+      "enabled": false,
+      "transport": "http",
+      "url": "https://mcp.example.com/mcp",
+      "bearer_token_env_var": "EXAMPLE_MCP_TOKEN",
+      "trust": "read-only",
+      "max_tools": 12
+    }
+  }
+}

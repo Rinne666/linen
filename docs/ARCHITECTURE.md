@@ -122,7 +122,7 @@
 
 ## 8. 测试分层
 
-- `make test`（默认离线）：172 个测试，169 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
+- `make test`（默认离线）：189 个测试，186 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
 - `make test-docker`（`AGENTLOOP_DOCKER_TESTS=1`）：在真实 Docker 上运行 shipped `sqli_diff.json` CLI、直接差分三反例（有效 PoC / 自印 marker / 崩溃补丁）以及完整 scripted 静态审计 + reproducer 角色运行时验证闭环，并断言无残留 `agentloop-sbx` 容器。
 
 
@@ -131,5 +131,12 @@
 - **上下文预算（CC1）**：`agentloop/context.py` 纯函数 `trim_messages_for_budget` 在每次模型调用前按 `agent_context_token_budget`（默认 80k）确定性裁剪：旧 tool 结果归档为 artifact 并用可信占位符替换 → 截断旧 assistant 文本 → 整组丢弃最旧轮次；系统提示、初始 mission 与最近 `context_keep_recent_tool_turns` 轮永不改动，`tool_calls` 与其 tool 回复成对保留。
 - **候选指纹去重（MA1）**：`GraphStore._find_duplicate_candidate` 按引用行集合覆盖率（≥0.75）归并同源候选；CWE 不兼容时仅在标题字符二元组 Jaccard ≥0.25（措辞高度相似）时归并，避免把同位置的无关漏洞类混为一谈；归并写 `candidate.deduplicated` 事件。
 - **派发与调用治理**：复核保留槽位（`review_reserve_agents`，OR1）、相同任务不重复派发（OR3）、全局模型调用信号量（`max_concurrent_api_calls`，OR5）、重复工具调用护栏（LP2：同签名在第三回合被拒，返回 `retryable=false` + hint）、统一错误提示字段（LP4）。
-- **版本指纹（HR6）**：`runs.harness_json` / 报告 `harness` / `run.created` 事件记录 `harness_version`、`prompt_sha`、`tool_schema_sha`、`config_sha`、`tool_overrides_sha`；旧账本自动迁移加列。
+- **版本指纹（HR6）**：`runs.harness_json` / 报告 `harness` / `run.created` 事件记录 `harness_version`、`prompt_sha`、`tool_schema_sha`、`config_sha`、`tool_overrides_sha`、`skills_sha`、`mcp_sha`；旧账本自动迁移加列。
 - **评测器**：`agentloop/evaluation.py` 把报告候选按引用行区间映射到 `truth.json` 的 `line_ranges`，输出 TP/FP/FN/TN、重复候选、out-of-scope 与 tokens；`score` / `benchmark` CLI 与 `make bench` 固化微基准流程。
+
+## 10. 扩展适配（Skill / MCP / Plugin v1）
+
+- **Skill 渐进披露**：`skills_runtime.py` 只读扫描 `skills/` 与已信任插件的 `skills/`，仅把通过 frontmatter（`name` + `description`）与名字正则校验的条目做成 ≤1800 字符的 `SKILLS_AVAILABLE` 目录注入 system prompt；正文与附件分别由只读工具 `read_skill` / `read_skill_file` 按需返回（附件路径限 skill 目录内、禁 `..`/绝对路径/symlink、≤64 KiB 文本）。技能文本永远不是源码证据，也不改变任何权限。
+- **MCP 适配器**：`mcp_client.py` 用 stdlib 实现 JSON-RPC 2.0 客户端（stdio 换行分隔 JSON；Streamable HTTP 支持 JSON/SSE 回复与 `Mcp-Session-Id`），生命周期 `initialize → notifications/initialized → tools/list（游标分页）→ tools/call（超时）→ close`。配置来自本地 `mcp_servers.json`（或 `AGENTLOOP_MCP_CONFIG`）与已信任插件 `mcp.json`，无 HTTP 写接口；stdio 子进程环境仅 `PATH` + 声明的 `env_vars`；远程地址强制 https、禁止 URL 内凭据与内联 headers/env。工具名 `mcp__<server>__<tool>`（非法字符替换、>64 字符截断加哈希），`inputSchema` 转成模型 `parameters`（>16KB 的 schema 跳过）。默认 `trust=read-only` 仅暴露 `annotations.readOnlyHint=true` 的 MCP 工具，`trust=full` 需显式声明；`enabled_tools`/`disabled_tools`/`max_tools` 裁剪工具面（每 server ≤12、全局 ≤32）。**角色硬约束**：MCP 工具只发给 `lead/recon/hunter/trace`，`verifier`/`record_verifier`/`critic`/`reproducer` 的 schema 中永远没有 MCP 工具，直接调用返回 `role_forbidden`。MCP 工具不进同轮只读并发集合，输出走既有 `capture_once` + `wrap_untrusted_output` 包络。
+- **Plugin 信任**：`plugins/<name>/plugin.json` + 可选 `skills/`、`mcp.json`；信任是整棵组件树（manifest + mcp.json + skills 文件）的 SHA-256，存于 `<runs_root>/_settings/plugins.json`（0600）。未信任 / 哈希不匹配（`changed`）/ 无效的插件**不加载任何组件**；`plugins trust <name>` 记录信任并写能力审计，`plugins untrust` 撤销。插件技能名 `<plugin>:<skill>`，插件 MCP server 名 `plugin-<plugin>-<server>`（与项目配置重名时项目配置优先）。
+- **可观测与指纹**：`extensions.py` 提供每 run 的 `ExtensionRuntime` 与无副作用的 `extension_overview`（`GET /api/extensions`，脱敏：无 env 值、无 token、URL 去 query）。`harness_fingerprint` 增加 `skills_sha`（技能目录集合哈希）与 `mcp_sha`（暴露工具面哈希），保证基准结果可比较。

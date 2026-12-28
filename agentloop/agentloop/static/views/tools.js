@@ -16,7 +16,7 @@
   A.register("tools", {
     title: "工具目录",
     render: async function (root) {
-      var state = { tools: [], roles: [], audit: [], mode: "all", role: "all", q: "" };
+      var state = { tools: [], roles: [], audit: [], ext: null, mode: "all", role: "all", q: "" };
 
       var pageHead = h("div", { class: "page-head" },
         h("div", { class: "titles" },
@@ -39,7 +39,8 @@
       filterRow.append(searchInput, roleSel, modeChips, countEl);
       var gridHost = h("div");
       var auditHost = h("div", { class: "panel" });
-      root.replaceChildren(pageHead, statsHost, filterBar, gridHost, auditHost);
+      var extHost = h("div", { class: "panel" });
+      root.replaceChildren(pageHead, statsHost, filterBar, gridHost, auditHost, extHost);
 
       function showErr(err) {
         if (err && err.status === 401) return;
@@ -308,10 +309,55 @@
         renderAudit();
       }
 
+      function renderExt() {
+        var ext = state.ext;
+        if (!ext) { extHost.replaceChildren(); return; }
+        var mcp = ext.mcp || {};
+        var servers = mcp.servers || [];
+        var plugins = ext.plugins || [];
+        var rows = servers.map(function (s) {
+          return h("tr", {},
+            h("td", {}, h("span", { class: "mono", text: s.name })),
+            h("td", { class: "mono muted", text: s.transport }),
+            h("td", {}, pill(s.trust === "full" ? "full" : "read-only", s.trust === "full" ? "warn" : ""), s.enabled ? null : pill("disabled", "")),
+            h("td", { class: "mono muted", text: (s.roles || []).join(", ") }),
+            h("td", { class: "sub", text: s.transport === "stdio" ? ((s.command || "") + " " + (s.args || []).join(" ")) : (s.url || "") })
+          );
+        });
+        var body = [];
+        if (mcp.config_error) body.push(h("div", { class: "sub", text: "MCP 配置错误：" + mcp.config_error }));
+        if (rows.length) {
+          body.push(h("div", { class: "tbl-wrap", style: "max-height:220px" }, h("table", { class: "tbl" },
+            h("thead", {}, h("tr", {}, h("th", { text: "MCP server" }), h("th", { text: "传输" }),
+              h("th", { text: "信任" }), h("th", { text: "可见角色" }), h("th", { text: "命令 / URL" }))),
+            h("tbody", {}, rows)
+          )));
+        } else {
+          body.push(h("div", { class: "sub", text: "未配置 MCP server（在 agentloop/mcp_servers.json 声明，或用 AGENTLOOP_MCP_CONFIG 指定）；默认 trust=read-only，且工具仅对 lead/recon/hunter/trace 可见。" }));
+        }
+        if (plugins.length) {
+          body.push(h("div", { class: "sub", style: "margin-top:8px", text: "插件：" + plugins.map(function (p) { return p.name + "（" + p.state + "）"; }).join("、") }));
+        }
+        extHost.replaceChildren(
+          h("div", { class: "panel-h" },
+            h("span", { text: "扩展（只读）：技能目录 / MCP server / 插件" }),
+            h("span", { class: "spacer" }),
+            h("span", { class: "sub", text: "技能 " + (((ext.skills || {}).catalog || []).length) + " · MCP " + servers.length + " · 插件 " + plugins.length })
+          ),
+          h("div", { class: "panel-b" }, body)
+        );
+      }
+
       async function load() {
         var data = await api("/api/tools");
         state.tools = data.tools || [];
         state.roles = data.roles || [];
+        try {
+          state.ext = await api("/api/extensions");
+        } catch (e) {
+          state.ext = null;
+        }
+        renderExt();
         roleSel.replaceChildren.apply(roleSel, [h("option", { value: "all", text: "全部角色" })].concat(
           state.roles.map(function (r) { return h("option", { value: r.role, text: r.role }); })
         ));

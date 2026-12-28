@@ -17,3 +17,7 @@ dist/
 agentloop/.runs/
 .sandbox-artifacts/
 .sandbox-work/
+
+# local extension config / installed plugin bundles (examples stay tracked)
+agentloop/mcp_servers.json
+agentloop/plugins/

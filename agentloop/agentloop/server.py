@@ -30,11 +30,16 @@ DEFAULT_GOAL = "对示例商城源码执行一次多子代理安全审计：侦�
 
 
 class RunManager:
-    def __init__(self, runs_root: str | Path, default_target: str | Path):
+    def __init__(self, runs_root: str | Path, default_target: str | Path,
+                 skills_root: str | Path | None = None, plugins_root: str | Path | None = None,
+                 mcp_config: str | Path | None = None):
         self.runs_root = Path(runs_root)
         self.runs_root.mkdir(parents=True, exist_ok=True)
         self.repos_root = self.runs_root / "_repos"
         self.default_target = str(Path(default_target).resolve())
+        self.skills_root = Path(skills_root) if skills_root is not None else None
+        self.plugins_root = Path(plugins_root) if plugins_root is not None else None
+        self.mcp_config = Path(mcp_config) if mcp_config is not None else None
         self._lock = threading.Lock()
         self._runners: dict[str, AgentLoopRunner] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -88,6 +93,7 @@ class RunManager:
             run_id, goal, target_dir, run_dir, backend_name=backend, model=model,
             config=cfg, cancel_event=cancel_event,
             api_key=api_key, base_url=base_url,
+            skills_root=self.skills_root, mcp_config=self.mcp_config, plugins_root=self.plugins_root,
         )
         runner.prepare()
         self.registry.assign_new_run(
@@ -394,6 +400,7 @@ def make_handler(
     manager: RunManager, auth: AuthManager | None = None,
     cap_store: CapabilityStore | None = None, skill_store: SkillStore | None = None,
     allowed_hosts: tuple[str, ...] | list[str] | None = None,
+    plugins_root: str | Path | None = None, mcp_config: str | Path | None = None,
 ):
     allowed_host_set = set(_LOOPBACK_HOSTS)
     for h in (allowed_hosts or ()):
@@ -633,6 +640,14 @@ def make_handler(
                 return
             if path == "/api/skills":
                 self._json(200, {"skills": skill_store.list_skills(), "missing": []})
+                return
+            if path == "/api/extensions":
+                from .extensions import extension_overview
+                self._json(200, extension_overview(
+                    manager.runs_root, skills_root=skill_store.root,
+                    plugins_root=plugins_root if plugins_root is not None else manager.plugins_root,
+                    mcp_config=mcp_config if mcp_config is not None else manager.mcp_config,
+                ))
                 return
             if path == "/api/skills/missing":
                 self._json(200, {"missing": []})
@@ -1078,6 +1093,7 @@ def create_server(
     auth_enabled: bool | None = None, skills_root: str | Path | None = None,
     allowed_hosts: tuple[str, ...] | list[str] | None = None,
     allow_insecure_bind: bool = False,
+    plugins_root: str | Path | None = None, mcp_config: str | Path | None = None,
 ) -> ThreadingHTTPServer:
     here = Path(__file__).resolve().parent.parent
     target = default_target or str(here / "examples" / "sample_target")
@@ -1090,7 +1106,7 @@ def create_server(
             f"refusing to bind non-loopback host {host!r} without auth; enable auth (--auth / AGENTLOOP_AUTH=1) "
             "or explicitly pass --allow-insecure-bind"
         )
-    manager = RunManager(root, target)
+    manager = RunManager(root, target, skills_root=skills_root, plugins_root=plugins_root, mcp_config=mcp_config)
     auth = AuthManager(root, enabled=bool(auth_enabled))
     cap_store = CapabilityStore(root)
     skill_store = SkillStore(Path(skills_root) if skills_root else here / "skills")
@@ -1102,6 +1118,7 @@ def create_server(
         )
     httpd = ThreadingHTTPServer((host, port), make_handler(
         manager, auth=auth, cap_store=cap_store, skill_store=skill_store, allowed_hosts=allowed_hosts,
+        plugins_root=plugins_root, mcp_config=mcp_config,
     ))
     httpd.daemon_threads = True
     httpd.manager = manager  # type: ignore[attr-defined]

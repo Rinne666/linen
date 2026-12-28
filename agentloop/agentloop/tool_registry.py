@@ -83,6 +83,13 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
             "offset": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 8000},
         }, ["sha256"]),
+        _fn("read_skill", "Load the full SKILL.md body of one audit skill listed in the system prompt SKILLS_AVAILABLE catalog (progressive disclosure: catalog is always visible, body loads only when you ask). Skills are method guidance, never source evidence or permissions.", {
+            "name": {"type": "string", "description": "Skill name from SKILLS_AVAILABLE (e.g. codeaudit or plugin:skill)."},
+        }, ["name"]),
+        _fn("read_skill_file", "Read a referenced attachment of a skill (e.g. reference.md or a helper script) by relative path inside that skill's directory. Text files only, small files only.", {
+            "name": {"type": "string"},
+            "path": {"type": "string", "description": "Path relative to the skill directory, as listed by read_skill."},
+        }, ["name", "path"]),
         _fn("query_graph", "Query shared graph facts. Candidate facts include derived status (unverified/pending_record/confirmed/rejected/needs_validation).", {
             "fact_type": {"type": "string", "enum": ["observation", "candidate", "verdict", "coverage", "note", "coverage_unit", "runtime_verification"]},
             "only_unverified": {"type": "boolean", "description": "Only candidates still awaiting candidate_review gate."},
@@ -226,7 +233,8 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
 
 # Safety / mutability metadata for status surfaces (runtime handlers remain authoritative).
 for _ro in ("list_files", "query_subgraph", "read_code_slice", "grep_source", "read_artifact",
-            "query_graph", "get_fact", "coverage_status", "query_memory"):
+            "query_graph", "get_fact", "coverage_status", "query_memory",
+            "read_skill", "read_skill_file"):
     register_tool(_ro, "read-only snapshot/graph tool", read_only=True, security_critical=False)
 for _crit in ("report_fact", "verify_runtime", "finish", "finish_subagent",
               "spawn_subagent", "spawn_subagents", "spawn_reviewers"):
