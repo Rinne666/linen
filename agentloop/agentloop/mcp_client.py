@@ -23,7 +23,7 @@ stdio children receive only ``PATH`` plus the env vars listed in ``env_vars``.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -98,6 +98,87 @@ class McpServerSpec:
     disabled_tools: tuple[str, ...] = ()
     roles: tuple[str, ...] = MCP_ALLOWED_ROLES
     max_tools: int = MAX_MCP_TOOLS_PER_SERVER
+    # provenance: "file" (mcp_servers.json) or "plugin:<name>" (trusted plugin mcp.json)
+    source: str = "file"
+
+
+# Console-editable (T1) fields — no executable definition fields (command/args/url/env) are editable here.
+OVERLAY_EDITABLE_FIELDS = ("enabled", "trust", "roles", "enabled_tools", "disabled_tools", "max_tools")
+
+
+def validate_server_patch(patch: Any) -> dict:
+    """Validate a console overlay patch limited to the non-executable T1 fields."""
+    if not isinstance(patch, dict) or not patch:
+        raise McpConfigError("patch must be a non-empty JSON object")
+    bad = sorted(k for k in patch if k not in OVERLAY_EDITABLE_FIELDS)
+    if bad:
+        raise McpConfigError(f"fields not editable here: {bad} (editable: {list(OVERLAY_EDITABLE_FIELDS)})")
+    out: dict[str, Any] = {}
+    if "enabled" in patch:
+        if not isinstance(patch["enabled"], bool):
+            raise McpConfigError("enabled must be a boolean")
+        out["enabled"] = patch["enabled"]
+    if "trust" in patch:
+        if patch["trust"] not in ("read-only", "full"):
+            raise McpConfigError("trust must be 'read-only' or 'full'")
+        out["trust"] = patch["trust"]
+    if "roles" in patch:
+        roles = patch["roles"]
+        if not isinstance(roles, list) or not all(isinstance(r, str) for r in roles):
+            raise McpConfigError("roles must be a list of strings")
+        clean_roles: list[str] = []
+        for r in roles:
+            if r not in MCP_ALLOWED_ROLES:
+                raise McpConfigError(f"role {r!r} not allowed; MCP roles are {list(MCP_ALLOWED_ROLES)}")
+            if r not in clean_roles:
+                clean_roles.append(r)
+        out["roles"] = clean_roles
+    for key in ("enabled_tools", "disabled_tools"):
+        if key in patch:
+            val = patch[key]
+            if not isinstance(val, list) or len(val) > 64 or not all(isinstance(x, str) and x.strip() and len(x) <= 128 for x in val):
+                raise McpConfigError(f"{key} must be a list of up to 64 non-empty tool names (<=128 chars)")
+            out[key] = [x.strip() for x in val]
+    if "max_tools" in patch:
+        val = patch["max_tools"]
+        if isinstance(val, bool) or not isinstance(val, int) or not (1 <= val <= MAX_MCP_TOOLS_PER_SERVER):
+            raise McpConfigError(f"max_tools must be an integer 1..{MAX_MCP_TOOLS_PER_SERVER}")
+        out["max_tools"] = val
+    return out
+
+
+def apply_server_patch(spec: McpServerSpec, patch: dict) -> McpServerSpec:
+    clean = validate_server_patch(patch)
+    if "roles" in clean:
+        clean["roles"] = tuple(clean["roles"])
+    if "enabled_tools" in clean:
+        clean["enabled_tools"] = tuple(clean["enabled_tools"])
+    if "disabled_tools" in clean:
+        clean["disabled_tools"] = tuple(clean["disabled_tools"])
+    return replace(spec, **clean)
+
+
+def display_spec(spec: McpServerSpec) -> dict:
+    """Sanitised spec view for console/API: no env values, no URL query, no inline headers."""
+    out: dict[str, Any] = {
+        "name": spec.name, "transport": spec.transport, "enabled": spec.enabled,
+        "trust": spec.trust, "roles": list(spec.roles), "max_tools": spec.max_tools,
+        "source": spec.source, "overridden": False,
+    }
+    if spec.transport == "stdio":
+        out["command"] = spec.command
+        out["args"] = list(spec.args)
+        out["env_vars"] = list(spec.env_vars)
+    else:
+        parts = urllib.parse.urlsplit(spec.url)
+        out["url"] = f"{parts.scheme}://{parts.netloc}{parts.path}"
+        if spec.bearer_token_env_var:
+            out["bearer_token_env_var"] = spec.bearer_token_env_var
+    if spec.enabled_tools:
+        out["enabled_tools"] = list(spec.enabled_tools)
+    if spec.disabled_tools:
+        out["disabled_tools"] = list(spec.disabled_tools)
+    return out
 
 
 def default_mcp_config_path() -> Path:

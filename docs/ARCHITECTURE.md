@@ -122,7 +122,7 @@
 
 ## 8. 测试分层
 
-- `make test`（默认离线）：189 个测试，186 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
+- `make test`（默认离线）：194 个测试，191 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
 - `make test-docker`（`AGENTLOOP_DOCKER_TESTS=1`）：在真实 Docker 上运行 shipped `sqli_diff.json` CLI、直接差分三反例（有效 PoC / 自印 marker / 崩溃补丁）以及完整 scripted 静态审计 + reproducer 角色运行时验证闭环，并断言无残留 `agentloop-sbx` 容器。
 
 
@@ -140,3 +140,4 @@
 - **MCP 适配器**：`mcp_client.py` 用 stdlib 实现 JSON-RPC 2.0 客户端（stdio 换行分隔 JSON；Streamable HTTP 支持 JSON/SSE 回复与 `Mcp-Session-Id`），生命周期 `initialize → notifications/initialized → tools/list（游标分页）→ tools/call（超时）→ close`。配置来自本地 `mcp_servers.json`（或 `AGENTLOOP_MCP_CONFIG`）与已信任插件 `mcp.json`，无 HTTP 写接口；stdio 子进程环境仅 `PATH` + 声明的 `env_vars`；远程地址强制 https、禁止 URL 内凭据与内联 headers/env。工具名 `mcp__<server>__<tool>`（非法字符替换、>64 字符截断加哈希），`inputSchema` 转成模型 `parameters`（>16KB 的 schema 跳过）。默认 `trust=read-only` 仅暴露 `annotations.readOnlyHint=true` 的 MCP 工具，`trust=full` 需显式声明；`enabled_tools`/`disabled_tools`/`max_tools` 裁剪工具面（每 server ≤12、全局 ≤32）。**角色硬约束**：MCP 工具只发给 `lead/recon/hunter/trace`，`verifier`/`record_verifier`/`critic`/`reproducer` 的 schema 中永远没有 MCP 工具，直接调用返回 `role_forbidden`。MCP 工具不进同轮只读并发集合，输出走既有 `capture_once` + `wrap_untrusted_output` 包络。
 - **Plugin 信任**：`plugins/<name>/plugin.json` + 可选 `skills/`、`mcp.json`；信任是整棵组件树（manifest + mcp.json + skills 文件）的 SHA-256，存于 `<runs_root>/_settings/plugins.json`（0600）。未信任 / 哈希不匹配（`changed`）/ 无效的插件**不加载任何组件**；`plugins trust <name>` 记录信任并写能力审计，`plugins untrust` 撤销。插件技能名 `<plugin>:<skill>`，插件 MCP server 名 `plugin-<plugin>-<server>`（与项目配置重名时项目配置优先）。
 - **可观测与指纹**：`extensions.py` 提供每 run 的 `ExtensionRuntime` 与无副作用的 `extension_overview`（`GET /api/extensions`，脱敏：无 env 值、无 token、URL 去 query）。`harness_fingerprint` 增加 `skills_sha`（技能目录集合哈希）与 `mcp_sha`（暴露工具面哈希），保证基准结果可比较。
+- **配置与写入口（T1/T2）**：控制台只写**非执行字段**——`PUT /api/extensions/mcp/{name}` 把 `enabled/trust/roles/enabled_tools/disabled_tools/max_tools` 写入 `runs_root/_settings/mcp_overlay.json`（0600，原子写），合并顺序为 文件 → 已信任插件 `mcp.json` → overlay，仅对新启动的 run 生效；命令/参数/URL/环境变量名等定义字段一律 400，控制台不能新增 server，`POST .../reset` 删除覆盖恢复默认。插件信任（T2）需先 `GET /api/extensions/plugins/{name}` 审阅（文件清单 + `mcp.json` 概要 + 整树 sha256），再 `POST .../trust` 回传该 sha（内容变化返回 409，防看 A 信 B）；写入仅在 `--auth` 或 `AGENTLOOP_ALLOW_EXTENSION_WRITE=1` 时开放，否则 403。两条写路径都复用 Host/Origin/JSON/限流守卫并写 `capabilities.sqlite3` 审计。

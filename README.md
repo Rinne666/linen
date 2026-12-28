@@ -31,7 +31,7 @@ graph.sqlite3 (append-only events     Content-addressed artifacts
 ```bash
 cd /path/to/repo
 
-# 1) 跑离线测试（186 项通过 + 3 项真实 Docker 测试默认跳过，共 189 项，约 25s）
+# 1) 跑离线测试（191 项通过 + 3 项真实 Docker 测试默认跳过，共 194 项，约 25s）
 make test
 
 # 2) 命令行离线跑一轮 scripted 审计（无需 API Key，无需 Docker）
@@ -153,19 +153,20 @@ PYTHONPATH=agentloop python3 -m agentloop score \
 - `GET /api/runs/{id}/artifact/{sha256}`：读取内容寻址证据产物（服务端重新校验 SHA-256）
 - 认证（`--auth`/`AGENTLOOP_AUTH=1` 时生效）：`GET /api/auth/status`、`POST /api/auth/init|login|logout|change-password`
 - 能力目录：`GET /api/tools`、`PUT /api/tools/{key}`（仅 description + 标量默认值）、`POST /api/tools/{key}/reset`；`GET/POST /api/skills`、`GET/PUT/DELETE /api/skills/{name}/files/{path}`、`PUT /api/skills/{name}/meta`、`DELETE /api/skills/{name}`；`GET /api/capabilities/audit`
-- 扩展概览：`GET /api/extensions`（技能目录、**脱敏**的 MCP server 定义概要、插件信任状态；不启动任何进程，不含 env 值/token/URL query）
+- 扩展概览：`GET /api/extensions`（技能目录、**脱敏**的 MCP server 定义概要、插件信任状态、写入策略 `writes`；不启动任何进程，不含 env 值/token/URL query）
+- 扩展写入口（T1/T2）：`PUT /api/extensions/mcp/{name}`（只写非执行字段 `enabled/trust/roles/enabled_tools/disabled_tools/max_tools` 到 `runs_root/_settings/mcp_overlay.json`，0600；命令/参数/URL 等定义字段一律 400）、`POST /api/extensions/mcp/{name}/reset`（删除覆盖恢复文件/插件定义）；`GET /api/extensions/plugins/{name}`（信任前审阅：文件清单 + `mcp.json` 概要 + sha256）、`POST /api/extensions/plugins/{name}/trust`（须回传审阅时的 `sha256`，内容变化返回 409）与 `POST /api/extensions/plugins/{name}/untrust`——插件信任写入仅在 `--auth` 启用或 `AGENTLOOP_ALLOW_EXTENSION_WRITE=1` 时开放（否则 403），CLI `plugins trust/untrust` 等价
 
 ## 扩展：Skill 运行时 / MCP / Plugin（v1）
 
 - **Skill 运行时（渐进披露）**：每个 agent 的 system prompt 只注入 `SKILLS_AVAILABLE` 目录（每技能一行 `name: description`，≤1800 字符）；`read_skill(name)` 才返回 SKILL.md 正文，`read_skill_file(name, path)` 按需读附件（限 skill 目录内、禁 `..`/绝对路径/symlink、≤64 KiB 文本）。技能只给方法：不授予工具权限、不能作为 citation/verdict/runtime_verification 依据。
-- **MCP 工具适配**：本地 `agentloop/mcp_servers.json`（示例见 `agentloop/mcp_servers.example.json`；也可用 `AGENTLOOP_MCP_CONFIG` 指定）声明 server，**不提供 HTTP 写接口**。支持 `stdio`（`command`/`args`/`env_vars`，子进程只拿到 `PATH` + 声明的环境变量）与 `http`（Streamable HTTP，JSON 或 SSE 回复，`Mcp-Session-Id` 复用，Bearer 仅从 `bearer_token_env_var` 读，远程强制 https）。工具暴露为 `mcp__<server>__<tool>`，默认 `trust: "read-only"` 只暴露 `annotations.readOnlyHint=true` 的工具（要写工具须显式 `trust: "full"`）；可用 `enabled_tools`/`disabled_tools`/`max_tools` 裁剪（每 server ≤12、全局 ≤32）；工具仅对 `lead/recon/hunter/trace` 可见，复核与验证角色硬性禁止。工具输出走既有 untrusted 包络与截断落盘。
+- **MCP 工具适配**：本地 `agentloop/mcp_servers.json`（示例见 `agentloop/mcp_servers.example.json`；也可用 `AGENTLOOP_MCP_CONFIG` 指定）声明 server；控制台不能新增命令/参数/URL/环境变量（只能经 overlay 写非执行字段，见下方写入口）。支持 `stdio`（`command`/`args`/`env_vars`，子进程只拿到 `PATH` + 声明的环境变量）与 `http`（Streamable HTTP，JSON 或 SSE 回复，`Mcp-Session-Id` 复用，Bearer 仅从 `bearer_token_env_var` 读，远程强制 https）。工具暴露为 `mcp__<server>__<tool>`，默认 `trust: "read-only"` 只暴露 `annotations.readOnlyHint=true` 的工具（要写工具须显式 `trust: "full"`）；可用 `enabled_tools`/`disabled_tools`/`max_tools` 裁剪（每 server ≤12、全局 ≤32）；工具仅对 `lead/recon/hunter/trace` 可见，复核与验证角色硬性禁止。工具输出走既有 untrusted 包络与截断落盘。
 - **Plugin 打包**：`agentloop/plugins/<name>/plugin.json`（`name`/`version`/`description`）+ 可选 `skills/`（SKILL.md 目录）+ `mcp.json`（与 `mcp_servers.json` 同 schema）。**信任按内容哈希**：`AgentLoopRunner`/`plugins trust` 把 `plugin.json`+`mcp.json`+`skills/` 全树 SHA-256 记入 `<runs_root>/_settings/plugins.json`（0600）；未信任、被改动或无效的插件一个组件也不加载。已信任插件产出技能名 `<plugin>:<skill>`、server 名 `plugin-<plugin>-<server>`。
-- **指纹与诊断**：`harness.skills_sha` / `harness.mcp_sha` 随报告与 `run.created` 记录（技能目录与暴露工具面变化会影响指纹）；`python -m agentloop plugins list|trust <name>|untrust <name>` 管理插件信任（trust/untrust 写审计），`python -m agentloop mcp-probe` 只读连接并按 server 打印状态（隐藏配置错误也可见）。控制台侧边栏「运行时 → 扩展能力」（`#/settings/extensions`）只读展示技能目录（含目录字符预算）、MCP server 概要（传输/信任/可见角色/凭据环境变量名/命令或 URL）与插件信任状态（`trusted`/`untrusted`/`changed`/`invalid` + sha256 前 12 位）；页面不启动任何进程，也不显示任何密钥值。
+- **指纹与诊断**：`harness.skills_sha` / `harness.mcp_sha` 随报告与 `run.created` 记录（技能目录与暴露工具面变化会影响指纹）；`python -m agentloop plugins list|trust <name>|untrust <name>` 管理插件信任（trust/untrust 写审计），`python -m agentloop mcp-probe` 只读连接并按 server 打印状态（隐藏配置错误也可见）。控制台侧边栏「运行时 → 扩展能力」（`#/settings/extensions`）展示技能目录（含目录字符预算）、MCP server 概要（传输/信任/可见角色/凭据环境变量名/命令或 URL）与插件信任状态（`trusted`/`untrusted`/`changed`/`invalid` + sha256 前 12 位），并提供 T1 编辑抽屉（写 overlay，可恢复默认）与 T2 插件审阅/信任抽屉（sha256 回传确认）以及扩展变更审计列表；页面不启动任何进程，也不显示任何密钥值。
 
 ## 测试
 
 ```bash
-make test          # 离线：189 项测试（186 通过 + 3 Docker 默认跳过），-W error::ResourceWarning
+make test          # 离线：194 项测试（191 通过 + 3 Docker 默认跳过），-W error::ResourceWarning
 make test-docker   # 真实 Docker：3 项差分 E2E 集成测试（需本地镜像与 daemon）
 make check         # make test + 离线 scripted 冒烟，输出报告到 /tmp/agentloop-check-report.json
 ```

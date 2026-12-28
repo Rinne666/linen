@@ -10,9 +10,13 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
+import urllib.error
 import urllib.request
 
-from agentloop.extensions import ExtensionRuntime, extension_overview
+from agentloop.extensions import (
+    ExtensionRuntime, McpOverlayStore, extension_overview, extension_write_policy, overlay_path,
+)
 from agentloop.mcp_client import (
     McpConfigError, MCPManager, content_to_text, convert_input_schema, exposed_tool_name,
     load_mcp_config, parse_mcp_servers,
@@ -554,16 +558,30 @@ class ExtensionApiTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
         _env_guard(self)
-        skills = self.tmp / "skills"
-        write_skill(skills, "api-skill", "Skill seen by the console")
-        cfg = self.tmp / "mcp_servers.json"
-        cfg.write_text(json.dumps({"servers": {
+        old_flag = os.environ.pop("AGENTLOOP_ALLOW_EXTENSION_WRITE", None)
+        if old_flag is not None:
+            self.addCleanup(lambda: os.environ.__setitem__("AGENTLOOP_ALLOW_EXTENSION_WRITE", old_flag))
+        self.runs_root = self.tmp / "runs"
+        self.skills_root = self.tmp / "skills"
+        write_skill(self.skills_root, "api-skill", "Skill seen by the console")
+        self.cfg = self.tmp / "mcp_servers.json"
+        self.cfg.write_text(json.dumps({"servers": {
             "srv": fake_stdio_server(),
             "remote": {"url": "http://127.0.0.1:9/mcp?token=leak-query", "bearer_token_env_var": "REMOTE_TOKEN"},
         }}), encoding="utf-8")
+        self.plugins_root = self.tmp / "plugins"
+        demo = self.plugins_root / "demo"
+        (demo / "skills" / "demo-skill").mkdir(parents=True)
+        (demo / "plugin.json").write_text(json.dumps({
+            "name": "demo", "version": "0.2.0", "description": "Demo plugin for API tests",
+        }), encoding="utf-8")
+        (demo / "skills" / "demo-skill" / "SKILL.md").write_text(
+            '---\nname: demo-skill\ndescription: "Demo skill"\n---\n\n# Demo\n\n1. demo step\n', encoding="utf-8",
+        )
+        (demo / "mcp.json").write_text(json.dumps({"servers": {"fake": fake_stdio_server()}}), encoding="utf-8")
         self.httpd = create_server(
-            "127.0.0.1", 0, runs_root=self.tmp / "runs", default_target=SAMPLE_TARGET,
-            auth_enabled=False, skills_root=skills, plugins_root=self.tmp / "plugins", mcp_config=cfg,
+            "127.0.0.1", 0, runs_root=self.runs_root, default_target=SAMPLE_TARGET,
+            auth_enabled=False, skills_root=self.skills_root, plugins_root=self.plugins_root, mcp_config=self.cfg,
         )
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -572,13 +590,40 @@ class ExtensionApiTests(unittest.TestCase):
         self.httpd.shutdown()
         self.httpd.server_close()
 
+    def call(self, method, path, body=None, headers=None, raw=None, content_type=None):
+        hdrs = dict(headers or {})
+        data = None
+        if raw is not None:
+            data = raw
+            if content_type:
+                hdrs["Content-Type"] = content_type
+        elif body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(self.base + path, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                txt = r.read().decode("utf-8")
+                return r.status, (json.loads(txt) if txt else {})
+        except urllib.error.HTTPError as exc:
+            txt = exc.read().decode("utf-8")
+            try:
+                return exc.code, json.loads(txt)
+            except Exception:
+                return exc.code, {"raw": txt}
+
+    def _audit_actions(self, limit=40):
+        code, data = self.call("GET", f"/api/capabilities/audit?limit={limit}")
+        self.assertEqual(code, 200)
+        return [(e["kind"], e["target"], e["action"]) for e in data["events"]]
+
     def test_extensions_endpoint_lists_skills_mcp_and_plugins_without_secrets(self):
         with urllib.request.urlopen(self.base + "/api/extensions", timeout=5) as resp:
             self.assertEqual(resp.status, 200)
             raw = resp.read().decode("utf-8")
         data = json.loads(raw)
-        self.assertEqual([e["name"] for e in data["skills"]["catalog"]], ["api-skill"])
-        self.assertEqual(data["plugins"], [])
+        self.assertEqual([e["name"] for e in data["skills"]["catalog"]], ["api-skill"])  # untrusted plugin skill hidden
+        self.assertEqual([(p["name"], p["state"]) for p in data["plugins"]], [("demo", "untrusted")])
         names = [s["name"] for s in data["mcp"]["servers"]]
         self.assertEqual(names, ["remote", "srv"])
         self.assertNotIn("tok-123", raw)
@@ -588,6 +633,187 @@ class ExtensionApiTests(unittest.TestCase):
         local = next(s for s in data["mcp"]["servers"] if s["name"] == "srv")
         self.assertEqual(local["trust"], "read-only")
         self.assertEqual(local["env_vars"], ["FAKE_MCP_TOKEN"])
+        self.assertEqual(local["source"], "file")
+        self.assertFalse(local["overridden"])
+        self.assertEqual(data["writes"], {"mcp_tier1": True, "mcp_define": False, "plugin_trust": False})
+        self.assertEqual(data["mcp"]["overlay_errors"], [])
+
+    # ------------------------------------------------------------ T1: overlay edit
+
+    def test_mcp_override_put_reset_validation_and_audit(self):
+        payload = {
+            "enabled": False, "trust": "full", "roles": ["lead", "hunter"],
+            "enabled_tools": ["read_echo"], "disabled_tools": ["slow_tool"], "max_tools": 5,
+        }
+        code, res = self.call("PUT", "/api/extensions/mcp/srv", payload)
+        self.assertEqual(code, 200, res)
+        srv = res["server"]
+        self.assertTrue(srv["overridden"])
+        self.assertFalse(srv["enabled"])
+        self.assertEqual(srv["trust"], "full")
+        self.assertEqual(srv["roles"], ["lead", "hunter"])
+        self.assertEqual(srv["enabled_tools"], ["read_echo"])
+        self.assertEqual(srv["disabled_tools"], ["slow_tool"])
+        self.assertEqual(srv["max_tools"], 5)
+        self.assertEqual(res["applies_to"], "new_runs")
+        self.assertEqual(res["changed_fields"], sorted(payload))
+
+        ov_path = overlay_path(self.runs_root)
+        self.assertTrue(ov_path.is_file())
+        self.assertEqual(ov_path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(ov_path.read_text(encoding="utf-8"))["servers"]["srv"]["trust"], "full")
+
+        code, data = self.call("GET", "/api/extensions")
+        self.assertEqual(code, 200)
+        by = {s["name"]: s for s in data["mcp"]["servers"]}
+        self.assertTrue(by["srv"]["overridden"])
+        self.assertFalse(by["remote"]["overridden"])
+        self.assertIn(("mcp", "srv", "update"), self._audit_actions())
+
+        # invalid patches: executable definition fields and value errors are rejected without touching the overlay
+        before = ov_path.read_text(encoding="utf-8")
+        for bad in (
+            {"command": "/bin/sh"}, {"args": ["-c", "id"]}, {"url": "http://127.0.0.1:1/x"},
+            {"env_vars": ["X"]}, {"transport": "http"}, {"roles": ["verifier"]},
+            {"trust": "whatever"}, {"max_tools": 99}, {"max_tools": True}, {"enabled": "yes"},
+            {"enabled_tools": "read_echo"}, {}, {"unknown": 1},
+        ):
+            code, err = self.call("PUT", "/api/extensions/mcp/srv", bad)
+            self.assertEqual(code, 400, (bad, err))
+        self.assertEqual(self.call("PUT", "/api/extensions/mcp/nope", {"enabled": False})[0], 404)
+        self.assertEqual(self.call("PUT", "/api/extensions/mcp/..%2Fescape", {"enabled": False})[0], 404)
+        self.assertEqual(ov_path.read_text(encoding="utf-8"), before)
+
+        # CSRF / content-type guards still apply on extension writes
+        code, _ = self.call("PUT", "/api/extensions/mcp/srv", {"enabled": True}, headers={"Origin": "http://evil.example"})
+        self.assertEqual(code, 403)
+        code, _ = self.call("PUT", "/api/extensions/mcp/srv", raw=b'{"enabled": true}', content_type="text/plain")
+        self.assertEqual(code, 415)
+
+        # reset restores the file definition and drops the overlay entry
+        code, res = self.call("POST", "/api/extensions/mcp/srv/reset", {})
+        self.assertEqual(code, 200, res)
+        self.assertFalse(res["server"]["overridden"])
+        self.assertTrue(res["server"]["enabled"])
+        self.assertEqual(res["server"]["trust"], "read-only")
+        self.assertEqual(res["server"]["roles"], ["lead", "recon", "hunter", "trace"])
+        self.assertEqual(json.loads(ov_path.read_text(encoding="utf-8"))["servers"], {})
+        self.assertIn(("mcp", "srv", "reset"), self._audit_actions())
+        self.assertEqual(self.call("POST", "/api/extensions/mcp/srv/reset", {})[0], 404)
+
+    def test_overlay_applies_to_new_runs(self):
+        code, res = self.call("PUT", "/api/extensions/mcp/srv", {"trust": "full", "roles": ["hunter"]})
+        self.assertEqual(code, 200, res)
+
+        class NoopBackend:
+            model = "fake"
+
+            def chat(self, messages, tools, timeout, max_tokens=8192, allow_tools=True):
+                return {"content": "", "usage": {"total": 1}, "finish_reason": "tool_calls",
+                        "tool_calls": [{"id": "c", "name": "finish", "arguments": {"summary": "done"}}]}
+
+        r = AgentLoopRunner(
+            "run_ov", "overlay test", SAMPLE_TARGET, self.runs_root / "run_ov",
+            backend_name="openai", backend=NoopBackend(), skills_root=self.skills_root,
+            mcp_config=self.cfg, plugins_root=self.plugins_root, config={"scripted_step_delay_ms": 0},
+        )
+        r.prepare()
+        try:
+            ext = r._ensure_extensions()
+            names = ext.mcp.tool_names()
+            self.assertIn("mcp__srv__write_note", names)  # full trust from overlay exposes write tool
+            self.assertEqual(ext.mcp.schemas_for_role("lead"), [])   # roles narrowed to hunter
+            self.assertTrue(ext.mcp.schemas_for_role("hunter"))
+            self.assertEqual(ext.overlay_errors, [])
+        finally:
+            r._close_extensions()
+            r.store.close()
+
+    # ------------------------------------------------------------ T2: plugin trust
+
+    def test_plugin_detail_trust_gate_hash_mismatch_and_untrust(self):
+        code, detail = self.call("GET", "/api/extensions/plugins/demo")
+        self.assertEqual(code, 200, detail)
+        self.assertEqual(detail["state"], "untrusted")
+        self.assertEqual(len(detail["sha256"]), 64)
+        paths = [f["path"] for f in detail["files"]]
+        self.assertIn("skills/demo-skill/SKILL.md", paths)
+        self.assertEqual([s["name"] for s in detail["mcp"]], ["plugin-demo-fake"])
+        self.assertEqual(detail["mcp"][0]["env_vars"], ["FAKE_MCP_TOKEN"])
+        self.assertNotIn("tok-123", json.dumps(detail, ensure_ascii=False))
+
+        # gate closed (auth off, flag off) -> 403 and nothing trusted
+        code, err = self.call("POST", "/api/extensions/plugins/demo/trust", {"sha256": detail["sha256"]})
+        self.assertEqual(code, 403, err)
+        self.assertIn("disabled", err["detail"])
+        self.assertEqual(self.call("POST", "/api/extensions/plugins/demo/untrust", {})[0], 403)
+
+        # gate opened by env flag -> hash mismatch 409, missing hash 400, then success
+        with mock.patch.dict(os.environ, {"AGENTLOOP_ALLOW_EXTENSION_WRITE": "1"}):
+            code, data = self.call("GET", "/api/extensions")
+            self.assertTrue(data["writes"]["plugin_trust"])
+            code, err = self.call("POST", "/api/extensions/plugins/demo/trust", {"sha256": "0" * 64})
+            self.assertEqual(code, 409, err)
+            self.assertIn(detail["sha256"], err["detail"])
+            self.assertEqual(self.call("POST", "/api/extensions/plugins/demo/trust", {})[0], 400)
+            self.assertEqual(self.call("POST", "/api/extensions/plugins/nope/trust", {"sha256": "0" * 64})[0], 404)
+
+            code, res = self.call("POST", "/api/extensions/plugins/demo/trust", {"sha256": detail["sha256"]})
+            self.assertEqual(code, 200, res)
+            self.assertEqual(res["sha256"], detail["sha256"])
+            code, data = self.call("GET", "/api/extensions")
+            self.assertEqual([(p["name"], p["state"]) for p in data["plugins"]], [("demo", "trusted")])
+            self.assertIn("demo:demo-skill", [e["name"] for e in data["skills"]["catalog"]])
+            self.assertIn(("plugin", "demo", "trust"), self._audit_actions())
+            code, detail2 = self.call("GET", "/api/extensions/plugins/demo")
+            self.assertEqual(detail2["state"], "trusted")
+            self.assertEqual(detail2["trusted_sha256"], detail["sha256"])
+
+            code, res = self.call("POST", "/api/extensions/plugins/demo/untrust", {})
+            self.assertEqual(code, 200, res)
+            self.assertTrue(res["removed"])
+            code, data = self.call("GET", "/api/extensions")
+            self.assertEqual([(p["name"], p["state"]) for p in data["plugins"]], [("demo", "untrusted")])
+            self.assertIn(("plugin", "demo", "untrust"), self._audit_actions())
+
+        self.assertEqual(self.call("GET", "/api/extensions/plugins/nope")[0], 404)
+
+    def test_write_policy_helper(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENTLOOP_ALLOW_EXTENSION_WRITE", None)
+            self.assertEqual(extension_write_policy(False),
+                             {"mcp_tier1": True, "mcp_define": False, "plugin_trust": False})
+            self.assertTrue(extension_write_policy(True)["plugin_trust"])
+            self.assertFalse(extension_write_policy(False)["mcp_define"])
+        with mock.patch.dict(os.environ, {"AGENTLOOP_ALLOW_EXTENSION_WRITE": "1"}):
+            self.assertTrue(extension_write_policy(False)["plugin_trust"])
+
+
+class McpOverlayStoreTests(unittest.TestCase):
+    def test_put_load_delete_and_corrupt_overlay_fail_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = McpOverlayStore(d)
+            self.assertEqual(store.load(), ({}, []))
+            store.put("srv", {"enabled": False})
+            store.put("srv", {"trust": "full"})
+            entries, errors = store.load()
+            self.assertEqual(errors, [])
+            self.assertEqual(entries, {"srv": {"enabled": False, "trust": "full"}})
+            self.assertEqual(store.path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(McpConfigError):
+                store.put("srv", {"command": "/bin/sh"})
+            self.assertTrue(store.delete("srv"))
+            self.assertFalse(store.delete("srv"))
+
+            store.path.write_text("{broken", encoding="utf-8")
+            entries, errors = store.load()
+            self.assertEqual(entries, {})
+            self.assertTrue(errors and "unreadable" in errors[0])
+            # non-editable fields hand-written into the overlay are ignored with an error, not applied
+            store.path.write_text(json.dumps({"servers": {"srv": {"command": "/bin/sh"}}}), encoding="utf-8")
+            entries, errors = store.load()
+            self.assertEqual(entries, {})
+            self.assertTrue(errors and "non-editable" in errors[0])
 
 
 if __name__ == "__main__":

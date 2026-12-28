@@ -648,7 +648,22 @@ def make_handler(
                     manager.runs_root, skills_root=skill_store.root,
                     plugins_root=plugins_root if plugins_root is not None else manager.plugins_root,
                     mcp_config=mcp_config if mcp_config is not None else manager.mcp_config,
+                    auth_enabled=auth_mgr.enabled,
                 ))
+                return
+            if path.startswith("/api/extensions/plugins/"):
+                from .extensions import ExtensionError, plugin_detail
+                name = urllib.parse.unquote(path[len("/api/extensions/plugins/"):]).strip("/")
+                if not name or "/" in name:
+                    self._json(404, {"detail": "not found"})
+                    return
+                try:
+                    self._json(200, plugin_detail(
+                        manager.runs_root,
+                        plugins_root if plugins_root is not None else manager.plugins_root, name,
+                    ))
+                except ExtensionError as exc:
+                    self._json(exc.status, {"detail": exc.detail})
                 return
             if path == "/api/skills/missing":
                 self._json(200, {"missing": []})
@@ -859,6 +874,45 @@ def make_handler(
             if path.startswith("/api/") and not self._gate_api(path):
                 return
             try:
+                if path.startswith("/api/extensions/mcp/") and path.endswith("/reset"):
+                    from .extensions import ExtensionError, reset_mcp_override
+                    name = urllib.parse.unquote(path[len("/api/extensions/mcp/"): -len("/reset")]).strip("/")
+                    if not name or "/" in name:
+                        self._json(404, {"detail": "not found"})
+                        return
+                    try:
+                        res = reset_mcp_override(
+                            manager.runs_root, name, skills_root=skill_store.root,
+                            plugins_root=plugins_root if plugins_root is not None else manager.plugins_root,
+                            mcp_config=mcp_config if mcp_config is not None else manager.mcp_config,
+                        )
+                    except ExtensionError as exc:
+                        self._json(exc.status, {"detail": exc.detail})
+                        return
+                    cap_store.record_audit("mcp", name, "reset", "", actor="console")
+                    self._json(200, res)
+                    return
+                if path.startswith("/api/extensions/plugins/"):
+                    from .extensions import ExtensionError, trust_plugin, untrust_plugin
+                    parts = [urllib.parse.unquote(x) for x in path[len("/api/extensions/plugins/"):].split("/")]
+                    if len(parts) == 2 and parts[0] and "/" not in parts[0] and parts[1] in ("trust", "untrust"):
+                        name = parts[0]
+                        pr = plugins_root if plugins_root is not None else manager.plugins_root
+                        try:
+                            if parts[1] == "trust":
+                                body = self._read_json()
+                                expected = str(body.get("sha256") or "") if isinstance(body, dict) else ""
+                                res = trust_plugin(manager.runs_root, pr, name, expected, auth_enabled=auth_mgr.enabled)
+                                cap_store.record_audit("plugin", name, "trust", res.get("sha256", ""), actor="console")
+                            else:
+                                res = untrust_plugin(manager.runs_root, pr, name, auth_enabled=auth_mgr.enabled)
+                                if res.get("removed"):
+                                    cap_store.record_audit("plugin", name, "untrust", "", actor="console")
+                        except ExtensionError as exc:
+                            self._json(exc.status, {"detail": exc.detail})
+                            return
+                        self._json(200, res)
+                        return
                 if path == "/api/skills":
                     body = self._read_json()
                     if not isinstance(body, dict):
@@ -977,6 +1031,29 @@ def make_handler(
             if path.startswith("/api/") and not self._gate_api(path):
                 return
             try:
+                if path.startswith("/api/extensions/mcp/"):
+                    from .extensions import ExtensionError, update_mcp_override
+                    name = urllib.parse.unquote(path[len("/api/extensions/mcp/"):]).strip("/")
+                    if not name or "/" in name:
+                        self._json(404, {"detail": "not found"})
+                        return
+                    body = self._read_json()
+                    try:
+                        res = update_mcp_override(
+                            manager.runs_root, name, body, skills_root=skill_store.root,
+                            plugins_root=plugins_root if plugins_root is not None else manager.plugins_root,
+                            mcp_config=mcp_config if mcp_config is not None else manager.mcp_config,
+                        )
+                    except ExtensionError as exc:
+                        self._json(exc.status, {"detail": exc.detail})
+                        return
+                    cap_store.record_audit(
+                        "mcp", name, "update",
+                        json.dumps({"fields": res.get("changed_fields") or []}, ensure_ascii=False),
+                        actor="console",
+                    )
+                    self._json(200, res)
+                    return
                 if path.startswith("/api/tools/"):
                     key = urllib.parse.unquote(path[len("/api/tools/"):]).strip("/")
                     if not key or "/" in key:

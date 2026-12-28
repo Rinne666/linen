@@ -22,7 +22,7 @@ python3 -m agentloop run --backend scripted --delay-ms 0 --format markdown
 export OPENAI_API_KEY="..."   # 本机 magpie 也可不传，回退内存 Bearer "magpie"
 python3 -m agentloop run --backend openai --target /path/to/repo --format markdown
 
-# 离线单元测试（189 项：186 通过 + 3 项真实 Docker 测试默认跳过）
+# 离线单元测试（194 项：191 通过 + 3 项真实 Docker 测试默认跳过）
 python3 -m unittest discover -s tests
 
 # 真实 Docker 沙箱差分 E2E（需 Docker daemon + 本地 python:3.12-slim-bookworm）

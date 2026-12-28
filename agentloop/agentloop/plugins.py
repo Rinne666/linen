@@ -26,11 +26,19 @@ import time
 from typing import Any
 
 from .capabilities import valid_skill_name
-from .mcp_client import McpConfigError, McpServerSpec, parse_mcp_servers
+from .mcp_client import McpConfigError, McpServerSpec, display_spec, parse_mcp_servers
 
 PLUGIN_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 MAX_PLUGIN_FILES = 500
 MAX_PLUGIN_FILE_BYTES = 2 * 1024 * 1024
+
+
+class PluginHashMismatch(ValueError):
+    """Raised when a trust approval names a hash that no longer matches the plugin content."""
+
+    def __init__(self, actual: str):
+        super().__init__("plugin content hash mismatch; review the plugin again before trusting")
+        self.actual = actual
 
 
 def default_plugins_root() -> Path:
@@ -132,6 +140,7 @@ class PluginManager:
             return entry
         entry["version"] = str(manifest.get("version") or "")
         entry["description"] = " ".join(str(manifest.get("description") or "").split())[:300]
+        entry["_files"] = []
         mcp_path = d / "mcp.json"
         mcp_bytes: bytes | None = None
         specs: list[McpServerSpec] = []
@@ -162,6 +171,8 @@ class PluginManager:
             h.update(data)
         sha = h.hexdigest()
         entry["sha256"] = sha
+        entry["_files"] = [{"path": rel, "bytes": len(data)} for rel, data in skill_files]
+        entry["_parsed_specs"] = list(specs)
         expect = trusted.get(name)
         if not isinstance(expect, dict) or not expect.get("sha256"):
             entry["state"] = "untrusted"
@@ -187,7 +198,9 @@ class PluginManager:
                 continue
             seen.add(pname)
             entry["mcp_servers"].append(pname)
-            entry["_mcp_specs"] = entry.get("_mcp_specs", []) + [replace(spec, name=pname, trust=spec.trust)]
+            entry["_mcp_specs"] = entry.get("_mcp_specs", []) + [
+                replace(spec, name=pname, trust=spec.trust, source=f"plugin:{name}")
+            ]
         return entry
 
     def scan(self) -> dict:
@@ -204,6 +217,8 @@ class PluginManager:
                     continue
                 info = self._inspect(entry.name, trusted)
                 specs = info.pop("_mcp_specs", []) or []
+                info.pop("_parsed_specs", None)
+                info.pop("_files", None)
                 plugins.append(info)
                 if info["state"] != "trusted":
                     continue
@@ -215,15 +230,46 @@ class PluginManager:
                 mcp_specs.extend(specs)
         return {"plugins": plugins, "skill_entries": skill_entries, "mcp_specs": mcp_specs}
 
-    # ------------------------------------------------------------ trust mutations
+    # ------------------------------------------------------------ review + trust
 
-    def trust(self, name: str) -> dict:
+    def detail(self, name: str) -> dict:
+        """Read-only review view of one plugin (manifest, files, parsed mcp.json) for informed trust."""
+        d = self._plugin_dir(name)
+        if not d.is_dir():
+            raise FileNotFoundError(f"plugin not found: {name}")
+        trusted = self._read_trust().get("plugins", {})
+        info = self._inspect(name, trusted)
+        trust_entry = trusted.get(name) if isinstance(trusted.get(name), dict) else None
+        parsed = info.get("_parsed_specs") or []
+        out = {
+            "name": name,
+            "state": info["state"],
+            "error": info.get("error"),
+            "version": info.get("version") or "",
+            "description": info.get("description") or "",
+            "sha256": info.get("sha256") or "",
+            "trusted_sha256": (trust_entry or {}).get("sha256"),
+            "verified_at": (trust_entry or {}).get("trusted_at"),
+            "skills": list(info.get("skills") or []),
+            "mcp_servers": list(info.get("mcp_servers") or []),
+            "files": [{"path": "skills/" + f["path"], "bytes": f["bytes"]} for f in (info.get("_files") or [])],
+            "mcp": [
+                dict(display_spec(spec), name=f"plugin-{name}-{spec.name}", source=f"plugin:{name}")
+                for spec in parsed
+            ],
+        }
+        return out
+
+    def trust(self, name: str, expected_sha: str | None = None) -> dict:
         d = self._plugin_dir(name)
         if not (d / "plugin.json").is_file():
             raise FileNotFoundError(f"plugin.json not found for {name}")
         info = self._inspect(name, {})  # state will be 'untrusted' when valid, 'invalid' otherwise
         if info["state"] == "invalid":
             raise ValueError(info.get("error") or "invalid plugin")
+        expected = (expected_sha or "").strip().lower()
+        if expected and expected != info["sha256"]:
+            raise PluginHashMismatch(info["sha256"])
         data = self._read_trust()
         data.setdefault("plugins", {})[name] = {"sha256": info["sha256"], "trusted_at": time.time()}
         self._write_trust(data)
