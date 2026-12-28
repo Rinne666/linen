@@ -23,6 +23,17 @@ class ProjectApiTests(unittest.TestCase):
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
     def tearDown(self):
+        # Stop any scripted runs started by this test and wait for their worker threads
+        # before removing the temporary runs_root (otherwise artifacts can still be written).
+        mgr = getattr(self.httpd, "manager", None)
+        if mgr is not None:
+            for rid in list(getattr(mgr, "_runners", {}).keys()):
+                try:
+                    mgr.stop_run(rid)
+                except Exception:
+                    pass
+            for th in list(getattr(mgr, "_threads", {}).values()):
+                th.join(timeout=10)
         self.httpd.shutdown()
         self.httpd.server_close()
         self.tmp_obj.cleanup()

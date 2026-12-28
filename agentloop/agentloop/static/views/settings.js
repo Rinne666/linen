@@ -5,12 +5,16 @@
   var h = A.h, api = A.api, ctx = A.ctx;
 
   var TABS = [
-    { id: "providers", label: "模型与服务" },
-    { id: "agents", label: "Agent 角色" },
-    { id: "sandbox", label: "沙箱体检" },
-    { id: "logs", label: "事件日志" },
-    { id: "account", label: "账户与权限" },
+    { id: "providers", label: "模型与服务", sub: "默认后端、网关预设与环境状态；api_key 只驻留内存，不落盘（只读）。" },
+    { id: "agents", label: "Agent 角色", sub: "Agent 角色与系统提示基座（只读，角色与工具策略由代码定义）。" },
+    { id: "sandbox", label: "沙箱体检", sub: "Docker 沙盒与主动隔离探针体检（只读）。" },
+    { id: "logs", label: "事件日志", sub: "append-only 事件账本最近记录，最新在前。" },
+    { id: "account", label: "账户与权限", sub: "登录鉴权状态、会话与管理密码。" },
   ];
+  function tabMeta(id) {
+    for (var i = 0; i < TABS.length; i++) if (TABS[i].id === id) return TABS[i];
+    return TABS[0];
+  }
 
   function pill(text, cls) { return h("span", { class: "pill " + (cls || ""), text: text }); }
   function section(title, content) {
@@ -223,22 +227,20 @@
   }
 
   A.register("settings", {
-    title: "系统设置",
+    title: function (params) { return tabMeta((params && params.tab) || "providers").label; },
     render: async function (root, params) {
       var tab = params.tab || "providers";
       if (!TABS.some(function (t) { return t.id === tab; })) tab = "providers";
-      var tabsEl = h("div", { class: "tabs" }, TABS.map(function (t) {
-        return h("a", { class: "tab " + (t.id === tab ? "active" : ""), href: "#/settings/" + t.id, text: t.label });
-      }));
+      var meta = tabMeta(tab);
       var pageHead = h("div", { class: "page-head" },
         h("div", { class: "titles" },
-          h("h2", { text: "系统设置" }),
-          h("div", { class: "sub", text: "模型服务、Agent 角色、Docker 沙盒、事件账本与账户权限；角色与工具策略仍由代码定义（只读）。" })
+          h("h2", { text: meta.label }),
+          h("div", { class: "sub", text: meta.sub })
         )
       );
       var host = h("div");
-      root.replaceChildren(pageHead, tabsEl, host);
-      ctx.setMeta("系统设置 · " + (TABS.filter(function (t) { return t.id === tab; })[0] || {}).label || "");
+      root.replaceChildren(pageHead, host);
+      ctx.setMeta(meta.label);
       try {
         if (tab === "providers") await renderProviders(host);
         else if (tab === "agents") await renderAgents(host);
