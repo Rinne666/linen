@@ -9,7 +9,7 @@ Agent 围绕同一张事件溯源证据图行动：Lead 通过工具发放一次
 ## 架构一图
 
 ```text
-Browser Workbench (暖纸马克笔过程网 · 卫星代理 · LIVE/REPLAY/SIMULATION)
+Browser Workbench (暖纸马克笔过程网 · 卫星代理 · LIVE/REPLAY)
         │  HTTP JSON (loopback, Origin/Content-Type CSRF 防护)
 stdlib HTTP Server (server.py)
         │
@@ -31,7 +31,7 @@ graph.sqlite3 (append-only events     Content-addressed artifacts
 ```bash
 cd /path/to/repo
 
-# 1) 跑离线测试（191 项通过 + 3 项真实 Docker 测试默认跳过，共 194 项，约 25s）
+# 1) 跑离线测试（190 项通过 + 3 项真实 Docker 测试默认跳过，共 193 项，约 25s）
 make test
 
 # 2) 命令行离线跑一轮 scripted 审计（无需 API Key，无需 Docker）
@@ -166,7 +166,7 @@ PYTHONPATH=agentloop python3 -m agentloop score \
 ## 测试
 
 ```bash
-make test          # 离线：194 项测试（191 通过 + 3 Docker 默认跳过），-W error::ResourceWarning
+make test          # 离线：193 项测试（190 通过 + 3 Docker 默认跳过），-W error::ResourceWarning
 make test-docker   # 真实 Docker：3 项差分 E2E 集成测试（需本地镜像与 daemon）
 make check         # make test + 离线 scripted 冒烟，输出报告到 /tmp/agentloop-check-report.json
 ```

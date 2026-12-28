@@ -303,124 +303,12 @@
       const skeletonNote = input.showFullSkeleton ? '（骨架预览，虚线未披露）' : '';
       text = audit
         ? `${skeletonNote} · 已披露 ${stageCount}/8 阶段 · 确认 ${confirmedIds.size} · 未决 ${unresolvedCount} · 误报 ${rejectedIds.size}`
-        : '尚未读取到 scope 审计过程记录；可切其他视图查看图谱，或用上方模拟 A/B/C 预览。';
+        : '尚未读取到 scope 审计过程记录；可切其他视图查看图谱。';
       clockText = `披露节点 ${visCount}/${nodes.length}`;
       progressPct = Math.round((stageCount / STAGES.length) * 100);
     }
 
     return finalizeGeometry({ mode: 'live', nodes, edges, summary: { tag, text, progressPct, clockText } });
-  }
-
-  // Simulated feed model (compact demo fixtures or full mock feed with frames[].view).
-  function simNodeCatalog() {
-    const center = { id: 'kernel', title: '审计中枢', sub: '快照 · Reason · Kernel', group: 'control', shape: 'hub', cx: 0, cy: 0, w: 198, h: 74 };
-    const inner = [
-      ['dispatch', -90, 'Dispatcher 调度', '租约 · 并发 · 预算', 'control', 'rect'],
-      ['h_api', -50, 'Hunter · 授权', '路由 · 越权 · 归属', 'control', 'rect'],
-      ['h_state', -10, 'Hunter · 并发', '事务 · 竞争 · 重放', 'control', 'rect'],
-      ['h_proto', 30, 'Hunter · 协议', '写入权责 · 畸形响应', 'control', 'rect'],
-      ['h_sandbox', 70, 'Hunter · 沙箱', '命令拼接 · 环境逃逸', 'control', 'rect'],
-      ['h_evidence', 110, 'Hunter · 证据', '路径穿越 · 证据替换', 'control', 'rect'],
-      ['ledger', 150, '候选 Ledger', 'Schema · 去重 · 最小包', 'verify', 'rect'],
-      ['verifier', 190, '独立 Verifier', '新会话 · 以证伪为目标', 'verify', 'rect'],
-      ['verdict', 230, '三态门', '闭合 / 驳回 / 未决', 'verify', 'diamond'],
-    ].map(([id, angle, title, sub, group, shape]) => {
-      const [cx, cy] = polar(250, angle);
-      return { id, title, sub, group, shape, cx, cy, w: shape === 'diamond' ? 126 : 146, h: shape === 'diamond' ? 78 : 48 };
-    });
-    const outer = [
-      ['critic', 248, 430, 'Critic 复核', '去重 · 定级 · 前置条件', 'verify', 'rect'],
-      ['sandbox', 281, 430, '隔离沙箱', '只读挂载 · 无凭据', 'proof', 'rect'],
-      ['oracle', 314, 430, '动态 Oracle', '正控制 + 负控制', 'proof', 'rect'],
-      ['predicate', 347, 430, '谓词重算', '服务端重算', 'proof', 'diamond'],
-      ['review', 20, 430, '独立 Review', '盲审 · 语义匹配', 'proof', 'rect'],
-      ['confirmed', 53, 430, '确认入库', '三链齐备 · 确认漏洞', 'proof', 'rect'],
-      ['report', 86, 430, '最终报告', '确认 · 未决 · 盲区', 'control', 'rect'],
-      ['coverage', 116, 440, '覆盖账本', '已查边界 · 盲区', 'control', 'rect'],
-      ['unresolved', 144, 455, '未决保留', '缺口记录 · 补证 ≤2', 'reject', 'rect'],
-      ['rejected', 196, 460, '误报归档', '反证入负库', 'reject', 'rect'],
-    ].map(([id, angle, r, title, sub, group, shape]) => {
-      const [cx, cy] = polar(r, angle);
-      return { id, title, sub, group, shape, cx, cy, w: shape === 'diamond' ? 132 : 152, h: shape === 'diamond' ? 82 : 48 };
-    });
-    return [center, ...inner, ...outer];
-  }
-
-  function simEdgeCatalog() {
-    const es = [];
-    ['h_api', 'h_state', 'h_proto', 'h_sandbox', 'h_evidence'].forEach(h => es.push(makeEdgeObj('d_' + h, 'dispatch', h, 'dispatch')));
-    ['h_api', 'h_state', 'h_proto', 'h_sandbox', 'h_evidence'].forEach(h => es.push(makeEdgeObj('e_' + h + '_ledger', h, 'ledger', 'evidence')));
-    es.push(makeEdgeObj('e_ledger_verifier', 'ledger', 'verifier', 'evidence'));
-    es.push(makeEdgeObj('e_verifier_verdict', 'verifier', 'verdict', 'evidence'));
-    es.push(makeEdgeObj('e_verdict_critic', 'verdict', 'critic', 'evidence'));
-    es.push(makeEdgeObj('e_critic_coverage', 'critic', 'coverage', 'evidence'));
-    es.push(makeEdgeObj('e_coverage_report', 'coverage', 'report', 'evidence'));
-    es.push(makeEdgeObj('e_critic_sandbox', 'critic', 'sandbox', 'confirm'));
-    es.push(makeEdgeObj('e_sandbox_oracle', 'sandbox', 'oracle', 'confirm'));
-    es.push(makeEdgeObj('e_oracle_predicate', 'oracle', 'predicate', 'confirm'));
-    es.push(makeEdgeObj('e_predicate_review', 'predicate', 'review', 'confirm'));
-    es.push(makeEdgeObj('e_review_confirmed', 'review', 'confirmed', 'confirm'));
-    es.push(makeEdgeObj('e_confirmed_report', 'confirmed', 'report', 'confirm'));
-    es.push(makeEdgeObj('e_verdict_rejected', 'verdict', 'rejected', 'reject', [330, 208]));
-    es.push(makeEdgeObj('e_verdict_unresolved', 'verdict', 'unresolved', 'reject', [390, 176]));
-    es.push(makeEdgeObj('e_predicate_unresolved', 'predicate', 'unresolved', 'reject', [610, 62]));
-    es.push(makeEdgeObj('e_unresolved_loop', 'unresolved', 'kernel', 'reject'));
-    es.push(makeEdgeObj('e_rejected_archive', 'rejected', 'kernel', 'reject'));
-    es.push(makeEdgeObj('e_review_unresolved', 'review', 'unresolved', 'reject'));
-    es.push(makeEdgeObj('e_predicate_kernel', 'predicate', 'kernel', 'reject', [330, -32]));
-    return es;
-  }
-
-  function buildSimModel(feed, index) {
-    const frames = (feed && feed.frames) || [];
-    if (!frames.length) throw new Error('模拟进度数据为空');
-    const idx = Math.max(0, Math.min(Number(index) || 0, frames.length - 1));
-    const st = frames[idx];
-    const revealed = new Set(), revealedE = new Set();
-    for (let i = 0; i <= idx; i++) {
-      (frames[i].view && frames[i].view.r || []).forEach(x => revealed.add(x));
-      (frames[i].view && frames[i].view.e || []).forEach(x => revealedE.add(x));
-    }
-    const focus = new Set((st.view && st.view.focus) || st.view && st.view.r || []);
-    const activeE = new Set((st.view && st.view.e) || []);
-    const m = st.metrics || {};
-    const nodes = simNodeCatalog().map(n => {
-      const vis = revealed.has(n.id);
-      const dynamic = {
-        kernel: `Token ${(m.tokens_total / 1000).toFixed(1)}k · 调用 ${m.model_calls} · 运行 ${m.active_runs}`,
-        ledger: `原始候选 ${m.raw_candidates} → 去重 ${m.unique_candidates}`,
-        verifier: `已驳回 ${m.rejected_count} · 未决 ${m.unresolved_count}`,
-        verdict: `驳回 ${m.rejected_count} · 未决 ${m.unresolved_count} · 确认 ${m.confirmed_count}`,
-        rejected: `已归档反证 ${m.rejected_count} 条`,
-        unresolved: `当前未决 ${m.unresolved_count} 项`,
-        oracle: `Oracle 已运行 ${m.oracle_runs} 次`,
-        confirmed: `已确认漏洞 ${m.confirmed_count}`,
-        coverage: `覆盖 ${m.covered_units} · 已结算 ${m.settled_units}`,
-        report: `确认 ${m.confirmed_count} · 未决 ${m.unresolved_count} · 误报 ${m.rejected_count}`,
-      }[n.id];
-      return Object.assign({}, n, {
-        visible: vis, active: focus.has(n.id), done: vis && !focus.has(n.id), skeleton: false,
-        metricsText: dynamic || (n.title + ' · ' + n.sub), factRefs: [],
-      });
-    });
-    const byId = Object.fromEntries(nodes.map(n => [n.id, n]));
-    const edges = simEdgeCatalog().map(e => {
-      e.visible = revealedE.has(e.id) && byId[e.from].visible && byId[e.to].visible;
-      e.active = e.visible && activeE.has(e.id);
-      return e;
-    });
-    const label = feed.meta && feed.meta.variant ? feed.meta.variant : (feed.meta && feed.meta.project_id) || 'demo';
-    return finalizeGeometry({
-      mode: 'sim',
-      nodes, edges,
-      summary: {
-        tag: `SIMULATION · ${st.stage_title} · ${st.clock}`,
-        text: st.summary,
-        progressPct: st.progress_pct != null ? st.progress_pct : Math.round((idx / (frames.length - 1)) * 100),
-        clockText: `${st.clock} / ${st.total_clock}`,
-      },
-      simVariant: label,
-    });
   }
 
   function ensureStyles() {
@@ -441,7 +329,6 @@
 .lar-btn.lar-primary:hover{background:#173f29}
 .lar-btn:disabled{opacity:.35;cursor:not-allowed}
 .lar-badge{position:absolute;top:14px;right:14px;z-index:5;padding:5px 10px;border-radius:7px;border:2px solid #245c3c;background:#eef4e7;color:#173f29;font:700 11px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.04em}
-.lar-badge[data-sim="true"]{background:#f6ecd2;border-color:#8a641c;color:#5d3f08}
 .lar-legend{position:absolute;left:12px;top:60px;z-index:4;display:flex;gap:10px;padding:5px 9px;border-radius:8px;background:rgba(241,244,234,.88);border:1.5px solid #245c3c;font-size:11px;color:#173f29;pointer-events:none}
 .lar-legend i{display:inline-block;width:16px;height:0;border-top:2.5px solid #245c3c;vertical-align:middle;margin-right:4px}
 .lar-legend i.dash{border-top-style:dashed}
@@ -536,20 +423,17 @@
       <div class="lar-hud" role="toolbar" aria-label="网状审计图控制">
         <button type="button" class="lar-btn" data-lar-mode="live" aria-pressed="true">实时</button>
         <button type="button" class="lar-btn" data-lar-mode="replay" aria-pressed="false" title="按真实事件账本回放累计投影">回放</button>
-        <button type="button" class="lar-btn" data-lar-sim="sim_a" aria-pressed="false" title="模拟：Oracle 通过">模拟 A</button>
-        <button type="button" class="lar-btn" data-lar-sim="sim_b" aria-pressed="false" title="模拟：Oracle 正控失败回退">模拟 B</button>
-        <button type="button" class="lar-btn" data-lar-sim="sim_c" aria-pressed="false" title="模拟：负控污染判 invalid">模拟 C</button>
-        <span data-lar-sim-controls hidden style="display:inline-flex;align-items:center;gap:2px">
-          <button type="button" class="lar-btn lar-primary" data-lar-act="play" aria-label="播放或暂停模拟进度">播放</button>
+        <span data-lar-play-controls hidden style="display:inline-flex;align-items:center;gap:2px">
+          <button type="button" class="lar-btn lar-primary" data-lar-act="play" aria-label="播放或暂停回放">播放</button>
           <button type="button" class="lar-btn" data-lar-act="prev" aria-label="上一帧">上帧</button>
           <button type="button" class="lar-btn" data-lar-act="next" aria-label="下一帧">下帧</button>
-          <button type="button" class="lar-btn" data-lar-act="reset" aria-label="重置模拟">重置</button>
-          <button type="button" class="lar-btn" data-lar-act="speed" title="播放速度">1×</button>
+          <button type="button" class="lar-btn" data-lar-act="reset" aria-label="重置回放">重置</button>
+          <button type="button" class="lar-btn" data-lar-act="speed" title="回放速度">1×</button>
         </span>
         <button type="button" class="lar-btn" data-lar-act="skeleton" aria-pressed="false" title="实时模式下预览全部阶段骨架">骨架预览</button>
         <button type="button" class="lar-btn" data-lar-act="fit" title="适配当前可见节点">适配</button>
       </div>
-      <div class="lar-badge" data-sim="false">LIVE</div>
+      <div class="lar-badge">LIVE</div>
       <div class="lar-legend" aria-hidden="true"><span><i></i>流转/确认</span><span><i class="dash"></i>证据/反证虚线</span></div>
       <div class="lar-zoom">
         <button type="button" class="lar-btn" data-lar-act="zoom-out" aria-label="缩小">−</button>
@@ -557,7 +441,7 @@
       </div>
       <div class="lar-timeline" hidden>
         <span class="lar-tl-clock">00:00</span>
-        <input type="range" min="0" value="0" step="1" aria-label="模拟审计进度时间轴">
+        <input type="range" min="0" value="0" step="1" aria-label="回放进度时间轴">
         <span class="lar-tl-pct">0%</span>
       </div>
       <div class="lar-status" aria-live="polite"><b></b><span></span></div>
@@ -581,31 +465,20 @@
     const orbitMid = svgEl('circle', { cx: 0, cy: 0, r: 396, class: 'lar-orbit' }, orbitLayer);
     svgEl('circle', { cx: 0, cy: 0, r: 64, class: 'lar-orbit' }, orbitLayer);
 
-    const SIM_URLS = {
-      sim_a: '/static/demo/audit-radial-sim-a.json',
-      sim_b: '/static/demo/audit-radial-sim-b.json',
-      sim_c: '/static/demo/audit-radial-sim-c.json',
-    };
-    const feedCache = {};
     const nodeEls = {}, edgeEls = {}, spokeEls = {};
 
     const state = {
-      mode: 'live', simKey: 'sim_a', simIndex: 0, simPlaying: false, simTimer: null, speed: 1,
-      showSkeleton: false, selectedId: null, model: null, livePayload: {}, replayIndex: 0, replayFrames: [], replayLoading: false,
+      mode: 'live', playing: false, playTimer: null, speed: 1,
+      showSkeleton: false, selectedId: null, model: null, livePayload: {}, replayIndex: 0, replayFrames: [], replayLoading: false, replayError: '',
       transform: { x: 0, y: 0, k: 1 }, lastCamKey: '', lastRenderSig: '', destroyed: false,
     };
     let camAnim = null;
 
     function currentModel() {
-      if (state.mode === 'live') return buildLiveModel(Object.assign({}, state.livePayload, { showFullSkeleton: state.showSkeleton }));
-      if (state.mode === 'replay') {
-        if (!state.replayFrames.length) return null;
-        const rep = { active: true, frames: state.replayFrames, frameIndex: state.replayIndex };
-        return buildLiveModel(Object.assign({}, state.livePayload, { replay: rep, showFullSkeleton: false }));
-      }
-      const feed = feedCache[state.simKey];
-      if (!feed) return null;
-      return buildSimModel(feed, state.simIndex);
+      if (state.mode !== 'replay') return buildLiveModel(Object.assign({}, state.livePayload, { showFullSkeleton: state.showSkeleton }));
+      if (!state.replayFrames.length) return null;
+      const rep = { active: true, frames: state.replayFrames, frameIndex: state.replayIndex };
+      return buildLiveModel(Object.assign({}, state.livePayload, { replay: rep, showFullSkeleton: false }));
     }
 
     function rebuildDomFor(model) {
@@ -677,7 +550,7 @@
         minY = Math.min(minY, n.cy - n.h / 2 - 60); maxY = Math.max(maxY, n.cy + n.h / 2 + 60);
       });
       const bw = Math.max(280, maxX - minX), bh = Math.max(180, maxY - minY);
-      const topPad = 78, botPad = (model.mode === 'sim' || state.mode === 'replay') ? 120 : 80;
+      const topPad = 78, botPad = state.mode === 'replay' ? 120 : 80;
       const k = Math.max(0.35, Math.min(w < 640 ? 0.88 : 1.05, Math.min((w - 36) / bw, (h - topPad - botPad) / bh)));
       const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
       return { k, x: w / 2 - cx * k, y: (topPad + (h - botPad)) / 2 - cy * k };
@@ -748,28 +621,26 @@
       }
       const totalItems = ul.childElementCount;
       empty.hidden = totalItems > 0;
-      empty.textContent = model.mode === 'sim' ? '模拟节点：指标随当前帧更新；事实明细请切回实时项目查看。' : '该节点在当前阶段暂无关联事实记录。';
+      empty.textContent = '该节点在当前阶段暂无关联事实记录。';
     }
 
     function render(moveCamera) {
       if (state.destroyed) return;
       const model = currentModel();
       state.model = model;
-      const simControls = rootEl.querySelector('[data-lar-sim-controls]');
+      const playControls = rootEl.querySelector('[data-lar-play-controls]');
       const timeline = $('.lar-timeline'), skeletonBtn = rootEl.querySelector('[data-lar-act="skeleton"]');
-      const isFrameMode = state.mode === 'sim' || state.mode === 'replay';
+      const isReplay = state.mode === 'replay';
       if (!model) {
-        const isRep = state.mode === 'replay';
-        const msg = state.simError
-          ? `${isRep ? '回放' : '模拟'}数据加载失败：${state.simError}`
-          : (isRep ? (state.replayLoading ? '正在从事件账本折叠回放帧…' : '当前运行暂无回放帧（请先开始一次审计）。') : '正在加载模拟进度数据…');
-        $('.lar-status b').textContent = isRep ? 'REPLAY' : 'SIMULATION';
-        $('.lar-status span').textContent = msg;
-        $('.lar-badge').setAttribute('data-sim', isRep ? 'false' : 'true');
-        $('.lar-badge').textContent = isRep ? 'REPLAY' : 'SIMULATION';
-        simControls.hidden = !isFrameMode; simControls.style.display = isFrameMode ? 'inline-flex' : 'none';
-        timeline.hidden = !isFrameMode;
-        skeletonBtn.style.display = 'none';
+        const msg = state.replayError
+          ? `回放数据加载失败：${state.replayError}`
+          : (state.replayLoading ? '正在从事件账本折叠回放帧…' : '当前运行暂无回放帧（请先开始一次审计）。');
+        $('.lar-status b').textContent = isReplay ? 'REPLAY' : 'LIVE';
+        $('.lar-status span').textContent = isReplay ? msg : '尚未读取到 scope 审计过程记录；可切其他视图查看图谱。';
+        $('.lar-badge').textContent = isReplay ? 'REPLAY' : 'LIVE';
+        playControls.hidden = !isReplay; playControls.style.display = isReplay ? 'inline-flex' : 'none';
+        timeline.hidden = !isReplay;
+        skeletonBtn.style.display = isReplay ? 'none' : 'inline-flex';
         return;
       }
       rebuildDomFor(model);
@@ -803,7 +674,7 @@
         const g = edgeEls[e.id];
         if (!g) return;
         const touch = Boolean(near && (e.from === state.selectedId || e.to === state.selectedId));
-        let op = e.visible ? (e.active ? 1 : (model.mode === 'sim' ? 0.62 : 0.72)) : 0;
+        let op = e.visible ? (e.active ? 1 : 0.72) : 0;
         if (e.visible && near) op = touch ? 1 : 0.08;
         g.style.opacity = String(op);
         g.style.pointerEvents = e.visible ? '' : 'none';
@@ -822,7 +693,7 @@
         sp.style.opacity = n.visible && !hasEdge ? '0.55' : (n.visible ? (n.active ? '0.8' : '0.22') : '0');
       });
 
-      orbitInner.style.opacity = (state.mode === 'sim' && state.simIndex === 0) || (state.mode === 'replay' && state.replayIndex === 0) ? '0' : '.2';
+      orbitInner.style.opacity = (state.mode === 'replay' && state.replayIndex === 0) ? '0' : '.2';
       orbitMid.style.opacity = model.nodes.some(n => n.visible && n.shape === 'sat') ? '.14' : '0';
       orbitOuter.style.opacity = model.nodes.some(n => n.visible && Math.hypot(n.cx, n.cy) > 300) ? '.2' : '0';
 
@@ -832,22 +703,19 @@
         : model.summary.text;
 
       const badge = $('.lar-badge');
-      badge.setAttribute('data-sim', model.mode === 'sim' ? 'true' : 'false');
-      badge.textContent = model.mode === 'sim' ? `SIMULATION · ${{ sim_a: 'A', sim_b: 'B', sim_c: 'C' }[state.simKey]}` : ((state.mode === 'replay' || (state.livePayload.replay && state.livePayload.replay.active)) ? 'REPLAY' : 'LIVE');
+      badge.textContent = (state.mode === 'replay' || (state.livePayload.replay && state.livePayload.replay.active)) ? 'REPLAY' : 'LIVE';
 
       $$('[data-lar-mode="live"]').forEach(b => b.setAttribute('aria-pressed', state.mode === 'live' ? 'true' : 'false'));
       $$('[data-lar-mode="replay"]').forEach(b => b.setAttribute('aria-pressed', state.mode === 'replay' ? 'true' : 'false'));
-      $$('[data-lar-sim]').forEach(b => b.setAttribute('aria-pressed', b.dataset.larSim === state.simKey && state.mode === 'sim' ? 'true' : 'false'));
-      simControls.hidden = !isFrameMode;
-      simControls.style.display = isFrameMode ? 'inline-flex' : 'none';
-      timeline.hidden = !isFrameMode;
+      playControls.hidden = !isReplay;
+      playControls.style.display = isReplay ? 'inline-flex' : 'none';
+      timeline.hidden = !isReplay;
       skeletonBtn.style.display = state.mode === 'live' ? 'inline-flex' : 'none';
       skeletonBtn.setAttribute('aria-pressed', state.showSkeleton ? 'true' : 'false');
 
-      if (isFrameMode) {
-        const isReplay = state.mode === 'replay';
-        const count = isReplay ? state.replayFrames.length : (((feedCache[state.simKey] || {}).frames) || []).length;
-        const curIdx = isReplay ? state.replayIndex : state.simIndex;
+      if (isReplay) {
+        const count = state.replayFrames.length;
+        const curIdx = state.replayIndex;
         $('.lar-tl-clock').textContent = model.summary.clockText;
         $('.lar-tl-pct').textContent = model.summary.progressPct + '%';
         const range = timeline.querySelector('input');
@@ -857,7 +725,7 @@
         if (prevBtn) prevBtn.disabled = curIdx <= 0 || count === 0;
         if (nextBtn) nextBtn.disabled = curIdx >= count - 1 || count === 0;
         const playBtn = rootEl.querySelector('[data-lar-act="play"]');
-        if (playBtn) playBtn.textContent = state.simPlaying ? '暂停' : (curIdx >= count - 1 ? '重播' : '播放');
+        if (playBtn) playBtn.textContent = state.playing ? '暂停' : (curIdx >= count - 1 ? '重播' : '播放');
         $('.lar-hud [data-lar-act="speed"]').textContent = state.speed + '×';
       }
 
@@ -867,50 +735,39 @@
       state.lastRenderSig = JSON.stringify([model.mode, model.nodes.map(n => [n.id, n.visible, n.state, n.sub]), model.summary.text, state.selectedId]);
     }
 
-    function stopSimPlay() {
-      state.simPlaying = false;
-      if (state.simTimer) { clearTimeout(state.simTimer); state.simTimer = null; }
+    function stopPlay() {
+      state.playing = false;
+      if (state.playTimer) { clearTimeout(state.playTimer); state.playTimer = null; }
     }
-    function frameCount() {
-      if (state.mode === 'replay') return state.replayFrames.length;
-      const feed = feedCache[state.simKey];
-      return feed && feed.frames ? feed.frames.length : 0;
-    }
-    function getFrameIdx() { return state.mode === 'replay' ? state.replayIndex : state.simIndex; }
-    function setFrameIdx(v) { if (state.mode === 'replay') state.replayIndex = v; else state.simIndex = v; }
+    function frameCount() { return state.replayFrames.length; }
+    function getFrameIdx() { return state.replayIndex; }
+    function setFrameIdx(v) { state.replayIndex = v; }
 
-    function simDelay() {
-      if (state.mode === 'replay') {
-        const f = state.replayFrames, i = state.replayIndex;
-        const cur = f[i], nxt = f[i + 1];
-        if (!cur) return 500 / state.speed;
-        const dt = nxt ? Math.max(350, nxt.t_ms - cur.t_ms) : 900;
-        return Math.max(300, Math.min(1150, dt * 0.6)) / state.speed;
-      }
-      const feed = feedCache[state.simKey];
-      const cur = feed.frames[state.simIndex], nxt = feed.frames[state.simIndex + 1];
-      const dt = nxt ? Math.max(500, nxt.t_ms - cur.t_ms) : 1000;
-      return Math.max(380, Math.min(1200, dt * 0.03)) / state.speed;
+    function replayDelay() {
+      const f = state.replayFrames, i = state.replayIndex;
+      const cur = f[i], nxt = f[i + 1];
+      if (!cur) return 500 / state.speed;
+      const dt = nxt ? Math.max(350, nxt.t_ms - cur.t_ms) : 900;
+      return Math.max(300, Math.min(1150, dt * 0.6)) / state.speed;
     }
-    function scheduleSimPlay() {
-      if (state.simTimer) clearTimeout(state.simTimer);
-      state.simTimer = setTimeout(() => {
+    function schedulePlay() {
+      if (state.playTimer) clearTimeout(state.playTimer);
+      state.playTimer = setTimeout(() => {
         const count = frameCount();
-        if (state.mode !== 'sim' && state.mode !== 'replay') { stopSimPlay(); return; }
-        if (!count || state.simIndex >= count - 1 && state.mode !== 'replay') { stopSimPlay(); render(false); return; }
-        if (getFrameIdx() >= count - 1) { stopSimPlay(); render(false); return; }
+        if (state.mode !== 'replay') { stopPlay(); return; }
+        if (!count || getFrameIdx() >= count - 1) { stopPlay(); render(false); return; }
         setFrameIdx(getFrameIdx() + 1);
         render(true);
-        if (getFrameIdx() >= count - 1) stopSimPlay();
-        if (state.simPlaying) scheduleSimPlay();
-      }, simDelay());
+        if (getFrameIdx() >= count - 1) stopPlay();
+        if (state.playing) schedulePlay();
+      }, replayDelay());
     }
-    function toggleSimPlay() {
+    function togglePlay() {
       const count = frameCount();
       if (!count) return;
-      if (state.simPlaying) { stopSimPlay(); render(false); return; }
+      if (state.playing) { stopPlay(); render(false); return; }
       if (getFrameIdx() >= count - 1) setFrameIdx(0);
-      state.simPlaying = true; state.selectedId = null; render(true); scheduleSimPlay();
+      state.playing = true; state.selectedId = null; render(true); schedulePlay();
     }
     function loadReplayFrames() {
       state.replayLoading = true;
@@ -927,25 +784,18 @@
         const frames = Array.isArray(data) ? data : (data && data.frames || []);
         state.replayFrames = frames;
         state.replayIndex = Math.min(state.replayIndex, Math.max(0, frames.length - 1));
-        state.replayLoading = false; state.simError = '';
+        state.replayLoading = false; state.replayError = '';
       }).catch(err => {
         state.replayLoading = false; state.replayFrames = [];
-        state.simError = String(err && err.message || err);
+        state.replayError = String(err && err.message || err);
       });
     }
-    function setMode(mode, simKey) {
-      stopSimPlay();
-      state.mode = mode;
-      if (simKey) state.simKey = simKey;
-      state.simIndex = 0; state.replayIndex = 0; state.selectedId = null; state.lastCamKey = '';
+    function setMode(mode) {
+      stopPlay();
+      state.mode = mode === 'replay' ? 'replay' : 'live';
+      state.replayIndex = 0; state.selectedId = null; state.lastCamKey = '';
       nodeLayer.dataset.structKey = '';
-      if (mode === 'sim' && !feedCache[state.simKey]) {
-        render(false);
-        fetch(SIM_URLS[state.simKey], { credentials: 'same-origin' })
-          .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
-          .then(data => { feedCache[state.simKey] = data; state.simError = ''; if (state.mode === 'sim') render(true); })
-          .catch(err => { state.simError = String(err && err.message || err); if (state.mode === 'sim') render(false); });
-      } else if (mode === 'replay') {
+      if (state.mode === 'replay') {
         state.replayFrames = [];
         render(false);
         loadReplayFrames().then(() => { if (state.mode === 'replay') render(true); });
@@ -959,14 +809,13 @@
       if (!b || !rootEl.contains(b)) return;
       if (b.dataset.larMode === 'live') { setMode('live'); return; }
       if (b.dataset.larMode === 'replay') { setMode('replay'); return; }
-      if (b.dataset.larSim) { setMode('sim', b.dataset.larSim); return; }
       const act = b.dataset.larAct;
       if (!act) return;
-      if (act === 'play') toggleSimPlay();
-      else if (act === 'prev' && frameCount()) { stopSimPlay(); setFrameIdx(Math.max(0, getFrameIdx() - 1)); state.selectedId = null; render(true); }
-      else if (act === 'next' && frameCount()) { stopSimPlay(); setFrameIdx(Math.min(frameCount() - 1, getFrameIdx() + 1)); state.selectedId = null; render(true); }
-      else if (act === 'reset') { stopSimPlay(); setFrameIdx(0); state.selectedId = null; render(true); }
-      else if (act === 'speed') { state.speed = state.speed === 1 ? 2 : state.speed === 2 ? 4 : 1; if (state.simPlaying) scheduleSimPlay(); render(false); }
+      if (act === 'play') togglePlay();
+      else if (act === 'prev' && frameCount()) { stopPlay(); setFrameIdx(Math.max(0, getFrameIdx() - 1)); state.selectedId = null; render(true); }
+      else if (act === 'next' && frameCount()) { stopPlay(); setFrameIdx(Math.min(frameCount() - 1, getFrameIdx() + 1)); state.selectedId = null; render(true); }
+      else if (act === 'reset') { stopPlay(); setFrameIdx(0); state.selectedId = null; render(true); }
+      else if (act === 'speed') { state.speed = state.speed === 1 ? 2 : state.speed === 2 ? 4 : 1; if (state.playing) schedulePlay(); render(false); }
       else if (act === 'skeleton') { state.showSkeleton = !state.showSkeleton; state.lastCamKey = ''; render(true); }
       else if (act === 'fit') { state.lastCamKey = ''; if (state.model) { state.transform = cameraTargetFor(state.model); applyTransform(); } }
       else if (act === 'zoom-in' || act === 'zoom-out') {
@@ -979,7 +828,7 @@
     });
 
     const rangeInput = $('.lar-timeline input');
-    rangeInput.addEventListener('input', () => { stopSimPlay(); setFrameIdx(Math.max(0, Math.min(frameCount() - 1, Number(rangeInput.value) || 0))); state.selectedId = null; render(true); });
+    rangeInput.addEventListener('input', () => { stopPlay(); setFrameIdx(Math.max(0, Math.min(frameCount() - 1, Number(rangeInput.value) || 0))); state.selectedId = null; render(true); });
 
     let drag = null;
     svg.addEventListener('pointerdown', ev => {
@@ -1031,13 +880,13 @@
         state.livePayload = payload || state.livePayload;
         if (state.mode === 'live') render(false);
       },
-      setMode(mode, simKey) { setMode(mode, simKey); },
+      setMode(mode) { setMode(mode); },
       refreshReplay() {
         if (state.mode !== 'replay') return;
         return loadReplayFrames().then(() => { if (state.mode === 'replay') render(true); });
       },
       destroy() {
-        state.destroyed = true; stopSimPlay();
+        state.destroyed = true; stopPlay();
         clearInterval(timer);
         if (camAnim) cancelAnimationFrame(camAnim);
         if (ro) ro.disconnect();
@@ -1047,5 +896,5 @@
     };
   }
 
-  return { STAGES, buildLiveModel, buildSimModel, mount };
+  return { STAGES, buildLiveModel, mount };
 });

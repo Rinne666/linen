@@ -13,7 +13,7 @@
 ## 1. 径向过程图组件的气质与表面模式（paper/marker 令牌，§1–§5）
 - **表面模式**：Operate（证据优先的安全审计过程阅读器）。
 - **视觉隐喻**：暖纸画布上的森林绿马克笔手绘图（paper + marker），强调图拓扑、阶段环与子代理卫星，而非 KPI 卡片墙。
-- **文案原则**：克制、可扫读；不在界面卡片与路径标签上暴露本机绝对路径（只显示目录名或 `github.com/owner/repo`）；`confirmed`、`runtime_validated`、`SIMULATION` 等关键口径直接标明。
+- **文案原则**：克制、可扫读；不在界面卡片与路径标签上暴露本机绝对路径（只显示目录名或 `github.com/owner/repo`）；`confirmed`、`runtime_validated` 等关键口径直接标明。
 
 ## 2. 色彩令牌（`:root`）
 | 令牌 | 色值 | 用途 |
@@ -34,7 +34,7 @@
 ## 4. 过程网双通道与三来源
 - **8 阶段环 + 菱形门**：`candidate_review`（门①）与 `record_review`（门②）使用菱形视觉语法；未发生事实的阶段保持未记录，不伪造点亮。
 - **卫星代理层**：外圈挂真实子代理实例，点按打开该代理 Loop 轨迹抽屉（步数、工具调用、输入/结果摘要），溢出的实例由 `+N代理` 计数兜底并可在「代理拓扑」Tab 查看完整树。
-- **来源徽章**：`LIVE`（实时账本）、`REPLAY`（事件流折叠回放，按 `seq` 截断，绝不泄露未来裁决）、`SIMULATION · A/B/C`（独立 fixture，仅显式加载，绝不与真实账本混流）。
+- **来源徽章**：`LIVE`（实时账本）、`REPLAY`（事件流折叠回放，按 `seq` 截断，绝不泄露未来裁决）；界面不再提供模拟/演示 fixture，只有真实账本与真实回放两种来源。
 
 ## 5. 状态与裁决表达一致性
 - 候选事实新增 `derived_status`（`unverified / pending_record / confirmed / rejected / needs_validation`）用于抽屉与精确状态展示，同时保留兼容旧 JS 模型的 `status` 字段，避免污染 confirmed/rejected 计数。

@@ -430,7 +430,7 @@
         var host = h("div", { class: "panel" },
           h("div", { class: "panel-h" },
             h("span", { text: "径向过程图谱" }),
-            h("span", { class: "sub", text: "点击节点/代理查看证据抽屉；支持回放与模拟进度" }),
+            h("span", { class: "sub", text: "点击节点/代理查看证据抽屉；支持实时与事件账本回放" }),
             h("span", { class: "spacer" }),
             h("a", { class: "btn small", href: "#/runs/" + encodeURIComponent(runId) + "?tab=session", text: "会话记录" }),
             h("a", { class: "btn small", href: "#/runs/" + encodeURIComponent(runId) + "?tab=findings", text: "候选发现" }),

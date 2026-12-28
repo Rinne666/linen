@@ -561,7 +561,7 @@
         host.appendChild(h("div", { class: "panel" },
           h("div", { class: "panel-h" },
             h("span", { text: "径向过程图谱" }),
-            h("span", { class: "sub", text: "按事件账本渐进展开八阶段；点击事实/候选/代理节点查看证据抽屉；支持回放与模拟" }),
+            h("span", { class: "sub", text: "按事件账本渐进展开八阶段；点击事实/候选/代理节点查看证据抽屉；支持实时与回放" }),
             h("span", { class: "spacer" }),
             h("button", { type: "button", class: "btn small", text: "刷新图谱", onclick: function () { ctx.navigate("#/workbench?tab=graph&project=" + enc(state.projectId) + "&run=" + enc(state.runId)); } })
           ),

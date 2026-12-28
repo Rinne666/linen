@@ -180,10 +180,11 @@ class HttpLandingTests(unittest.TestCase):
                 self.assertEqual(s, 200)
                 self.assertIn(b"buildLiveModel", js)
 
+                # SIMULATION demo fixtures were removed; old fixture URLs must no longer be served.
                 for n in ("a", "b", "c"):
-                    s, body = get(f"/static/demo/audit-radial-sim-{n}.json")
-                    self.assertEqual(s, 200)
-                    self.assertTrue(json.loads(body)["meta"]["simulation"])
+                    with self.assertRaises(urllib.error.HTTPError) as cm:
+                        get(f"/static/demo/audit-radial-sim-{n}.json")
+                    self.assertEqual(cm.exception.code, 404)
 
                 # Whitelist blocks arbitrary static paths
                 with self.assertRaises(urllib.error.HTTPError) as cm:

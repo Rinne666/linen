@@ -7,7 +7,7 @@
 已退役并移出主干的历史架构：
 - **`linen` 旧主干**：FastAPI Server + 独立 Dispatcher 进程 + Intent 租约/心跳协议 + 外部 `codex/claude/pi` CLI 或 `harness_agent` worker。它把协调交给调度器轮询与队列，仓库切换只改一半导致 CI/部署/文档断裂。
 - **`agentcore` 独立内核主干**：`Kernel.tick()` 线性 pack 状态机派生任务。其代码确定性强，但与 Lead 模型驱动编排是两套互斥的控制面。它优秀的**事件账本触发器、加固 Docker 沙箱（create→inspect attestation→start→…→rm -f）与容器内主动隔离探针**已被移植进 `agentloop/agentloop/sandbox/`（沙箱内层模块来自 `agentcore` 2026-12-25 版本并做了纯 stdlib 本地依赖适配）。
-- **`app/` 静态 mock 原型**：过程网视觉原型，已演化为 `agentloop` 内的 `audit-radial.js` 与 LIVE/REPLAY/SIMULATION 三来源工作台。
+- **`app/` 静态 mock 原型**：过程网视觉原型，已演化为 `agentloop` 内的 `audit-radial.js` 与 LIVE/REPLAY 双来源工作台（模拟演示 fixture 已清除）。
 
 ## 2. Graph Agent 的定义
 
@@ -122,7 +122,7 @@
 
 ## 8. 测试分层
 
-- `make test`（默认离线）：194 个测试，191 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
+- `make test`（默认离线）：193 个测试，190 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
 - `make test-docker`（`AGENTLOOP_DOCKER_TESTS=1`）：在真实 Docker 上运行 shipped `sqli_diff.json` CLI、直接差分三反例（有效 PoC / 自印 marker / 崩溃补丁）以及完整 scripted 静态审计 + reproducer 角色运行时验证闭环，并断言无残留 `agentloop-sbx` 容器。
 
 

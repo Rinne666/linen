@@ -10,7 +10,6 @@ import unittest
 
 STATIC = Path(__file__).resolve().parents[1] / "agentloop" / "static"
 MODULE = STATIC / "audit-radial.js"
-DEMO = STATIC / "demo"
 
 
 def node_call_batch(calls):
@@ -97,33 +96,6 @@ class RadialModelContractTests(unittest.TestCase):
         self.assertTrue(sats[0]["active"])
         self.assertIn("子代理1", by(r[8], "kernel")["sub"])
 
-    def test_sim_fixtures_monotonic_and_terminal(self):
-        feeds = [json.loads((DEMO / f"audit-radial-sim-{n}.json").read_text(encoding="utf-8")) for n in ("a", "b", "c")]
-        calls = []
-        for f in feeds:
-            self.assertTrue(f["meta"]["simulation"] is True)
-            for i in range(len(f["frames"])):
-                calls.append(["buildSimModel", [f, i]])
-        outs = node_call_batch(calls)
-        pos = 0
-        for f, exp_c in zip(feeds, (True, False, False)):
-            prev = set()
-            for _ in f["frames"]:
-                m = outs[pos]
-                pos += 1
-                vis = {n["id"] for n in m["nodes"] if n["visible"]}
-                self.assertTrue(prev.issubset(vis))
-                for e in m["edges"]:
-                    if e["visible"]:
-                        self.assertIn(e["from"], vis)
-                        self.assertIn(e["to"], vis)
-                prev = vis
-            final = outs[pos - 1]
-            by = {n["id"]: n for n in final["nodes"]}
-            self.assertEqual(by["confirmed"]["visible"], exp_c)
-            self.assertTrue(by["rejected"]["visible"])
-            if not exp_c:
-                self.assertTrue(by["unresolved"]["visible"])
 
 
 if __name__ == "__main__":
