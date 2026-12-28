@@ -192,8 +192,6 @@ class RunConfig:
     require_independent_verification: bool = True
     require_record_review: bool = True
     allow_nested_spawn: bool = True
-    scripted_step_delay_ms: int = 350
-    inject_citation_error: bool = True
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "RunConfig":
@@ -220,7 +218,7 @@ class TokenLedger:
 class AgentLoopRunner:
     def __init__(
         self, run_id: str, goal: str, target_dir: str | Path, run_dir: str | Path,
-        backend_name: str = "scripted", model: str | None = None, config: dict | RunConfig | None = None,
+        backend_name: str = "openai", model: str | None = None, config: dict | RunConfig | None = None,
         cancel_event: threading.Event | None = None, backend=None,
         api_key: str | None = None, base_url: str | None = None,
         sandbox_runner=None, hooks=None,
@@ -241,8 +239,6 @@ class AgentLoopRunner:
         self.lead_agent_id = f"lead_{run_id[-6:]}"
         self.backend = backend or build_backend(
             backend_name, model=model,
-            scripted_step_delay_ms=self.cfg.scripted_step_delay_ms,
-            inject_citation_error=self.cfg.inject_citation_error,
             api_key=api_key, base_url=base_url,
         )
         self.model = model or getattr(self.backend, "model", backend_name)
@@ -496,7 +492,7 @@ class AgentLoopRunner:
         cfg.update(dict(config_overrides or {}))
         r = cls(
             run_id, run.get("goal") or "", run.get("target_dir") or "", run_dir,
-            backend_name=run.get("backend") or "scripted", model=model or run.get("model"),
+            backend_name=run.get("backend") or "openai", model=model or run.get("model"),
             config=cfg, backend=backend, api_key=api_key, base_url=base_url,
             sandbox_runner=sandbox_runner,
         )
@@ -671,7 +667,7 @@ class AgentLoopRunner:
             messages = build_agent_messages(
                 role=role, mission=mission, sys_prompt=sys_prompt,
                 ctx_pack=ctx_pack or None, memory_hits=memory_hits or None,
-                is_root=is_root, backend_name=self.backend_name, playbook=LEAD_PLAYBOOK,
+                is_root=is_root, playbook=LEAD_PLAYBOOK,
                 depth=depth, max_depth=self.cfg.max_depth, can_nested_spawn=self.cfg.allow_nested_spawn,
             )
         produced_fact_ids: list[str] = []
@@ -1210,9 +1206,8 @@ class AgentLoopRunner:
             if name == "read_artifact":
                 return self._tool_read_artifact(args)
             if name == "read_code_slice":
-                is_live_llm = self.backend_name != "scripted"
-                max_lines = max(10, int(self.cfg.max_slice_lines or 100)) if is_live_llm else 200
-                if is_live_llm and turn_state is not None:
+                max_lines = max(10, int(self.cfg.max_slice_lines or 100))
+                if turn_state is not None:
                     max_per_turn = max(1, int(self.cfg.max_slices_per_turn or 4))
                     with self._slice_turn_lock:
                         used = int(turn_state.get("slice_calls") or 0)

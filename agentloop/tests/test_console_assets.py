@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 
 from agentloop.server import create_server
+from tests.scripted_backend import ScriptedBackend
 
 HERE = Path(__file__).resolve().parent
 STATIC = HERE.parent / "agentloop" / "static"
@@ -111,12 +112,13 @@ class EventPagerTests(unittest.TestCase):
 
     def test_forward_paging_and_validation(self):
         with tempfile.TemporaryDirectory(dir=str(HERE)) as tmp:
-            httpd = create_server("127.0.0.1", 0, runs_root=tmp, default_target=SAMPLE_TARGET)
+            httpd = create_server("127.0.0.1", 0, runs_root=tmp, default_target=SAMPLE_TARGET,
+                                  backend_factory=lambda *a, **k: ScriptedBackend())
             th = threading.Thread(target=httpd.serve_forever, daemon=True)
             th.start()
             base = f"http://127.0.0.1:{httpd.server_address[1]}"
             try:
-                code, raw = self._call(base, "/api/runs", {"backend": "scripted", "scripted_step_delay_ms": 0})
+                code, raw = self._call(base, "/api/runs", {"backend": "openai"})
                 self.assertEqual(code, 201)
                 run_id = json.loads(raw)["run_id"]
                 deadline = time.monotonic() + 25

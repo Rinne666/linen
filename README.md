@@ -31,13 +31,10 @@ graph.sqlite3 (append-only events     Content-addressed artifacts
 ```bash
 cd /path/to/repo
 
-# 1) 跑离线测试（190 项通过 + 3 项真实 Docker 测试默认跳过，共 193 项，约 25s）
+# 1) 跑离线测试（193 项通过 + 3 项真实 Docker 测试默认跳过，共 196 项，约 25s）
 make test
 
-# 2) 命令行离线跑一轮 scripted 审计（无需 API Key，无需 Docker）
-make demo
-
-# 3) 启动 Web 控制台（/ 统一控制台；项目工作台已并入 #/workbench，旧 /workbench 自动 302）
+# 2) 启动 Web 控制台（/ 统一控制台；项目工作台已并入 #/workbench，旧 /workbench 自动 302）
 cd agentloop && python3 -m agentloop serve --host 127.0.0.1 --port 8790
 # 浏览器打开 http://127.0.0.1:8790/
 # 可选登录：加 --auth（或 AGENTLOOP_AUTH=1），首启 setup token 打印在 stderr 并写入 runs_root/_auth/setup-token.txt
@@ -80,9 +77,8 @@ python3 -m agentloop run --backend openai --target /path/to/authorized/repo --fo
 
 也可以在 Web「新建项目 → 高级设置」里选 OpenAI 兼容 API 直接填 Base URL / API Key / Model。**API Key 只存在内存中**：即使传入项目接口也不会写入 `projects.json`、SQLite、事件、artifact 或报告；且当调用方显式传入的 `base_url` 与配置 origin 不同时，后端不会附带环境变量里的 Key，防止密钥被外泄到第三方地址。
 
-支持的 `--backend`：
-- `scripted`：离线确定性场景引擎（走真实工具调用与门禁闭环，不执行目标代码，不要求 Docker）。
-- `openai`：OpenAI 兼容 `/chat/completions` tool-calling。
+支持的 `--backend`（运行时只包含真实模型后端，没有任何离线/模拟模式）：
+- `openai`（默认）：OpenAI 兼容 `/chat/completions` tool-calling。
 - `anthropic`：Anthropic Messages 原生 tool-use（代码与超时预算已实现，未在本机做真实端点冒烟）。
 
 ## 评测与微基准
@@ -145,7 +141,7 @@ PYTHONPATH=agentloop python3 -m agentloop score \
 - `GET /api/health`、`GET /api/config`、`GET /api/sandbox/doctor`（只读体检，不执行容器作业）
 - `GET /api/projects`、`POST /api/projects`、`GET/PATCH/DELETE /api/projects/{pid}`（或 `POST .../update`、`POST .../delete`）
 - `POST /api/projects/{pid}/runs`：在该项目下发起一轮审计，继承项目默认配置（`config` 请求字段优先级最高）
-- `GET /api/runs`、`POST /api/runs`（未显式传 `backend` 时默认 `scripted`，避免脚本误触发真实模型计费）
+- `GET /api/runs`、`POST /api/runs`（未显式传 `backend` 时默认 `openai`；必须配置真实模型凭据）
 - `POST /api/runs/{id}/stop`：取消并向子代理树传播
 - `GET /api/runs/{id}/graph?since_seq=`、`/process`、`/replay`、`/report`
 - `GET /api/runs/{id}/events?since_seq=&limit=`：前向分页原始事件账本（会话记录 / 事件视图，避免 400 条快照截断）
@@ -166,9 +162,8 @@ PYTHONPATH=agentloop python3 -m agentloop score \
 ## 测试
 
 ```bash
-make test          # 离线：193 项测试（190 通过 + 3 Docker 默认跳过），-W error::ResourceWarning
+make test          # 离线：196 项测试（193 通过 + 3 Docker 默认跳过），不调用模型；-W error::ResourceWarning
 make test-docker   # 真实 Docker：3 项差分 E2E 集成测试（需本地镜像与 daemon）
-make check         # make test + 离线 scripted 冒烟，输出报告到 /tmp/agentloop-check-report.json
 ```
 
 ## 边界与限制（请认真读）

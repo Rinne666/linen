@@ -15,14 +15,12 @@ import uuid
 
 from .runtime import RunConfig
 
-ALLOWED_BACKENDS = ("scripted", "openai", "anthropic")
+ALLOWED_BACKENDS = ("openai", "anthropic")
 RUN_MAP_UNGROUPED = "ungrouped"
 
 
 def _title_for_target(target_dir: str) -> str:
     b = Path(target_dir).name or "project"
-    if b == "sample_target":
-        return "示例商城源码审计"
     return f"{b} · 安全审计"
 
 
@@ -86,9 +84,9 @@ class ProjectRegistry:
                 raise ValueError(f"target_dir does not exist: {td}")
             out["target_dir"] = str(p.resolve())
         if "backend" in payload:
-            b = str(payload.get("backend") or "scripted").strip()
+            b = str(payload.get("backend") or "openai").strip()
             if b not in ALLOWED_BACKENDS:
-                raise ValueError("backend must be scripted | openai | anthropic")
+                raise ValueError("backend must be openai | anthropic")
             out["backend"] = b
         if "model" in payload:
             out["model"] = str(payload.get("model") or "").strip()[:120]
@@ -127,7 +125,7 @@ class ProjectRegistry:
                 "title": fields.get("title") or _title_for_target(fields["target_dir"]),
                 "target_dir": fields["target_dir"],
                 "goal": fields.get("goal") or self.default_goal,
-                "backend": fields.get("backend", "scripted"),
+                "backend": fields.get("backend", "openai"),
                 "model": fields.get("model", ""),
                 "base_url": fields.get("base_url", ""),
                 "repo_url": fields.get("repo_url", ""),
@@ -195,7 +193,7 @@ class ProjectRegistry:
             "title": _title_for_target(td),
             "target_dir": td,
             "goal": meta.get("goal") or self.default_goal,
-            "backend": meta.get("backend") if meta.get("backend") in ALLOWED_BACKENDS else "scripted",
+            "backend": meta.get("backend") if meta.get("backend") in ALLOWED_BACKENDS else "openai",
             "model": meta.get("model") or "",
             "base_url": meta.get("base_url") or "",
             "settings": self._clean_settings(meta.get("settings") or {}),
@@ -231,7 +229,7 @@ class ProjectRegistry:
                     {
                         "target_dir": r.get("target_dir") or self.default_target,
                         "goal": r.get("goal") or self.default_goal,
-                        "backend": r.get("backend") or "scripted",
+                        "backend": r.get("backend") or "openai",
                         "model": r.get("model") or "",
                     },
                     explicit_pid=RUN_MAP_UNGROUPED if mapped == RUN_MAP_UNGROUPED else None,
@@ -268,7 +266,7 @@ class ProjectRegistry:
             out["last_run_id"] = last["run_id"] if last else None
             out["last_run_status"] = last_status
             out["last_run_created_at"] = last["created_at"] if last else None
-            out["last_backend"] = (last.get("backend") if last else p.get("backend")) or "scripted"
+            out["last_backend"] = (last.get("backend") if last else p.get("backend")) or "openai"
             out["last_model"] = (last.get("model") if last else p.get("model")) or ""
             out["activity"] = act
             out["stats"] = stats
@@ -290,7 +288,7 @@ class ProjectRegistry:
             out_list.append(pack({
                 "id": RUN_MAP_UNGROUPED, "title": "未分组运行", "target_dir": "",
                 "goal": "未归属具体项目的独立审计运行（删除项目分组后运行数据在此保留）。",
-                "backend": "scripted", "model": "", "base_url": "", "settings": {}, "status": "active",
+                "backend": "openai", "model": "", "base_url": "", "settings": {}, "status": "active",
                 "created_at": ung[0].get("created_at") or time.time(), "updated_at": ung[0].get("created_at") or time.time(),
             }, ung, virtual=True))
 

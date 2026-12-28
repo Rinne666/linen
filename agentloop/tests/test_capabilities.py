@@ -18,6 +18,7 @@ from agentloop.capabilities import (
 )
 from agentloop.runtime import AgentLoopRunner, build_tool_schemas
 from agentloop.server import create_server
+from tests.scripted_backend import ScriptedBackend
 
 SAMPLE_TARGET = Path(__file__).resolve().parent.parent / "examples" / "sample_target"
 
@@ -247,7 +248,7 @@ class CapabilityHttpTests(unittest.TestCase):
         self.assertEqual(tool["schema"]["required"], base_schema["required"])
 
         # Runtime picks up overrides for newly created runs from runs_root/_settings.
-        runner = AgentLoopRunner("run_cap", "cap test", SAMPLE_TARGET, self.runs_root / "run_cap", backend_name="scripted")
+        runner = AgentLoopRunner("run_cap", "cap test", SAMPLE_TARGET, self.runs_root / "run_cap", backend_name="scripted", backend=ScriptedBackend())
         try:
             self.assertIn("list_files", runner._tool_overrides)
             eff = apply_tool_overrides(build_tool_schemas("hunter", 1, False, 3, True), runner._tool_overrides)

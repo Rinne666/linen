@@ -10,6 +10,7 @@ from agentloop.context import estimate_tokens, trim_messages_for_budget
 from agentloop.harness import unwrap_untrusted_output
 from agentloop.runtime import AgentLoopRunner
 from agentloop.sandbox.artifacts import ArtifactStore
+from tests.scripted_backend import ScriptedBackend
 
 REPO = Path(__file__).resolve().parents[2]
 SAMPLE_TARGET = REPO / "agentloop" / "examples" / "sample_target"
@@ -140,7 +141,7 @@ class ContextBudgetRuntimeTests(unittest.TestCase):
         r = AgentLoopRunner(
             "run_ctx", "context budget test", self.target, self.tmp / "run_ctx",
             backend_name="openai", backend=backend,
-            config={"scripted_step_delay_ms": 0, "agent_context_token_budget": 2400,
+            config={"agent_context_token_budget": 2400,
                     "context_keep_recent_tool_turns": 1, "max_steps_lead": 10},
         )
         report = r.run()
@@ -193,7 +194,7 @@ class RepeatedToolCallGuardTests(unittest.TestCase):
         r = AgentLoopRunner(
             "run_rep", "repeat guard test", self.target, self.tmp / "run_rep",
             backend_name="openai", backend=backend,
-            config={"scripted_step_delay_ms": 0, "max_steps_lead": 4, "max_tokens_total": 0},
+            config={"max_steps_lead": 4, "max_tokens_total": 0},
         )
         report = r.run()
         self.assertEqual(report["status"], "incomplete")
@@ -209,7 +210,7 @@ class CandidateDedupeTests(unittest.TestCase):
         self.tmp = Path(self.tmp_obj.name)
         self.r = AgentLoopRunner(
             "run_dedupe", "dedupe test", SAMPLE_TARGET, self.tmp / "run_dedupe",
-            backend_name="scripted", config={"scripted_step_delay_ms": 0},
+            backend_name="scripted", backend=ScriptedBackend(), config={},
         )
         self.r.prepare()
         self.addCleanup(self.r.store.close)

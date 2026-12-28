@@ -59,7 +59,7 @@ class LoopResilienceTests(unittest.TestCase):
 
         r = AgentLoopRunner(
             "run_flood", "flood test", self.target, self.tmp / "run_flood",
-            backend_name="openai", backend=FloodBackend(), config={"scripted_step_delay_ms": 0},
+            backend_name="openai", backend=FloodBackend(), config={},
         )
         report = r.run()
 
@@ -163,7 +163,7 @@ class BudgetTerminalStateTests(unittest.TestCase):
         backend = self._ToolLoopBackend()
         r = AgentLoopRunner(
             "run_tok", "token budget test", self.target, self.tmp / "run_tok",
-            backend_name="openai", backend=backend, config={"scripted_step_delay_ms": 0, "max_tokens_total": 10},
+            backend_name="openai", backend=backend, config={"max_tokens_total": 10},
         )
         report = r.run()
         self.assertEqual(report["status"], "incomplete")
@@ -176,7 +176,7 @@ class BudgetTerminalStateTests(unittest.TestCase):
         r = AgentLoopRunner(
             "run_steps", "step budget test", self.target, self.tmp / "run_steps",
             backend_name="openai", backend=backend,
-            config={"scripted_step_delay_ms": 0, "max_steps_lead": 2, "max_tokens_total": 0},
+            config={"max_steps_lead": 2, "max_tokens_total": 0},
         )
         report = r.run()
         self.assertEqual(report["status"], "incomplete")

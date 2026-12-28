@@ -5,12 +5,12 @@ import json
 
 
 def build_user_prompt(
-    *, mission: str, is_root: bool, backend_name: str, playbook: str,
+    *, mission: str, is_root: bool, playbook: str,
     ctx_pack: list | None, memory_hits: list | None,
     depth: int, max_depth: int, role: str, can_nested_spawn: bool,
 ) -> str:
     user_prompt = f"MISSION:\n{mission}\n"
-    if is_root and backend_name != "scripted":
+    if is_root:
         user_prompt += playbook
     if ctx_pack:
         user_prompt += (
@@ -36,12 +36,12 @@ def build_user_prompt(
 def build_agent_messages(
     *, role: str, mission: str, sys_prompt: str,
     ctx_pack: list | None = None, memory_hits: list | None = None,
-    is_root: bool = False, backend_name: str = "openai", playbook: str = "",
+    is_root: bool = False, playbook: str = "",
     depth: int = 0, max_depth: int = 3, can_nested_spawn: bool = True,
 ) -> list[dict]:
     """Pure function: build the initial [system, user] transcript for one agent."""
     user_prompt = build_user_prompt(
-        mission=mission, is_root=is_root, backend_name=backend_name, playbook=playbook,
+        mission=mission, is_root=is_root, playbook=playbook,
         ctx_pack=ctx_pack, memory_hits=memory_hits, depth=depth, max_depth=max_depth,
         role=role, can_nested_spawn=can_nested_spawn,
     )

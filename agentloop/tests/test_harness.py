@@ -115,7 +115,7 @@ class RuntimeHarnessIntegrationTests(unittest.TestCase):
             run_dir = root / "run_h"
             r = AgentLoopRunner(
                 "run_h", "harness boundary test", target, run_dir,
-                backend=ProbeBackend(), config={"max_tool_result_chars": 260, "scripted_step_delay_ms": 0},
+                backend=ProbeBackend(), config={"max_tool_result_chars": 260},
             )
             r.run()
 

@@ -25,6 +25,7 @@ from agentloop.plugins import PluginManager
 from agentloop.runtime import AgentLoopRunner, RunConfig, harness_fingerprint
 from agentloop.server import create_server
 from agentloop.skills_runtime import SkillRuntime
+from tests.scripted_backend import ScriptedBackend
 
 HERE = Path(__file__).resolve().parent
 FAKE_MCP = str(HERE / "fake_mcp_server.py")
@@ -117,9 +118,9 @@ class SkillRuntimeTests(unittest.TestCase):
 
     def test_fingerprint_tracks_skill_catalog(self):
         runs = self.tmp / "runs"
-        r1 = AgentLoopRunner("run_s1", "skill fp", SAMPLE_TARGET, runs / "run_s1", backend_name="scripted",
+        r1 = AgentLoopRunner("run_s1", "skill fp", SAMPLE_TARGET, runs / "run_s1", backend_name="scripted", backend=ScriptedBackend(),
                              skills_root=self.root, plugins_root=self.tmp / "no-plugins",
-                             mcp_config=self.tmp / "no-mcp.json", config={"scripted_step_delay_ms": 0})
+                             mcp_config=self.tmp / "no-mcp.json", config={})
         r1.prepare()
         h1 = r1.harness_fingerprint
         r1._close_extensions()
@@ -129,9 +130,9 @@ class SkillRuntimeTests(unittest.TestCase):
         self.assertEqual(h1["mcp_sha"], base["mcp_sha"])
 
         write_skill(self.root, "alpha", "Alpha workflow v2")
-        r2 = AgentLoopRunner("run_s2", "skill fp", SAMPLE_TARGET, runs / "run_s2", backend_name="scripted",
+        r2 = AgentLoopRunner("run_s2", "skill fp", SAMPLE_TARGET, runs / "run_s2", backend_name="scripted", backend=ScriptedBackend(),
                              skills_root=self.root, plugins_root=self.tmp / "no-plugins",
-                             mcp_config=self.tmp / "no-mcp.json", config={"scripted_step_delay_ms": 0})
+                             mcp_config=self.tmp / "no-mcp.json", config={})
         r2.prepare()
         self.assertNotEqual(r2.harness_fingerprint["skills_sha"], h1["skills_sha"])
         r2._close_extensions()
@@ -484,7 +485,7 @@ class RunnerExtensionTests(unittest.TestCase):
             run_id, "extension test", SAMPLE_TARGET, self.tmp / "runs" / run_id,
             backend_name="openai", backend=backend, skills_root=self.skills_root,
             mcp_config=self.mcp_cfg, plugins_root=self.plugins_root,
-            config={"scripted_step_delay_ms": 0},
+            config={},
         )
 
     def test_runner_injects_skill_brief_and_mcp_tools_only_for_allowed_roles(self):
@@ -715,7 +716,7 @@ class ExtensionApiTests(unittest.TestCase):
         r = AgentLoopRunner(
             "run_ov", "overlay test", SAMPLE_TARGET, self.runs_root / "run_ov",
             backend_name="openai", backend=NoopBackend(), skills_root=self.skills_root,
-            mcp_config=self.cfg, plugins_root=self.plugins_root, config={"scripted_step_delay_ms": 0},
+            mcp_config=self.cfg, plugins_root=self.plugins_root, config={},
         )
         r.prepare()
         try:

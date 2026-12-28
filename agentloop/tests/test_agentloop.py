@@ -15,6 +15,7 @@ from agentloop.graph import GraphStore
 from agentloop.runtime import AgentLoopRunner, RunConfig, evaluate_candidate
 from agentloop.server import create_server
 from agentloop.source import CitationError, FrozenSource
+from tests.scripted_backend import ScriptedBackend
 
 HERE = Path(__file__).resolve().parent
 SAMPLE_TARGET = HERE.parent / "examples" / "sample_target"
@@ -66,7 +67,7 @@ class GateAndPolicyTests(TempCase):
     def _make_runner(self, **cfg):
         run_dir = self.tmp / f"run_{time.time_ns()}"
         r = AgentLoopRunner("run_test", "test goal", SAMPLE_TARGET, run_dir,
-                            backend_name="scripted", config={"scripted_step_delay_ms": 0, **cfg})
+                            backend_name="scripted", backend=ScriptedBackend(), config=cfg)
         r.source = FrozenSource.build(SAMPLE_TARGET, run_dir / "snapshot")
         r.store.create_run(r.run_id, r.goal, str(SAMPLE_TARGET), str(r.source.snapshot_dir),
                            r.source.source_digest, r.source.manifest, "scripted", "test", {}, r.lead_agent_id)
@@ -146,11 +147,11 @@ class GateAndPolicyTests(TempCase):
 
 
 class FullPipelineTests(TempCase):
-    def test_scripted_full_audit_and_event_ledger(self):
+    def test_full_audit_and_event_ledger(self):
         run_dir = self.tmp / "full_run"
         runner = AgentLoopRunner(
             "run_full", "full audit", SAMPLE_TARGET, run_dir,
-            backend_name="scripted", config={"scripted_step_delay_ms": 0, "inject_citation_error": True},
+            backend_name="scripted", backend=ScriptedBackend(),
         )
         report = runner.run()
 
@@ -339,7 +340,8 @@ class CancellationDeadlineTests(TempCase):
 class ServerApiTests(TempCase):
     def test_progressive_graph_endpoint_and_stop(self):
         runs_root = self.tmp / "runs"
-        httpd = create_server("127.0.0.1", 0, runs_root=runs_root, default_target=SAMPLE_TARGET)
+        httpd = create_server("127.0.0.1", 0, runs_root=runs_root, default_target=SAMPLE_TARGET,
+                              backend_factory=lambda *a, **k: ScriptedBackend(step_delay_ms=45))
         port = httpd.server_address[1]
         th = threading.Thread(target=httpd.serve_forever, daemon=True)
         th.start()
@@ -360,7 +362,7 @@ class ServerApiTests(TempCase):
             self.assertIn("Graph Agent", html)
             self.assertIn("spawn_subagent", Path(__import__("agentloop").__file__).parent.joinpath("harness", "loop.py").read_text())
 
-            res = post_json("/api/runs", {"backend": "scripted", "scripted_step_delay_ms": 45})
+            res = post_json("/api/runs", {"backend": "openai", "step_delay_ms": 45})
             run_id = res["run_id"]
             since = 0
             sizes = []
@@ -474,7 +476,7 @@ class PrematureTextNudgeTests(TempCase):
                 ]}
 
         run_dir = self.tmp / "nudge"
-        r = AgentLoopRunner("run_nudge", "nudge test", SAMPLE_TARGET, run_dir, config={"scripted_step_delay_ms": 0}, backend=NarrateThenActBackend())
+        r = AgentLoopRunner("run_nudge", "nudge test", SAMPLE_TARGET, run_dir, config={}, backend=NarrateThenActBackend())
         r.run()
         store = GraphStore(run_dir / "graph.sqlite3")
         try:

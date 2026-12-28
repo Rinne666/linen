@@ -16,6 +16,7 @@ from agentloop.harness import unwrap_untrusted_output
 from agentloop.memory import MemoryError, MemoryStore
 from agentloop.runtime import AgentLoopRunner
 from agentloop.server import create_server
+from tests.scripted_backend import ScriptedBackend
 
 HERE = Path(__file__).resolve().parent
 SAMPLE_TARGET = HERE.parent / "examples" / "sample_target"
@@ -106,7 +107,7 @@ class _Case(unittest.TestCase):
         r = AgentLoopRunner(
             run_id, "memory p1 test", target, self.tmp / run_id,
             backend_name="fake" if backend is not None else "scripted",
-            backend=backend, config={"scripted_step_delay_ms": 0, **cfg},
+            backend=backend or ScriptedBackend(), config=cfg,
         )
         r.prepare()
         self.addCleanup(r.store.close)

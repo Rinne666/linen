@@ -14,6 +14,7 @@ from agentloop.backends import AnthropicBackend, OpenAIBackend
 from agentloop.context import build_context_pack, estimate_tokens
 from agentloop.runtime import AgentLoopRunner
 from agentloop.source import FrozenSource, SourceAccessError
+from tests.scripted_backend import ScriptedBackend
 
 HERE = Path(__file__).resolve().parent
 SAMPLE_TARGET = HERE.parent / "examples" / "sample_target"
@@ -40,7 +41,7 @@ class _Case(unittest.TestCase):
         r = AgentLoopRunner(
             run_id, "p1 context collab test", target, self.tmp / run_id,
             backend_name="fake" if backend is not None else "scripted",
-            backend=backend, config={"scripted_step_delay_ms": 0, **cfg},
+            backend=backend or ScriptedBackend(), config=cfg,
         )
         r.prepare()
         self.addCleanup(r.store.close)

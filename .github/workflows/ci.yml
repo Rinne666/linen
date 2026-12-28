@@ -31,11 +31,6 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
           PYTHONPATH: agentloop
         run: python3 -W error::ResourceWarning -m unittest discover -s agentloop/tests -v
-      - name: Offline scripted audit smoke
-        env:
-          PYTHONPATH: agentloop
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 -m agentloop run --backend scripted --delay-ms 0 --runs-root /tmp/agentloop-ci --format json > /tmp/agentloop-ci-report.json
 
   docker-sandbox:
     runs-on: ubuntu-latest

@@ -32,7 +32,7 @@ DEFAULT_GOAL = "对示例商城源码执行一次多子代理安全审计：侦�
 class RunManager:
     def __init__(self, runs_root: str | Path, default_target: str | Path,
                  skills_root: str | Path | None = None, plugins_root: str | Path | None = None,
-                 mcp_config: str | Path | None = None):
+                 mcp_config: str | Path | None = None, backend_factory=None):
         self.runs_root = Path(runs_root)
         self.runs_root.mkdir(parents=True, exist_ok=True)
         self.repos_root = self.runs_root / "_repos"
@@ -40,6 +40,7 @@ class RunManager:
         self.skills_root = Path(skills_root) if skills_root is not None else None
         self.plugins_root = Path(plugins_root) if plugins_root is not None else None
         self.mcp_config = Path(mcp_config) if mcp_config is not None else None
+        self.backend_factory = backend_factory
         self._lock = threading.Lock()
         self._runners: dict[str, AgentLoopRunner] = {}
         self._threads: dict[str, threading.Thread] = {}
@@ -66,9 +67,9 @@ class RunManager:
             if proj is None:
                 raise ValueError(f"project not found: {explicit_pid}")
 
-        backend = str(payload.get("backend") or (proj or {}).get("backend") or "scripted")
-        if backend not in ("scripted", "openai", "anthropic"):
-            raise ValueError("backend must be scripted | openai | anthropic")
+        backend = str(payload.get("backend") or (proj or {}).get("backend") or "openai")
+        if backend not in ("openai", "anthropic"):
+            raise ValueError("backend must be openai | anthropic")
         target_dir = str(payload.get("target_dir") or (proj or {}).get("target_dir") or self.default_target)
         if not Path(target_dir).is_dir():
             raise ValueError(f"target_dir does not exist: {target_dir}")
@@ -78,20 +79,16 @@ class RunManager:
 
         cfg = dict((proj or {}).get("settings") or {})
         cfg.update(dict(payload.get("config") or {}))
-        if "scripted_step_delay_ms" in payload and "scripted_step_delay_ms" not in (payload.get("config") or {}):
-            cfg["scripted_step_delay_ms"] = int(payload["scripted_step_delay_ms"])
-        if "inject_citation_error" in payload and "inject_citation_error" not in (payload.get("config") or {}):
-            cfg["inject_citation_error"] = bool(payload["inject_citation_error"])
-        if backend == "scripted":
-            cfg.setdefault("scripted_step_delay_ms", 320)
-
         model = payload.get("model") or (proj or {}).get("model") or None
         cancel_event = threading.Event()
         api_key = str(payload.get("api_key") or "").strip() or None
         base_url = str(payload.get("base_url") or (proj or {}).get("base_url") or "").strip() or None
+        backend_obj = None
+        if self.backend_factory is not None:
+            backend_obj = self.backend_factory(backend, model, api_key, base_url)
         runner = AgentLoopRunner(
             run_id, goal, target_dir, run_dir, backend_name=backend, model=model,
-            config=cfg, cancel_event=cancel_event,
+            config=cfg, cancel_event=cancel_event, backend=backend_obj,
             api_key=api_key, base_url=base_url,
             skills_root=self.skills_root, mcp_config=self.mcp_config, plugins_root=self.plugins_root,
         )
@@ -723,7 +720,6 @@ def make_handler(
                         {"id": "kimi-magpie", "label": "kimi/k3.2-flash · magpie 网关", "backend": "openai", "model": "kimi/k3.2-flash", "base_url": DEFAULT_OPENAI_BASE_URL},
                     ],
                     "backends": [
-                        {"id": "scripted", "label": "离线模拟（无需 Key）", "available": True},
                         {"id": "openai", "label": "OpenAI 兼容 API", "available": True, "env_key_present": has_openai},
                         {"id": "anthropic", "label": "Anthropic API", "available": True, "env_key_present": has_anthropic},
                     ],
@@ -1169,9 +1165,10 @@ def create_server(
     allowed_hosts: tuple[str, ...] | list[str] | None = None,
     allow_insecure_bind: bool = False,
     plugins_root: str | Path | None = None, mcp_config: str | Path | None = None,
+    backend_factory=None,
 ) -> ThreadingHTTPServer:
     here = Path(__file__).resolve().parent.parent
-    target = default_target or str(here / "examples" / "sample_target")
+    target = default_target or os.getcwd()
     root = runs_root or str(here / ".runs")
     if auth_enabled is None:
         auth_enabled = str(os.environ.get("AGENTLOOP_AUTH", "")).strip().lower() in ("1", "true", "yes", "on")
@@ -1181,7 +1178,7 @@ def create_server(
             f"refusing to bind non-loopback host {host!r} without auth; enable auth (--auth / AGENTLOOP_AUTH=1) "
             "or explicitly pass --allow-insecure-bind"
         )
-    manager = RunManager(root, target, skills_root=skills_root, plugins_root=plugins_root, mcp_config=mcp_config)
+    manager = RunManager(root, target, skills_root=skills_root, plugins_root=plugins_root, mcp_config=mcp_config, backend_factory=backend_factory)
     auth = AuthManager(root, enabled=bool(auth_enabled))
     cap_store = CapabilityStore(root)
     skill_store = SkillStore(Path(skills_root) if skills_root else here / "skills")

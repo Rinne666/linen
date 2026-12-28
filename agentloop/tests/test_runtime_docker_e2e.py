@@ -16,6 +16,7 @@ from agentloop.sandbox import doctor
 from agentloop.sandbox.artifacts import ArtifactStore
 from agentloop.report import build_report
 from agentloop.sandbox.verify import run_differential_verification
+from tests.scripted_backend import ScriptedBackend
 
 HERE = Path(__file__).resolve().parent
 SAMPLE_TARGET = HERE.parent / "examples" / "sample_target"
@@ -118,7 +119,7 @@ class RealDockerDifferentialTests(unittest.TestCase):
     def test_reproducer_role_end_to_end_real_docker_writes_unforgeable_fact(self):
         r = AgentLoopRunner(
             "run_rt_e2e", "runtime verification e2e", SAMPLE_TARGET, self.tmp / "run_rt_e2e",
-            backend_name="scripted", config={"scripted_step_delay_ms": 0},
+            backend_name="scripted", backend=ScriptedBackend(), config={},
         )
         report = r.run()
         # Re-open closed store via fresh runner? run() closed store; reopen read-write to add runtime verification

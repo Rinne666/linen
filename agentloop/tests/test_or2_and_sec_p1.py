@@ -16,6 +16,7 @@ from agentloop.runtime import AgentLoopRunner
 from agentloop.sandbox import SandboxPolicy
 from agentloop.sandbox.docker import build_docker_command
 from agentloop.server import create_server
+from tests.scripted_backend import ScriptedBackend
 
 HERE = Path(__file__).resolve().parent
 SAMPLE_TARGET = HERE.parent / "examples" / "sample_target"
@@ -54,7 +55,7 @@ class _Case(unittest.TestCase):
         r = AgentLoopRunner(
             run_id, "or2/sec test", SAMPLE_TARGET, self.tmp / run_id,
             backend_name="fake" if backend is not None else "scripted",
-            backend=backend, config={"scripted_step_delay_ms": 0, **cfg},
+            backend=backend or ScriptedBackend(), config=cfg,
         )
         r.prepare()
         self.addCleanup(r.store.close)

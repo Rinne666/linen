@@ -12,6 +12,7 @@ from agentloop.runtime import (
     HARNESS_VERSION, RunConfig, AgentLoopRunner, build_tool_schemas, apply_tool_overrides,
     harness_fingerprint,
 )
+from tests.scripted_backend import ScriptedBackend
 
 SAMPLE_TARGET = Path(__file__).resolve().parent.parent / "examples" / "sample_target"
 
@@ -27,7 +28,7 @@ class HarnessFingerprintTests(unittest.TestCase):
     def _runner(self, run_id="run_fp", **cfg):
         r = AgentLoopRunner(
             run_id, "fingerprint test", SAMPLE_TARGET, self.tmp / run_id,
-            backend_name="scripted", config={"scripted_step_delay_ms": 0, **cfg},
+            backend_name="scripted", backend=ScriptedBackend(), config=cfg,
         )
         r.prepare()
         self.addCleanup(r.store.close)

@@ -155,7 +155,7 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
             "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
             "required": ["path", "content"],
         }
-        schemas.append(_fn("verify_runtime", "Run an attested, offline Docker sandbox differential PoC verification on a candidate that passed initial static review. Writes a code-authored runtime_verification Fact. runtime_validated=true requires BOTH: (a) vulnerable run triggers expected exit/marker AND execution trace hits EVERY candidate citation range; (b) fixed_files negative-control patch (non-empty .py overlay, AST-valid) does NOT trigger it, exits cleanly without Traceback, and still executes the cited neighborhoods.", {
+        schemas.append(_fn("verify_runtime", "Run an attested, network-isolated Docker sandbox differential PoC verification on a candidate that passed initial static review. Writes a code-authored runtime_verification Fact. runtime_validated=true requires BOTH: (a) vulnerable run triggers expected exit/marker AND execution trace hits EVERY candidate citation range; (b) fixed_files negative-control patch (non-empty .py overlay, AST-valid) does NOT trigger it, exits cleanly without Traceback, and still executes the cited neighborhoods.", {
             "candidate_fact_id": {"type": "string"},
             "test_files": {"type": "array", "minItems": 1, "maxItems": 8, "items": fixed_item},
             "command": {"type": "array", "minItems": 2, "maxItems": 16, "items": {"type": "string"}, "description": "例如 ['python3', 'poc.py']（不支持 -c/-m）"},

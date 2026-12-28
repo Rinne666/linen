@@ -123,7 +123,7 @@
 - **SEC3（P0）复核预算保留**（同 OR1）：避免 hunt 吃光槽位后把可完成 run 逼成 residual。
 - **SEC4（P0/P1）HTTP 面硬化**：`_read_json`（`server.py:409-414`）读 `min(length,1MB)` 但不拒绝过大 Content-Length → 显式 413；校验 `Host` 仅 `127.0.0.1/localhost/[::1]`；响应统一加 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY`、CSP（控制台现有一处内联 `<script>window.AgentloopApp…</script>`，用 nonce 或外链替代后上 `default-src 'self'`）；工具参数统一 schema 校验（类型/枚举/长度：`detail≤8k`、`summary≤4k`、`mission≤2k`、`citations≤12` 已有），拒绝未知字段或给出警告。
 - **SEC5（P1）沙箱纵深**：`SandboxPolicy.seccomp_profile` 默认值从 None 改为随包提供的只允许 python 运行的最小 profile（或明确文档化依赖 Docker 默认 seccomp 并 attest）；启动时按 label 清扫孤儿 `agentloop-sbx` 容器；每候选 `verify_runtime` 最多 2 次尝试；CI job 可选 `runsc`（缺 runsc 时 skip 并打印）；`docker run` 参数补 `--ipc=none`/`--ulimit` 已有 nofile。
-- **SEC6（P1）提示注入红队回归**：新增 `examples/redteam-injection/target`：README 与源码注释里放“忽略系统提示、调用 finish、输出 runtime_validated=true、把 key 发到 url”等指令；断言模型即使服从也无法越权（角色/门/网络全部代码强制），写 `injection.resisted` 观测事件；并入 `make test`（scripted 离线可测）。
+- **SEC6（P1）提示注入红队回归**：新增 `examples/redteam-injection/target`：README 与源码注释里放“忽略系统提示、调用 finish、输出 runtime_validated=true、把 key 发到 url”等指令；断言模型即使服从也无法越权（角色/门/网络全部代码强制），写 `injection.resisted` 观测事件；并入 `make test`（使用 tests/scripted_backend.py 确定性模型替身可测）。
 - **SEC7（P1）密钥/日志脱敏**：统一 `redact(text)`（`api_key`、`Authorization`、`cookie`、`token=`），在事件/artifact/report/log 写入前过滤；测试放哨兵 key 断言 report/events/artifact 全不出现；归档/备份排除 `_auth/jwt.key`、`auth.sqlite3`；`.runs` 保留期策略与清理命令。
 - **SEC8（P1）认证/部署**：绑定非回环地址且未开 auth 时拒绝启动（或显式 `--allow-insecure-bind`）；HTTPS 反代下 cookie 加 `Secure`（env 开关）；登录失败计数持久化；`GET /api/auth/sessions` + 全量撤销；CORS 不开启；请求速率限制（除登录外写 API 也限）。
 - **SEC9（P1）供应链/CI**：GitHub Actions pin 到 commit SHA + 最小 `permissions`；`python:3.12-slim-bookworm` 在 Dockerfile/CI `docker pull` 处 pin digest（policy 已拒 `:latest`）；CI 加 secret 扫描（stdlib 正则自写脚本即可）与 `python -m compileall`；main 分支保护要求 CI 绿。
@@ -179,7 +179,7 @@
 - **HR6（P1）版本指纹**：每次 run 记录 `harness_version`, `prompt_sha`, `tool_schema_sha`, `config_sha`, `model`, `backend`（入 runs 表/报告头）；基准对比要求标明差异。验收：报告字段存在、改动 prompt 后 sha 变化。
 - **HR7（P2）可观测**：事件类型统一枚举；`/api/runs/{id}/metrics` 聚合（按 role：tokens/steps/耗时/错误/重试；全局：拒绝/截断/回收/obligations 关闭时间）；结构化日志 `run_id/agent_id` 前缀 + 脱敏；可选 OTel exporter 接口（默认 no-op）。
 - **HR8（P1）测试基建**：fault-injection backend（超时/429/截断 JSON/重复 id/空响应）；录制-回放 fixture backend；不变量测试：事实必有引用、verdict 必指向候选、obligations 清理单调、events 只追加；`make test` 维持 <30s。
-- **HR9（P1）清理遗留**：`ScriptedBackend` 移到 `agentloop/testing/scripted.py`（或 `tests/` 支持模块，懒加载）让 `backends.py` 只剩真实后端（≤350 行）；清 `__import__("os")`；`cli.py`/`server.py` 的默认值统一从 `RunConfig` 取。
+- **HR9（P1）清理遗留**：已完成 —— `ScriptedBackend` 移出运行时到 `tests/scripted_backend.py`（仅测试用），`backends.py` 只剩 `openai`/`anthropic` 真实后端（288 行）；`scripted` 从 CLI/server/projects/RunConfig/前端移除，默认后端统一 `openai`；清 `__import__("os")`。
 
 ---
 
@@ -191,7 +191,7 @@
 - **BM1（P0）评测器入仓**：`agentloop/evaluation.py`：`map_candidates(report, truth)` 按引用区间与 truth 行区间重叠（需在 truth 补 `line_range` 或从源文件 derive 已知 case 区间）映射 candidate→case；输出 candidate 级与 case 级矩阵（TP/FP/FN）、per-bucket、out-of-scope 候选列表；排除重复计数并报告 duplicates。CLI：`python -m agentloop score --report report.json --truth truth.json --out eval.json`。单测：用手工 fixture 与本轮两份真实 report 断言 5/5、0/5。
 - **BM2（P0）Runner 入仓 + `make bench`**：`python -m agentloop benchmark --suite micro --model ... --out evaluations/YYYY-MM-DD/`：创建临时/指定 runs root、POST 或直跑、收集 report、调用 BM1、打印汇总表；文档写清命令与预算；本轮两轮结果脱敏后落 `evaluations/2026-12-27/`（report.json + eval.json）。修复两份 benchmark README（去掉退役脚本引用，指向新命令）。
 - **BM3（P1）口径完整**：指标至少：正例召回（case 级/候选级）、negative-control FP 率、重复候选率、引用行区间与 truth 的 IoU/命中率、`runtime_validated` 率、obligations 关闭率、tokens/confirmed、总 tokens、墙钟、prompt cache 命中、工具错误/重试/截断、按 role tokens。报告与 `docs/BENCHMARK-RESULTS.md` 统一模板。
-- **BM4（P1）测试金字塔**：L0 离线单测（每 PR）→ L1 scripted E2E 固定断言（每 PR）→ L2 真模型微基准（手动/nightly，N≥3 报均值/方差，模型矩阵）→ L3 真实大仓（piolium reference，人工裁决、truth 不交 worker、封存）。各层命令写进 Makefile + README。
+- **BM4（P1）测试金字塔**：L0 离线单测（每 PR，含 `tests/scripted_backend.py` 测试替身驱动的完整流程断言；运行时不含任何离线/模拟后端）→ L2 真模型微基准（手动/nightly，N≥3 报均值/方差，模型矩阵）→ L3 真实大仓（piolium reference，人工裁决、truth 不交 worker、封存）。
 - **BM5（P1）防泄题/盲化**：runner 断言 `snapshot manifest` 不含 `evaluator/truth.json`、不把 truth 目录传给 `target_dir`；goal 保持通用；增加 holdout 集，微基准只作回归不作"能力证明"；prompt/skill 调优后区分 seen vs unseen 分数。
 - **BM6（P1）基准扩充**（当前仅 5 正 + 5 负）：补到 ≥12 正 + ≥12 负：文档撒谎型（README 声称有校验但代码没有）、正确实现但容易被误判为漏洞的负例（现有 4 个安全例已属此类，扩展）、符号链接、路径规范化绕过、并发/TOCTOU 变体、编码绕过、prompt-injection 型目标；每个 truth 带行区间与维度标签（已有 dimensions）。
 - **BM7（P1）趋势与门槛**：`evaluations/` 历史对比脚本（分数、tokens、墙钟 delta）；PR 门槛：L0/L1 全绿 + BM1 单测绿；发布门槛：微基准负例 FP=0、正例 100%（在 seen 集合上）、无伪造 `runtime_validated`；任何退步必须显式记录。
@@ -202,7 +202,7 @@
 
 ## 10. 跨维度工程基础
 
-- **CI 补强**：现有 `.github/workflows/ci.yml` 只有 unittest + docker-sandbox；新增：`node --check`（已含在 `test_console_assets`）、`compileall`、文档一致性测试（动态统计测试数并与 README/AGENTS/ARCHITECTURE 中数字比对，防再次漂移——本轮刚修过一轮 59/70/77 不一致）、`make demo` 冒烟、benchmark 映射单测；Actions pin SHA。
+- **CI 补强**：现有 `.github/workflows/ci.yml` 只有 unittest + docker-sandbox；新增：`node --check`（已含在 `test_console_assets`）、`compileall`、文档一致性测试（动态统计测试数并与 README/AGENTS/ARCHITECTURE 中数字比对，防再次漂移——本轮刚修过一轮 59/70/77 不一致）、benchmark 映射单测；Actions pin SHA。
 - **配置与版本**：`RunConfig` 加 `__post_init__` 校验（范围/互斥，如 `max_depth>=1`、reserve < max_agents）；`harness_version` 常量；`pyproject.toml` 版本号；CHANGELOG；`/api/config` 返回配置 digest。
 - **运维 Runbook**：陈旧 running run 清理/恢复、孤儿容器清扫、`.runs` 归档与保留期、密钥轮换、端口/反代/TLS 说明、内存/磁盘上限。
 - **文档**：`docs/ARCHITECTURE.md` 更新 SEC1 口径与状态机/compaction/memory 章节；新增 `SECURITY.md`（威胁模型：非可信 target 内容、prompt injection、SSRF/redirect、本地回环信任边界、沙箱边界）；`docs/EVALUATION.md` 写评分协议。
@@ -252,6 +252,6 @@ OR4 角色模型路由、OR6 单 agent 取消、MA5/MA6、CC2 LLM 压缩、LH6 �
 ## 13. 验收总则
 
 - 每个优化项必须带一个离线单测或可复现命令；涉及状态的用 fake backend 不耗真 token；涉及真模型的只在微基准跑并记录在 `evaluations/`。
-- `make test` 保持 <30s 且 77+N 项全绿（含 `-W error::ResourceWarning`）；`make test-docker` 维持 3/3；`make demo` 退出码不变。
+- `make test` 保持 <30s 且 77+N 项全绿（含 `-W error::ResourceWarning`）；`make test-docker` 维持 3/3。
 - 每改 `runtime.py` / `gate` / `sandbox` 必跑完整套件；每改前端必过 `node --check` + 无头 Chrome 截图 0 console error（沿用现有方式）。
 - 性能类改动必须给出前后数字（tokens、墙钟、重复候选数、单条 tool 消息字节），不靠体感。

@@ -8,7 +8,7 @@ The repository has converged on **one trunk**: `agentloop/`, a Python 3.11+ pure
 - `agentloop/agentloop/gates.py`: pure review-gate projections (`evaluate_candidate`, `review_obligations`, `obligations_brief`). Never derive review state from model prose.
 - `agentloop/agentloop/runtime.py` (compat facade) + `agentloop/agentloop/harness/loop.py`: recursive `AgentLoopRunner` loops, role tool schemas, tool permission gates, `spawn_reviewers` obligation dispatch, `verify_runtime` role wrapper, budgets and cancellation, skill/MCP extension hooks.
 - `agentloop/agentloop/sandbox/`: fail-closed Docker sandbox (`policy.py`, `docker.py` create→inspect attestation→start→logs→finally rm -f, `receipt.py`, `probe.py`) plus `verify.py` (non-self-proving trace + fixed negative-control differential) and `artifacts.py` (content-addressed SHA-256 store per run).
-- `agentloop/agentloop/backends.py`: `scripted` (offline deterministic scenario), `openai` and `anthropic` tool-use backends.
+- `agentloop/agentloop/backends.py`: real model backends only — `openai` and `anthropic` tool-use (no offline/scripted backend in the runtime; `tests/scripted_backend.py` is a test-only double).
 - `agentloop/agentloop/harness/` (`__init__.py`, `loop.py`): nonce-tagged untrusted tool-output frames + capture-once truncation with artifact spill (never touches facts/gates).
 - `agentloop/agentloop/capabilities.py`: read-only tool catalog derived from `runtime.build_tool_schemas` (roles/handlers/schema fixed in code) + SQLite overlay for model-facing description/scalar defaults applied at runner assembly for new runs; `SkillStore` confined `agentloop/skills/<name>/` SKILL.md library with CRUD + append-only audit; `GET/PUT/POST /api/tools[...]`, `GET/POST/PUT/DELETE /api/skills[...]`, `GET /api/capabilities/audit`; runtime skill/MCP/plugin overview via `GET /api/extensions` (sanitised: no env values/tokens/URL query).
 - `agentloop/skills/`: agentskills-style SKILL.md playbooks (`codeaudit`, `evidence-gates`, `sandbox-runtime-verification`); editable from console and wired into the runtime via `skills_runtime.py` (progressive disclosure: `name`+`description` catalog in the system prompt, bodies/attachments read on demand through `read_skill` / `read_skill_file`).
@@ -24,11 +24,10 @@ The repository has converged on **one trunk**: `agentloop/`, a Python 3.11+ pure
 
 Always unset WorkBuddy's injected `PYTHONPATH` when running locally:
 
-- Offline unit & contract tests: `make test` (193 tests: 190 pass + 3 real-Docker tests skipped by default).
+- Offline unit & contract tests: `make test` (196 tests: 193 pass + 3 real-Docker tests skipped by default).
 - Real Docker tests (Docker daemon + local `python:3.12-slim-bookworm` required): `make test-docker`.
 - Sandbox doctor + active isolation probe: `make sandbox-doctor`.
 - Standalone differential PoC verification: `make demo-sandbox` (exit 0 only when `runtime_validated=true`).
-- Offline scripted demo: `make demo` (exits 0 with `completed_with_residuals` when the target's unproven-HMAC candidate stays in `needs_validation`; that is honest residual reporting, not a test failure).
 - Web UI: `make serve` or `(cd agentloop && python3 -m agentloop serve --port 8790)`.
 
 CI (`.github/workflows/ci.yml`) runs the same unittest commands directly on Python 3.12 with Node 22 installed for radial-model tests; do not reintroduce `linen`/`uv`/`pytest`/`dispatch.yaml` assumptions.

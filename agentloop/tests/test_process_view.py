@@ -17,6 +17,7 @@ from agentloop.graph import GraphStore
 from agentloop.process_view import build_process_payload, build_replay_payload, to_radial_fact
 from agentloop.runtime import AgentLoopRunner, evaluate_candidate
 from agentloop.server import create_server
+from tests.scripted_backend import ScriptedBackend
 
 HERE = Path(__file__).resolve().parent
 SAMPLE_TARGET = HERE.parent / "examples" / "sample_target"
@@ -43,7 +44,7 @@ class ProcessProjectionTests(unittest.TestCase):
         cls.tmp = Path(cls._tmp.name)
         cls.run_id = "run_radial"
         r = AgentLoopRunner(cls.run_id, "对示例商城做多代理审计", SAMPLE_TARGET, cls.tmp / cls.run_id,
-                            backend_name="scripted", config={"scripted_step_delay_ms": 0, "inject_citation_error": True})
+                            backend_name="scripted", backend=ScriptedBackend())
         cls.report = r.run()
         store = GraphStore(cls.tmp / cls.run_id / "graph.sqlite3")
         try:
@@ -144,7 +145,8 @@ class RecordGateDropTests(unittest.TestCase):
 class HttpLandingTests(unittest.TestCase):
     def test_static_demo_process_replay_endpoints(self):
         with tempfile.TemporaryDirectory(dir=str(HERE)) as tmp:
-            httpd = create_server("127.0.0.1", 0, runs_root=tmp, default_target=SAMPLE_TARGET)
+            httpd = create_server("127.0.0.1", 0, runs_root=tmp, default_target=SAMPLE_TARGET,
+                                  backend_factory=lambda *a, **k: ScriptedBackend())
             th = threading.Thread(target=httpd.serve_forever, daemon=True)
             th.start()
             base = f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -191,7 +193,7 @@ class HttpLandingTests(unittest.TestCase):
                     get("/static/../README.md")
                 self.assertEqual(cm.exception.code, 404)
 
-                req = urllib.request.Request(base + "/api/runs", data=json.dumps({"backend": "scripted", "scripted_step_delay_ms": 0}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+                req = urllib.request.Request(base + "/api/runs", data=json.dumps({"backend": "openai", "step_delay_ms": 0}).encode(), headers={"Content-Type": "application/json"}, method="POST")
                 with urllib.request.urlopen(req, timeout=5) as r:
                     run_id = json.loads(r.read())["run_id"]
 

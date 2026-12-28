@@ -12,6 +12,7 @@ from agentloop.evaluation import load_suite, load_truth, prepare_blind_target
 from agentloop.graph import GraphStore
 from agentloop.hooks import HookRegistry
 from agentloop.runtime import AgentLoopRunner
+from tests.scripted_backend import ScriptedBackend
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -44,12 +45,12 @@ class ContextBuilderTests(unittest.TestCase):
         self.assertIn("depth=1，最大深度 3", user)
         self.assertIn("trace/hunter", user)
         leaf = build_user_prompt(
-            mission="m", is_root=False, backend_name="openai", playbook="PB",
+            mission="m", is_root=False, playbook="PB",
             ctx_pack=None, memory_hits=None, depth=3, max_depth=3, role="hunter", can_nested_spawn=True,
         )
         self.assertIn("一次性叶子执行子代理", leaf)
         root = build_user_prompt(
-            mission="m", is_root=True, backend_name="openai", playbook="PB",
+            mission="m", is_root=True, playbook="PB",
             ctx_pack=None, memory_hits=None, depth=0, max_depth=3, role="lead", can_nested_spawn=True,
         )
         self.assertIn("PB", root)
@@ -92,7 +93,7 @@ class HookTests(unittest.TestCase):
         hooks.on_after_tool(lambda ctx, res: seen.append(("post", ctx["tool"], bool(res.get("ok")))))
         r = AgentLoopRunner(
             "run_hooks", "hooks test", SAMPLE_TARGET, tmp / "run", backend_name="scripted",
-            backend=ProbeBackend(), config={"scripted_step_delay_ms": 0}, hooks=hooks,
+            backend=ProbeBackend(), config={}, hooks=hooks,
         )
         r.prepare()
         self.addCleanup(r.store.close)
@@ -124,7 +125,7 @@ class InvariantTests(unittest.TestCase):
         with self.assertRaises(sqlite3.DatabaseError):
             store._conn.execute("DELETE FROM events WHERE seq=1")
         r = AgentLoopRunner("run_inv", "inv", SAMPLE_TARGET, tmp / "run_inv",
-                            backend_name="scripted", config={"scripted_step_delay_ms": 0})
+                            backend_name="scripted", backend=ScriptedBackend(), config={})
         r.prepare()
         self.addCleanup(r.store.close)
         r.store.spawn_agent("run_inv", "ag_h", r.lead_agent_id, "hunter", "h", 1, [])

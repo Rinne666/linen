@@ -165,7 +165,7 @@ class AuthHttpTests(unittest.TestCase):
         self.assertEqual((auth["enabled"], auth["initialized"], auth["authenticated"]), (True, False, False))
         for path in ("/api/runs", "/api/projects", "/api/config", "/api/agents", "/api/tools", "/api/skills"):
             self.assertEqual(self.call("GET", path)[0], 401, path)
-        self.assertEqual(self.call("POST", "/api/runs", {"backend": "scripted"})[0], 401)
+        self.assertEqual(self.call("POST", "/api/runs", {"backend": "openai", "api_key": "test"})[0], 401)
 
         # Shell HTML is reachable for the login UI; workbench redirects once initialized.
         self.assertEqual(self.call("GET", "/")[0], 200)

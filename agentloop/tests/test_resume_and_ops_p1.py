@@ -15,6 +15,7 @@ from agentloop.evaluation import diff_summary, evaluate_report
 from agentloop.runtime import AgentLoopRunner
 from agentloop.secret_scan import scan
 from agentloop.server import create_server
+from tests.scripted_backend import ScriptedBackend
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -41,8 +42,8 @@ class _Case(unittest.TestCase):
     def make_runner(self, run_id: str, target: Path = SAMPLE_TARGET, backend=None, **cfg):
         r = AgentLoopRunner(
             run_id, "resume ops test", target, self.tmp / run_id,
-            backend_name="scripted", backend=backend,
-            config={"scripted_step_delay_ms": 0, **cfg},
+            backend_name="scripted", backend=backend or ScriptedBackend(),
+            config=cfg,
         )
         r.prepare()
         self.addCleanup(r.store.close)

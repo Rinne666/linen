@@ -100,14 +100,13 @@ def main(argv: list[str] | None = None) -> int:
     p_mcp.add_argument("--config", default=None, help="MCP config JSON path (default agentloop/mcp_servers.json or AGENTLOOP_MCP_CONFIG)")
 
     p_run = sub.add_parser("run", help="Run one audit in the foreground and print the report")
-    p_run.add_argument("--target", default=str(Path(__file__).resolve().parent.parent / "examples" / "sample_target"))
+    p_run.add_argument("--target", required=True, help="Target repository directory to audit")
     p_run.add_argument("--goal", default="对目标源码执行多子代理安全审计并输出可核验结论。")
-    p_run.add_argument("--backend", default="scripted", choices=["scripted", "openai", "anthropic"])
+    p_run.add_argument("--backend", default="openai", choices=["openai", "anthropic"])
     p_run.add_argument("--model", default=None, help="模型名（openai 后端默认 kimi/k3.2-flash，可用 OPENAI_MODEL 覆盖）")
     p_run.add_argument("--base-url", default=None, help="OpenAI 兼容 Base URL（默认 http://127.0.0.1:3425/v1）")
     p_run.add_argument("--api-key", default=None, help="API Key（仅内存，绝不落盘；默认取环境变量或本机网关 magpie）")
     p_run.add_argument("--runs-root", default=None)
-    p_run.add_argument("--delay-ms", type=int, default=0)
     p_run.add_argument("--format", default="json", choices=["json", "markdown"])
     p_run.add_argument("--config", default=None, help="RunConfig overrides as JSON string, e.g. '{\"max_agents\":20}'")
 
@@ -268,7 +267,7 @@ def main(argv: list[str] | None = None) -> int:
 
     run_id = f"run_{time.strftime('%H%M%S')}_{uuid.uuid4().hex[:6]}"
     runs_root = Path(args.runs_root or here / ".runs")
-    cfg = {"scripted_step_delay_ms": args.delay_ms}
+    cfg = {}
     if args.config:
         cfg.update(json.loads(args.config))
     runner = AgentLoopRunner(

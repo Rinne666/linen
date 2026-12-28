@@ -8,6 +8,7 @@ import time
 import unittest
 
 from agentloop.runtime import AgentLoopRunner
+from tests.scripted_backend import ScriptedBackend
 
 REPO = Path(__file__).resolve().parents[2]
 SAMPLE_TARGET = REPO / "agentloop" / "examples" / "sample_target"
@@ -25,7 +26,7 @@ class _Case(unittest.TestCase):
         r = AgentLoopRunner(
             run_id, "ops p1 test", SAMPLE_TARGET, self.tmp / run_id,
             backend_name="scripted" if backend is None else "openai",
-            backend=backend, config={"scripted_step_delay_ms": 0, **cfg},
+            backend=backend or ScriptedBackend(), config=cfg,
         )
         r.prepare()
         self.addCleanup(r.store.close)

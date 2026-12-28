@@ -218,7 +218,7 @@
         setMode(mode);
         var cfg = {};
         var settings = (p && p.settings) || {};
-        var backendSel = makeSelect([["scripted", "离线模拟（无需 Key）"], ["openai", "OpenAI 兼容 API"], ["anthropic", "Anthropic API"]], (p && p.backend) || "scripted");
+        var backendSel = makeSelect([["openai", "OpenAI 兼容 API"], ["anthropic", "Anthropic API"]], (p && p.backend) || "openai");
         var modelInput = h("input", { type: "text", placeholder: "kimi/k3.2-flash", value: p ? (p.model || "") : "" });
         var baseInput = h("input", { type: "text", placeholder: "http://127.0.0.1:3425/v1", value: p ? (p.base_url || "") : "" });
         var depthSel = makeSelect([["1", "1 层"], ["2", "2 层（默认）"], ["3", "3 层"]], String(settings.max_depth || 2));
@@ -327,7 +327,7 @@
         try { cfg = await api("/api/config"); } catch (e) { cfg = {}; }
         var goalInput = h("textarea", { rows: "3" });
         goalInput.value = p.goal || cfg.default_goal || "";
-        var backendSel = makeSelect([["scripted", "离线模拟（无需 Key）"], ["openai", "OpenAI 兼容 API"], ["anthropic", "Anthropic API"]], p.backend || "scripted");
+        var backendSel = makeSelect([["openai", "OpenAI 兼容 API"], ["anthropic", "Anthropic API"]], p.backend || "openai");
         var presets = cfg.model_presets || [];
         var presetSel = makeSelect([["", "自定义 / 默认"]].concat(presets.map(function (x) { return [x.id, x.label || x.model || x.id]; })), "");
         var modelInput = h("input", { type: "text", placeholder: (cfg.default_openai_model || "kimi/k3.2-flash"), value: p.model || "" });
@@ -336,8 +336,6 @@
         var depthSel = makeSelect([["1", "1 层"], ["2", "2 层（默认）"], ["3", "3 层"]], String((p.settings && p.settings.max_depth) || 2));
         var parallelSel = makeSelect([["2", "2 并发"], ["4", "4 并发（默认）"], ["6", "6 并发"]], String((p.settings && p.settings.max_parallel_batch) || 4));
         var dual = checkbox("wbRunDual", "双门独立复核（candidate_review + record_review）", (p.settings && p.settings.require_record_review) !== false);
-        var inject = checkbox("wbRunInject", "注入引用错误演示（仅 scripted 离线模式）", true);
-        var injectWrap = h("div", {}, inject.node);
         var rowModel = field("模型", modelInput);
         var rowBase = field("Base URL", baseInput);
         var rowKey = field("API Key（仅本次内存）", keyInput, "不写入项目配置、SQLite、事件或报告；跨源 base_url 不会附带环境变量 Key。");
@@ -348,12 +346,7 @@
           selfParallel: field("批并发", parallelSel),
         };
         function syncRows() {
-          var b = backendSel.value;
-          rowModel.hidden = b === "scripted";
-          rowBase.hidden = b === "scripted";
-          rowKey.hidden = b === "scripted";
-          rowPreset.hidden = b !== "openai";
-          injectWrap.hidden = b !== "scripted";
+          rowPreset.hidden = backendSel.value !== "openai";
         }
         backendSel.addEventListener("change", function () { syncRows(); });
         presetSel.addEventListener("change", function () {
@@ -371,7 +364,6 @@
           onclick: async function () {
             errEl.textContent = "";
             var backend = backendSel.value;
-            var isScripted = backend === "scripted";
             var body = {
               backend: backend,
               goal: goalInput.value.trim(),
@@ -379,14 +371,11 @@
                 max_depth: Number(depthSel.value),
                 max_parallel_batch: Number(parallelSel.value),
                 require_record_review: dual.input.checked,
-                inject_citation_error: isScripted ? inject.input.checked : false,
               },
             };
-            if (!isScripted) {
-              var m = modelInput.value.trim(); if (m) body.model = m;
-              var u = baseInput.value.trim(); if (u) body.base_url = u;
-              var k = keyInput.value.trim(); if (k) body.api_key = k;
-            }
+            var m = modelInput.value.trim(); if (m) body.model = m;
+            var u = baseInput.value.trim(); if (u) body.base_url = u;
+            var k = keyInput.value.trim(); if (k) body.api_key = k;
             startBtn.disabled = true;
             try {
               var res = await api("/api/projects/" + enc(p.id) + "/runs", { method: "POST", body: body });
@@ -408,7 +397,7 @@
             h("div", { class: "form-grid" }, rowModel, rowBase),
             rowKey,
             h("div", { class: "form-grid" }, selfFields.selfDepth, selfFields.selfParallel),
-            h("div", { class: "filters", style: "margin-bottom:8px" }, dual.node, injectWrap),
+            h("div", { class: "filters", style: "margin-bottom:8px" }, dual.node),
             errEl,
           ],
           footer: [

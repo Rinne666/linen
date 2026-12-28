@@ -30,6 +30,7 @@ from agentloop.sandbox.receipt import SandboxReceipt
 from agentloop.sandbox.trace import TRACE_PREFIX
 from agentloop.server import create_server
 from agentloop.source import CitationError, FrozenSource
+from tests.scripted_backend import ScriptedBackend
 
 HERE = Path(__file__).resolve().parent
 SAMPLE_TARGET = HERE.parent / "examples" / "sample_target"
@@ -118,10 +119,10 @@ class TempCase(unittest.TestCase):
 
 class BaseRunnerCase(TempCase):
     def make_runner(self, run_id: str = "run_ga", sandbox_runner=None, **cfg):
-        cfg = {"scripted_step_delay_ms": 0, **cfg}
+        cfg = {**cfg}
         r = AgentLoopRunner(
             run_id, "graph agent test goal", SAMPLE_TARGET, self.tmp / run_id,
-            backend_name="scripted", config=cfg, sandbox_runner=sandbox_runner,
+            backend_name="scripted", backend=ScriptedBackend(), config=cfg, sandbox_runner=sandbox_runner,
         )
         r.prepare()
         self.addCleanup(r.store.close)
@@ -635,7 +636,7 @@ class HttpSecurityAndDockerAttestationTests(TempCase):
         self.addCleanup(httpd.shutdown)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
 
-        def post(headers, body=b'{"backend":"scripted"}'):
+        def post(headers, body=b'{"backend":"openai"}'):
             req = urllib.request.Request(base + "/api/runs", data=body, headers=headers, method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=10) as r:
@@ -644,7 +645,7 @@ class HttpSecurityAndDockerAttestationTests(TempCase):
                 return e.code
 
         self.assertEqual(post({"Content-Type": "application/json", "Origin": "https://evil.example"}), 403)
-        self.assertEqual(post({"Content-Type": "text/plain"}, b'{"backend":"scripted"}'), 415)
+        self.assertEqual(post({"Content-Type": "text/plain"}, b'{"backend":"openai"}'), 415)
         # Valid non-Origin POST without body passes guard and hits route (404 for unknown run, no run spawned)
         stop_req = urllib.request.Request(base + "/api/runs/run_missing/stop", method="POST")
         try:

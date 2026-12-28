@@ -10,6 +10,7 @@ import urllib.request
 
 from agentloop.projects import ProjectRegistry, RUN_MAP_UNGROUPED
 from agentloop.server import create_server
+from tests.scripted_backend import ScriptedBackend
 
 SAMPLE_TARGET = Path(__file__).resolve().parent.parent / "examples" / "sample_target"
 
@@ -18,7 +19,8 @@ class ProjectApiTests(unittest.TestCase):
     def setUp(self):
         self.tmp_obj = tempfile.TemporaryDirectory()
         self.tmp = self.tmp_obj.name
-        self.httpd = create_server("127.0.0.1", 0, runs_root=self.tmp, default_target=str(SAMPLE_TARGET))
+        self.httpd = create_server("127.0.0.1", 0, runs_root=self.tmp, default_target=str(SAMPLE_TARGET),
+                                      backend_factory=lambda *a, **k: ScriptedBackend(step_delay_ms=10))
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -46,7 +48,7 @@ class ProjectApiTests(unittest.TestCase):
 
     def test_crud_persistence_and_delete_to_ungrouped(self):
         # Unmapped legacy run auto-groups by target_dir on list_projects
-        rid0 = self.req("POST", "/api/runs", {"backend": "scripted", "scripted_step_delay_ms": 10, "config": {"scripted_step_delay_ms": 10}})["run_id"]
+        rid0 = self.req("POST", "/api/runs", {"backend": "openai", "config": {"max_depth": 2}})["run_id"]
         projs = self.req("GET", "/api/projects")["projects"]
         self.assertTrue(any(r["run_id"] == rid0 for p in projs for r in p["runs"]), "legacy unmapped run auto-grouped into project")
         auto_pid = next(p["id"] for p in projs if any(r["run_id"] == rid0 for r in p["runs"]))
@@ -66,7 +68,7 @@ class ProjectApiTests(unittest.TestCase):
         self.assertEqual(reloaded["title"], "商城后端（改名）")
 
         # Runs linked to deleted project go to virtual ungrouped project and never resurrect project
-        run_res = self.req("POST", f"/api/projects/{auto_pid}/runs", {"config": {"scripted_step_delay_ms": 10}})
+        run_res = self.req("POST", f"/api/projects/{auto_pid}/runs", {"config": {}})
         rid1 = run_res["run_id"]
         self.assertEqual(run_res["project_id"], auto_pid)
         self.req("POST", f"/api/projects/{auto_pid}/delete", {})
@@ -90,15 +92,12 @@ class ProjectApiTests(unittest.TestCase):
         secret = "sk-proj-NEVER-WRITE-123456789"
         proj = self.req("POST", "/api/projects", {
             "title": "密钥卫生项目", "target_dir": str(SAMPLE_TARGET),
-            "goal": "项目默认使命测试", "backend": "scripted",
-            "settings": {"scripted_step_delay_ms": 10, "max_depth": 2},
+            "goal": "项目默认使命测试", "backend": "openai",
+            "settings": {"max_depth": 2},
             "api_key": secret, "base_url": "http://127.0.0.1:1/v1",
         })["project"]
         pid = proj["id"]
-        # Start run inheriting goal/backend/settings from project; scripted ignores base_url, finish fast
-        # Override base_url to empty string? base_url non-empty on scripted is harmless (ScriptedBackend ignores).
-        # Pass payload config override for step delay to be certain.
-        res = self.req("POST", f"/api/projects/{pid}/runs", {"config": {"scripted_step_delay_ms": 10}, "api_key": secret})
+        res = self.req("POST", f"/api/projects/{pid}/runs", {"config": {}, "api_key": secret})
         rid = res["run_id"]
         self.assertEqual(res["project_id"], pid)
 

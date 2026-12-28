@@ -20,6 +20,7 @@ from agentloop.maintenance import backup_entries, classify_runs, prune_runs
 from agentloop.redact import redact_text
 from agentloop.report import build_report
 from agentloop.runtime import AgentLoopRunner
+from tests.scripted_backend import ScriptedBackend
 
 HERE = Path(__file__).resolve().parent
 SAMPLE_TARGET = HERE.parent / "examples" / "sample_target"
@@ -47,7 +48,7 @@ class _Case(unittest.TestCase):
         r = AgentLoopRunner(
             run_id, "p1 security/resilience test", target, self.tmp / run_id,
             backend_name="fake" if backend is not None else "scripted",
-            backend=backend, config={"scripted_step_delay_ms": 0, **cfg},
+            backend=backend or ScriptedBackend(), config=cfg,
         )
         r.prepare()
         self.addCleanup(r.store.close)
