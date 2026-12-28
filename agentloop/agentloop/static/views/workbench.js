@@ -57,7 +57,7 @@
   function openModal(opts) {
     closeActiveModal();
     var el = h("div", { class: "modal-backdrop", id: "wbModal", role: "dialog", "aria-modal": "true" });
-    var modal = h("div", { class: "modal " + (opts.wide ? "wide" : "") },
+    var modal = h("div", { class: "modal " + (opts.wide ? "wide " : "") + (opts.modalClass || "") },
       h("div", { class: "modal-h" },
         h("h3", { text: opts.title || "" }),
         h("span", { class: "spacer" }),
@@ -115,8 +115,7 @@
 
       var pageHead = h("div", { class: "page-head" },
         h("div", { class: "titles" },
-          h("h2", { text: "项目工作台" }),
-          h("div", { class: "sub", text: "项目管理、发起审计与实时径向过程图谱（已并入控制台；旧独立 /workbench 页面已退役）。" })
+          h("h2", { text: "项目工作台" })
         ),
         h("div", { class: "page-actions" },
           h("button", { type: "button", class: "btn", text: "刷新", onclick: function () { renderAll().catch(showErr); } }),
@@ -193,19 +192,19 @@
         var p = pid ? findProject(pid) : null;
         var mode = p && p.repo_url ? "github" : "local";
         var pickedTarget = p ? (p.target_dir || "") : "";
-        var titleInput = h("input", { type: "text", placeholder: "默认按目录或仓库命名", value: p ? (p.title || "") : "" });
-        var goalInput = h("textarea", { rows: "3", placeholder: "留空则使用默认审计目标" });
+        var titleInput = h("input", { type: "text", placeholder: "项目名称", value: p ? (p.title || "") : "" });
+        var goalInput = h("textarea", { rows: "3", placeholder: "审计目标" });
         goalInput.value = p ? (p.goal || "") : "";
         var ghInput = h("input", { type: "text", placeholder: "https://github.com/owner/repo", value: p ? (p.repo_url || "") : "" });
-        var targetInput = h("input", { type: "text", placeholder: "本地源码目录绝对路径", value: pickedTarget });
+        var targetInput = h("input", { type: "text", placeholder: "本地源码目录", value: pickedTarget });
         var browserHost = h("div", { class: "dir-browser", hidden: true });
         targetInput.addEventListener("input", function () { pickedTarget = targetInput.value.trim(); });
         var browseBtn = h("button", {
           type: "button", class: "btn small", text: "浏览目录…",
           onclick: function () { openDirBrowser(browserHost, pickedTarget || "", function (path) { pickedTarget = path; targetInput.value = path; }); },
         });
-        var localPane = h("div", {}, field("本地源码目录", h("div", { class: "filters" }, targetInput, browseBtn), "冻结快照会复制该目录；引用按快照逐字核验。"), browserHost);
-        var ghPane = h("div", { hidden: true }, field("GitHub 仓库地址", ghInput, "保存或发起前会克隆仓库生成冻结快照。"));
+        var localPane = h("div", {}, field("本地源码目录", h("div", { class: "filters" }, targetInput, browseBtn)), browserHost);
+        var ghPane = h("div", { hidden: true }, field("GitHub 仓库地址", ghInput));
         var btnLocal = h("button", { type: "button", class: "chip", text: "本地目录", onclick: function () { setMode("local"); } });
         var btnGh = h("button", { type: "button", class: "chip", text: "GitHub", onclick: function () { setMode("github"); } });
         function setMode(m) {
@@ -296,18 +295,18 @@
           );
         }
         openModal({
-          title: p ? ("编辑项目 · " + (p.title || p.id)) : "新建审计项目",
+          title: p ? ("编辑项目 · " + (p.title || p.id)) : "新建项目",
           wide: true,
+          modalClass: "project-modal",
           body: [
             field("显示名称", titleInput),
             h("div", { class: "field" }, h("label", { text: "目标来源" }), h("div", { class: "chips" }, btnLocal, btnGh)),
             localPane, ghPane,
-            field("审计目标（goal）", goalInput, "描述审计重点；留空由服务端使用默认目标。"),
+            field("审计目标（goal）", goalInput),
             h("div", { class: "form-grid" },
               field("默认后端", backendSel), field("默认模型", modelInput), field("默认 Base URL", baseInput), field("默认最大深度", depthSel)
             ),
-            h("div", { class: "filters", style: "margin-bottom:8px" }, dual.node),
-            h("div", { class: "sub", text: "API Key 不在项目里保存；发起审计时可临时输入，仅存于进程内存。" }),
+            h("div", { class: "filters", style: "margin-bottom:4px" }, dual.node),
             errEl,
           ],
           footer: footer,
@@ -412,7 +411,7 @@
         var projects = state.projects || [];
         if (!projects.length) {
           host.replaceChildren(h("div", { class: "panel" }, h("div", { class: "empty" },
-            h("div", { style: "margin-bottom:10px", text: "还没有审计项目。新建一个项目指向待审计的源码目录或 GitHub 仓库。" }),
+            h("div", { style: "margin-bottom:10px", class: "sub", text: "暂无项目" }),
             h("button", { type: "button", class: "btn primary", text: "＋ 新建项目", onclick: function () { openProjectModal(null); } })
           )));
           return;

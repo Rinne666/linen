@@ -356,6 +356,23 @@ pre.code { white-space: pre-wrap; word-break: break-word; margin: 6px 0 0; paddi
 .dir-item { text-align: left; border: 1px solid transparent; background: transparent; color: var(--ink-2); font: 600 12.5px var(--sans); padding: 5px 8px; border-radius: 7px; cursor: pointer; }
 .dir-item:hover { background: var(--surface); border-color: var(--line); color: var(--ink); }
 
+
+/* ---------- Project modal: rounded form controls ---------- */
+.modal.project-modal { border-radius: 22px; }
+.modal.project-modal .modal-h { padding: 16px 20px; }
+.modal.project-modal .modal-b { padding: 18px 20px 10px; }
+.modal.project-modal .modal-f { padding: 14px 20px; border-radius: 0 0 22px 22px; }
+.modal.project-modal .field { max-width: none; margin-bottom: 14px; }
+.modal.project-modal input[type="text"], .modal.project-modal textarea, .modal.project-modal select {
+  height: 38px; border-radius: 12px; padding: 0 12px;
+}
+.modal.project-modal textarea { height: auto; padding: 10px 12px; border-radius: 12px; }
+.modal.project-modal .filters input[type="text"] { flex: 1 1 auto; min-width: 0; }
+.modal.project-modal .chip { height: 32px; padding: 0 14px; border-radius: 999px; }
+.modal.project-modal .btn { border-radius: 999px; }
+.modal.project-modal .dir-browser { border-radius: 14px; }
+.modal.project-modal .dir-item { border-radius: 10px; }
+
 /* ---------- Tool catalog + skill library ---------- */
 .tool-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
 .tool-card { text-align: left; cursor: pointer; border: 1px solid var(--line); color: inherit; font: inherit; width: 100%; margin-bottom: 0; background: var(--surface); display: block; }
