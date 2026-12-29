@@ -299,7 +299,7 @@
       clockText = `回放帧 ${frameIndex + 1} / ${frameCount}`;
       progressPct = Math.round(((frameIndex + 1) / frameCount) * 100);
     } else {
-      tag = `LIVE · ${RUN_STATUS_LABEL[runStatus] || runStatus || '—'} · 覆盖 ${COVERAGE_LABELS[(audit && audit.coverage_state) || 'unknown'] || '未知'}`;
+      tag = `${RUN_STATUS_LABEL[runStatus] || runStatus || '—'} · 覆盖 ${COVERAGE_LABELS[(audit && audit.coverage_state) || 'unknown'] || '未知'}`;
       const skeletonNote = input.showFullSkeleton ? '（骨架预览，虚线未披露）' : '';
       text = audit
         ? `${skeletonNote} · 已披露 ${stageCount}/8 阶段 · 确认 ${confirmedIds.size} · 未决 ${unresolvedCount} · 误报 ${rejectedIds.size}`
@@ -635,9 +635,11 @@
         const msg = state.replayError
           ? `回放数据加载失败：${state.replayError}`
           : (state.replayLoading ? '正在从事件账本折叠回放帧…' : '当前运行暂无回放帧（请先开始一次审计）。');
-        $('.lar-status b').textContent = isReplay ? 'REPLAY' : 'LIVE';
-        $('.lar-status span').textContent = isReplay ? msg : '尚未读取到 scope 审计过程记录；可切其他视图查看图谱。';
-        $('.lar-badge').textContent = isReplay ? 'REPLAY' : 'LIVE';
+        const rs = state.livePayload && state.livePayload.auditProcess && state.livePayload.auditProcess.run_status;
+        const modeLabel = isReplay ? '回放' : ((rs === 'running' || rs === 'in_progress') ? '实时' : (RUN_STATUS_LABEL[rs] || '记录'));
+        $('.lar-status b').textContent = modeLabel;
+        $('.lar-status span').textContent = isReplay ? msg : '尚未读取到运行过程记录；可切其他视图查看图谱。';
+        $('.lar-badge').textContent = modeLabel;
         playControls.hidden = !isReplay; playControls.style.display = isReplay ? 'inline-flex' : 'none';
         timeline.hidden = !isReplay;
         skeletonBtn.style.display = isReplay ? 'none' : 'inline-flex';
@@ -703,7 +705,11 @@
         : model.summary.text;
 
       const badge = $('.lar-badge');
-      badge.textContent = (state.mode === 'replay' || (state.livePayload.replay && state.livePayload.replay.active)) ? 'REPLAY' : 'LIVE';
+      {
+        const rs = state.livePayload && state.livePayload.auditProcess && state.livePayload.auditProcess.run_status;
+        const isReplayView = state.mode === 'replay' || (state.livePayload.replay && state.livePayload.replay.active);
+        badge.textContent = isReplayView ? '回放' : ((rs === 'running' || rs === 'in_progress') ? '实时' : (RUN_STATUS_LABEL[rs] || '已完成'));
+      }
 
       $$('[data-lar-mode="live"]').forEach(b => b.setAttribute('aria-pressed', state.mode === 'live' ? 'true' : 'false'));
       $$('[data-lar-mode="replay"]').forEach(b => b.setAttribute('aria-pressed', state.mode === 'replay' ? 'true' : 'false'));

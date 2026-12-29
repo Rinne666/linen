@@ -221,6 +221,11 @@ class RunManager:
             r["coverage_code_files_read"] = int(st.get("coverage_code_files_read") or 0)
             r["coverage_code_files_total"] = int(st.get("coverage_code_files_total") or 0)
             r["candidate_counts"] = {k: int(st.get(k) or 0) for k in ("confirmed", "needs_validation", "unverified", "rejected")}
+            r["severity_counts"] = dict(st.get("severity_counts") or {})
+            r["runtime_validated"] = int(st.get("runtime_validated") or 0)
+            r["reviewed"] = int(st.get("reviewed") or 0)
+            r["human_confirmed"] = int(st.get("human_confirmed") or 0)
+            r["human_false_positive"] = int(st.get("human_false_positive") or 0)
         return out
 
     def _run_stats(self, run_id: str, use_cache: bool = True) -> dict:
@@ -230,9 +235,40 @@ class RunManager:
             if use_cache and hit and now - hit[0] < 1.5:
                 return dict(hit[1])
         db_path = self.runs_root / run_id / "graph.sqlite3"
-        empty = {"confirmed": 0, "rejected": 0, "unverified": 0, "needs_validation": 0, "candidates": 0, "coverage_pct": 0.0, "agents": 0, "tokens": 0, "coverage_code_files_read": 0, "coverage_code_files_total": 0, "wall_time_seconds": 0.0}
+        empty_sev = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+        empty = {"confirmed": 0, "rejected": 0, "unverified": 0, "needs_validation": 0, "candidates": 0,
+                 "coverage_pct": 0.0, "agents": 0, "tokens": 0, "coverage_code_files_read": 0,
+                 "coverage_code_files_total": 0, "wall_time_seconds": 0.0, "severity_counts": dict(empty_sev),
+                 "runtime_validated": 0, "reviewed": 0, "human_confirmed": 0, "human_false_positive": 0}
         if not db_path.exists():
             return empty
+
+        def _sev_from_items(items) -> dict:
+            out = dict(empty_sev)
+            for it in items:
+                sv = str((it or {}).get("severity") or "").strip().lower()
+                if sv in out:
+                    out[sv] += 1
+            return out
+
+        def _review_counts() -> dict:
+            p = self.runs_root / run_id / ".human_reviews.json"
+            out = {"reviewed": 0, "human_confirmed": 0, "human_false_positive": 0}
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+                revs = raw.get("reviews") if isinstance(raw, dict) else None
+                if isinstance(revs, dict):
+                    out["reviewed"] = len(revs)
+                    for rv in revs.values():
+                        v = rv.get("verdict") if isinstance(rv, dict) else None
+                        if v == "confirmed_issue":
+                            out["human_confirmed"] += 1
+                        elif v == "false_positive":
+                            out["human_false_positive"] += 1
+            except Exception:
+                pass
+            return out
+
         store = GraphStore(db_path)
         try:
             r = store.get_run(run_id) or {}
@@ -242,6 +278,12 @@ class RunManager:
                 cc = (rep.get("metrics") or {}).get("candidate_counts") or {}
                 cov = (rep.get("metrics") or {}).get("coverage") or {}
                 tk = (rep.get("metrics") or {}).get("tokens") or {}
+                all_items = []
+                rt_count = 0
+                for arr in (rep.get("findings") or {}).values():
+                    if isinstance(arr, list):
+                        all_items.extend(x for x in arr if isinstance(x, dict))
+                        rt_count += sum(1 for x in arr if isinstance(x, dict) and x.get("runtime_validated") is True)
                 stats = {
                     "confirmed": int(cc.get("confirmed") or 0), "rejected": int(cc.get("rejected") or 0),
                     "unverified": int(cc.get("unverified") or 0), "needs_validation": int(cc.get("needs_validation") or 0),
@@ -252,7 +294,10 @@ class RunManager:
                     "wall_time_seconds": float((rep.get("metrics") or {}).get("wall_time_seconds") or 0.0),
                     "agents": int((rep.get("metrics") or {}).get("agents_total") or 0),
                     "tokens": int(tk.get("total") or 0),
+                    "severity_counts": _sev_from_items(all_items),
+                    "runtime_validated": rt_count,
                 }
+                stats.update(_review_counts())
             else:
                 facts = store.list_nodes(run_id, "fact")
                 cands = [f for f in facts if f.get("fact_type") == "candidate"]
@@ -273,7 +318,11 @@ class RunManager:
                     "coverage_code_files_total": len(code_files),
                     "wall_time_seconds": round(max(0.0, float(r.get("finished_at") or time.time()) - float(r.get("created_at") or time.time())), 2),
                     "agents": len(agents), "tokens": toks,
+                    "severity_counts": _sev_from_items(c.get("meta") or {} for c in cands),
+                    "runtime_validated": sum(1 for f in facts if f.get("fact_type") == "runtime_verification"
+                                             and (f.get("meta") or {}).get("runtime_validated") is True),
                 }
+                stats.update(_review_counts())
         finally:
             store.close()
         with self._stats_lock:
@@ -565,6 +614,7 @@ STATIC_FILES = {
     "/static/audit-radial.js": ("audit-radial.js", "text/javascript; charset=utf-8"),
     "/static/shell.css": ("shell.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/static/ui.js": ("ui.js", "text/javascript; charset=utf-8"),
     "/static/views/auth.js": ("views/auth.js", "text/javascript; charset=utf-8"),
     "/static/views/overview.js": ("views/overview.js", "text/javascript; charset=utf-8"),
     "/static/views/radial.js": ("views/radial.js", "text/javascript; charset=utf-8"),

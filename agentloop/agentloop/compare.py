@@ -146,9 +146,12 @@ def compare_reports(report_a: dict, report_b: dict, run_id_a: str, run_id_b: str
         bucket_change = None
         if a["_bucket"] != b["_bucket"]:
             bucket_change = f"{a['_bucket_label']} → {b['_bucket_label']}"
+        sev_a = str(a.get("severity") or "").strip().lower()
+        sev_b = str(b.get("severity") or "").strip().lower()
+        severity_change = f"{sev_a or '—'} → {sev_b or '—'}" if sev_a != sev_b else None
         groups.append({
             "id": gid, "status": "both", "match_score": round(score, 1), "match_reason": reason,
-            "bucket_change": bucket_change,
+            "bucket_change": bucket_change, "severity_change": severity_change,
             "a": [a], "b": [b],
             "cwe": _norm_cwe(a.get("cwe")) or _norm_cwe(b.get("cwe")),
             "location": _location(a) or _location(b),
@@ -168,11 +171,15 @@ def compare_reports(report_a: dict, report_b: dict, run_id_a: str, run_id_b: str
     only_a = sum(1 for g in groups if g["status"] == "only_a")
     only_b = sum(1 for g in groups if g["status"] == "only_b")
     changes = [g for g in groups if g.get("bucket_change")]
+    sev_changes = [g for g in groups if g.get("severity_change")]
+    identical = (only_a == 0 and only_b == 0 and len(changes) == 0 and len(sev_changes) == 0)
     return {
         "run_a": run_id_a, "run_b": run_id_b,
         "summary": {"a_total": len(a_items), "b_total": len(b_items), "both": both,
                     "only_a": only_a, "only_b": only_b, "groups": len(groups),
-                    "bucket_changes": len(changes)},
+                    "bucket_changes": len(changes), "severity_changes": len(sev_changes),
+                    "added": only_b, "removed": only_a, "persisting": both,
+                    "identical": identical},
         "counts": {"a": _bucket_counts(a_items), "b": _bucket_counts(b_items)},
         "groups": groups,
         "note": "启发式对齐（CWE + 引用文件/行区间重叠或近邻 + 标题相似度），仅作人工对照参考，不改写任何运行报告。",

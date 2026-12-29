@@ -127,7 +127,7 @@
 
   function setMeta(text) {
     var m = document.getElementById("topMeta");
-    if (m) m.textContent = text || "";
+    if (m) { m.textContent = text || ""; m.title = text || ""; }
   }
 
   function navigate(hash) {
@@ -228,10 +228,11 @@
         tab: route.query.get("tab") === "graph" ? "graph" : "projects",
         project: route.query.get("project") || "",
         run: route.query.get("run") || "",
+        action: route.query.get("new") === "1" ? "new" : "",
       }, root: "workbench" };
     }
     if (head === "findings") {
-      return { view: "findings", params: { runId: p[1] ? decodeURIComponent(p[1]) : null, q: route.query.get("q") || "" }, root: "findings" };
+      return { view: "findings", params: { runId: p[1] ? decodeURIComponent(p[1]) : null, q: route.query.get("q") || "", fact: route.query.get("fact") || "" }, root: "findings" };
     }
     if (head === "settings") {
       if (p[1] === "tools") return { view: "tools", params: {}, root: "tools" };
@@ -299,6 +300,59 @@
     } catch (e) { /* ignore */ }
   }
 
+  function setNavBadge(key, text, cls) {
+    var link = document.querySelector('#mainNav [data-nav="' + key + '"]');
+    if (!link) return;
+    var badge = link.querySelector(".nav-badge");
+    if (!text) { if (badge) badge.remove(); return; }
+    if (!badge) {
+      badge = document.createElement("span");
+      badge.className = "nav-badge";
+      link.appendChild(badge);
+    }
+    badge.textContent = text;
+    badge.className = "nav-badge" + (cls ? " " + cls : "");
+  }
+
+  function setGroupBadge(items) {
+    var btn = document.querySelector('[data-toggle-group="engine"]');
+    if (!btn) return;
+    var old = btn.querySelector(".nav-group-badge");
+    if (old) old.remove();
+    if (!items || !items.length) return;
+    var b = document.createElement("span");
+    b.className = "nav-group-badge " + (items.some(function (x) { return x.cls === "bad"; }) ? "bad" : "warn");
+    b.textContent = items.length === 1 ? items[0].text : items.length + " 项";
+    b.title = items.map(function (x) { return x.text; }).join("；");
+    btn.appendChild(b);
+  }
+
+  async function refreshNavBadges() {
+    var issues = [];
+    try {
+      var sb = null;
+      try { sb = JSON.parse(sessionStorage.getItem("agentloop_sandbox_health") || "null"); } catch (e) { sb = null; }
+      if (!sb) { setNavBadge("sandbox", "未体检", ""); issues.push({ text: "沙盒未体检", cls: "warn" }); }
+      else if (sb.ready) setNavBadge("sandbox", "就绪", "ok");
+      else { setNavBadge("sandbox", "不可用", "bad"); issues.push({ text: "沙盒不可用", cls: "bad" }); }
+    } catch (e) { /* ignore */ }
+    try {
+      var health = await api("/api/providers/health");
+      var cfg = await api("/api/config");
+      var base = (cfg && cfg.openai_base_url) || "";
+      var local = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(base);
+      var keyOk = cfg && (cfg.openai_env_key_present || local);
+      if (!health || !health.reachable) { setNavBadge("settings", "未连通", "bad"); issues.push({ text: "模型网关未连通", cls: "bad" }); }
+      else if (!keyOk) { setNavBadge("settings", "未配置", "warn"); issues.push({ text: "模型未配置", cls: "warn" }); }
+      else setNavBadge("settings", "", "");
+    } catch (e) {
+      setNavBadge("settings", "未连通", "bad");
+      issues.push({ text: "模型网关未连通", cls: "bad" });
+    }
+    setGroupBadge(issues);
+  }
+  window.AgentloopBadges = { refresh: refreshNavBadges, set: setNavBadge };
+
   function applyNavGroups() {
     try {
       if (localStorage.getItem("agentloop_nav_engine_open") === "1") document.body.classList.add("nav-engine-open");
@@ -323,6 +377,7 @@
     applySidebarPref();
     applyNavGroups();
     setupDrawerA11y();
+    refreshNavBadges().catch(function () { /* non-blocking status badges */ });
     var menuBtn = document.getElementById("menuBtn");
     if (menuBtn) menuBtn.addEventListener("click", function () { document.body.classList.toggle("sidebar-open"); });
     var collapseBtn = document.getElementById("collapseBtn");

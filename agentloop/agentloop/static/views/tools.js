@@ -5,6 +5,38 @@
   var h = A.h, api = A.api, ctx = A.ctx;
 
   function pill(text, cls) { return h("span", { class: "pill " + (cls || ""), text: text }); }
+  var TOOL_INFO = {
+    list_files: { name: "列出文件", desc: "按 glob 列出冻结快照中的文件，支持游标分页。", risk: "只读", cls: "", cat: "快照读取" },
+    grep_source: { name: "源码检索（正则）", desc: "在冻结快照中按正则搜索，返回文件、行号与代码预览。", risk: "只读", cls: "", cat: "快照读取" },
+    read_code_slice: { name: "读取代码片段", desc: "读取快照文件中指定行区间（单次最多 100 行）。", risk: "只读", cls: "", cat: "快照读取" },
+    read_artifact: { name: "读取产物", desc: "按内容哈希读取工具输出溢写到磁盘的完整产物片段。", risk: "只读", cls: "", cat: "快照读取" },
+    read_skill: { name: "读取技能说明", desc: "加载系统提示中列出的某个技能完整说明（SKILL.md）。", risk: "只读", cls: "", cat: "技能" },
+    read_skill_file: { name: "读取技能附件", desc: "读取技能引用的附件（参考文档或辅助脚本）。", risk: "只读", cls: "", cat: "技能" },
+    query_graph: { name: "查询证据图", desc: "按条件查询共享证据图事实（候选、裁决等）。", risk: "只读", cls: "", cat: "图谱/状态" },
+    query_subgraph: { name: "查询子图", desc: "围绕指定事实遍历语义证据子图。", risk: "只读", cls: "", cat: "图谱/状态" },
+    get_fact: { name: "读取事实详情", desc: "按 fact_id 获取单条事实详情及最新裁决。", risk: "只读", cls: "", cat: "图谱/状态" },
+    coverage_status: { name: "覆盖状态", desc: "查看基于真实读码账本计算的文件覆盖情况。", risk: "只读", cls: "", cat: "图谱/状态" },
+    query_memory: { name: "回忆记忆", desc: "只读召回跨运行记忆（经验、已知误报等）。", risk: "只读", cls: "", cat: "图谱/状态" },
+    report_fact: { name: "提交事实 / 候选 / 裁决", desc: "向共享图提交经引用校验的事实、候选或裁决。", risk: "写入账本", cls: "warn", cat: "证据写入" },
+    update_plan: { name: "更新审计计划", desc: "记录或更新主控审计计划账本。", risk: "写入账本", cls: "warn", cat: "证据写入" },
+    update_question: { name: "更新开放问题", desc: "记录或更新开放问题条目。", risk: "写入账本", cls: "warn", cat: "证据写入" },
+    retire_memory: { name: "归档跨运行记忆", desc: "软归档跨运行记忆条目，保留审计记录。", risk: "写入账本", cls: "warn", cat: "证据写入" },
+    spawn_subagent: { name: "派发单个子代理", desc: "启动一个新的子代理循环并等待其结构化汇报。", risk: "代理编排", cls: "info", cat: "代理编排" },
+    spawn_subagents: { name: "批量派发子代理", desc: "并行派发一批子代理；默认同步等待全部完成。", risk: "代理编排", cls: "info", cat: "代理编排" },
+    spawn_reviewers: { name: "派发复核代理", desc: "按图中复核义务自动派发初核/终核复核员。", risk: "代理编排", cls: "info", cat: "代理编排" },
+    wait_subagents: { name: "等待后台代理", desc: "等待通过非同步方式启动的后台子代理完成。", risk: "只读", cls: "", cat: "代理编排" },
+    finish: { name: "结束审计", desc: "结束整次审计；存在未复核/待仲裁候选时会拒绝。", risk: "代理编排", cls: "info", cat: "代理编排" },
+    finish_subagent: { name: "结束子代理", desc: "结束当前子代理使命并向父代理返回结构化交接。", risk: "代理编排", cls: "info", cat: "代理编排" },
+    verify_runtime: { name: "运行时复现验证（沙箱）", desc: "在断网、只读的 Docker 沙箱中执行 PoC 与负对照补丁验证。", risk: "执行代码", cls: "bad", cat: "沙箱执行" },
+  };
+  var ROLE_ZH = { lead: "主控", recon: "侦察", hunter: "猎查", trace: "追踪", verifier: "初核", record_verifier: "终核", critic: "复盘", reproducer: "复现" };
+  function roleZh(r) { return ROLE_ZH[r] ? ROLE_ZH[r] + " " + r : r; }
+  function toolInfo(t) {
+    return TOOL_INFO[t.key] || {
+      name: t.key, desc: t.description || "(无说明)", risk: t.security_critical ? "安全关键" : "只读",
+      cls: t.security_critical ? "bad" : "", cat: t.security_critical ? "安全关键" : "其他",
+    };
+  }
   function fmtTime(ts) {
     var n = Number(ts);
     if (!isFinite(n) || n <= 0) return "—";
@@ -16,7 +48,7 @@
   A.register("tools", {
     title: "工具目录",
     render: async function (root) {
-      var state = { tools: [], roles: [], audit: [], mode: "all", role: "all", q: "" };
+      var state = { tools: [], roles: [], audit: [], mode: "all", role: "all", cat: "all", q: "" };
 
       var pageHead = h("div", { class: "page-head" },
         h("div", { class: "titles" },
@@ -29,11 +61,18 @@
         h("div", { class: "filters" })
       ));
       var filterRow = filterBar.querySelector(".filters");
-      var searchInput = h("input", { type: "text", placeholder: "搜索 key / 描述 / 角色", style: "min-width:220px;flex:1 1 220px" });
+      var searchInput = h("input", { type: "text", placeholder: "搜索名称 / 说明 / 风险 / 角色", style: "min-width:220px;flex:1 1 220px" });
       var roleSel = h("select", { "aria-label": "按角色筛选" });
+      var catSel = h("select", { "aria-label": "按分类筛选" },
+        ["all", "快照读取", "图谱/状态", "证据写入", "代理编排", "技能", "沙箱执行"].map(function (c) {
+          return h("option", { value: c, text: c === "all" ? "全部分类" : c });
+        })
+      );
       var modeChips = h("div", { class: "chips" });
       var countEl = h("span", { class: "sub", style: "margin-left:auto" });
-      filterRow.append(searchInput, roleSel, modeChips, countEl);
+      filterRow.append(searchInput, roleSel, catSel, modeChips, countEl);
+      var riskLegend = h("div", { class: "sub", style: "margin-top:8px", text: "风险等级：只读（不改变状态）· 写入账本（追加证据/计划）· 代理编排（派发/收尾）· 执行代码（仅隔离沙箱内 PoC）。当前目录没有直接写宿主机文件的工具。" });
+      filterBar.querySelector(".panel-b").appendChild(riskLegend);
       var gridHost = h("div");
       var auditHost = h("div", { class: "panel" });
       root.replaceChildren(pageHead, statsHost, filterBar, gridHost, auditHost);
@@ -75,11 +114,13 @@
       }
       function renderGrid() {
         var rows = state.tools.filter(function (t) {
+          var info = toolInfo(t);
           if (state.mode === "critical" && !t.security_critical) return false;
           if (state.mode === "overridden" && !t.overridden) return false;
           if (state.role !== "all" && (t.roles || []).indexOf(state.role) === -1) return false;
+          if (state.cat !== "all" && info.cat !== state.cat) return false;
           if (state.q) {
-            var hay = [t.key, t.description, (t.roles || []).join(" ")].join(" ").toLowerCase();
+            var hay = [t.key, info.name, info.desc, info.risk, info.cat, t.description, (t.roles || []).join(" ")].join(" ").toLowerCase();
             if (hay.indexOf(state.q) === -1) return false;
           }
           return true;
@@ -92,20 +133,25 @@
         }
         gridHost.replaceChildren(h("div", { class: "tool-grid" }, rows.map(function (t) {
           var pcount = Object.keys((t.schema && t.schema.properties) || {}).length;
+          var info = toolInfo(t);
           return h("div", { class: "panel tool-card", role: "button", tabindex: "0", onclick: function () { openDrawer(t); } },
             h("div", { class: "panel-b" },
               h("div", { class: "tool-card-h" },
-                h("span", { class: "mono tool-key", text: t.key }),
+                h("div", { style: "min-width:0" },
+                  h("div", { class: "tool-key", text: info.name }),
+                  h("div", { class: "mono sub", text: t.key })
+                ),
                 h("span", { class: "chips", style: "display:inline-flex;gap:4px;flex-wrap:wrap;justify-content:flex-end" },
+                  pill("风险：" + info.risk, info.cls),
                   t.overridden ? pill("已覆盖", "warn") : null,
                   t.security_critical ? pill("安全关键", "bad") : null
                 )
               ),
-              h("div", { class: "tool-desc", text: t.description || "(无描述)" }),
+              h("div", { class: "tool-desc", title: info.desc, text: info.desc }),
               h("div", { class: "tool-foot" },
-                h("span", { class: "sub", text: pcount + " 参数" }),
+                h("span", { class: "sub", text: info.cat + " · " + pcount + " 参数" }),
                 h("span", { class: "chips", style: "display:inline-flex;gap:4px;flex-wrap:wrap" }, (t.roles || []).map(function (r) {
-                  return h("span", { class: "agent-role-tag", text: r });
+                  return h("span", { class: "agent-role-tag", text: roleZh(r) });
                 }))
               )
             )
@@ -267,15 +313,21 @@
         });
         var closeBtn = h("button", { type: "button", class: "btn small", text: "关闭", onclick: function () { ctx.closeDrawer(); } });
 
+        var info = toolInfo(tool);
         drawer.replaceChildren(
           h("div", { class: "drawer-head" },
-            h("h3", {}, h("span", { class: "mono", text: tool.key }), " ",
-              tool.security_critical ? pill("安全关键", "bad") : null, " ",
+            h("h3", {}, h("span", { text: info.name }), " ", h("span", { class: "mono sub", text: tool.key }), " ",
+              pill("风险：" + info.risk, info.cls), " ",
               tool.overridden ? pill("已覆盖", "warn") : null),
             h("div", { class: "filters" }, resetBtn, saveBtn, closeBtn)
           ),
           h("div", { class: "drawer-body" },
             h("div", { class: "notice-box", text: "角色矩阵 / handler / 参数结构与 required 由 runtime.py 固定；覆盖只改模型可见的 description 与标量参数默认值，不改变门禁或权限。修改对新启动的 run 生效，进行中的 run 沿用启动时装配。" }),
+            h("div", { class: "drawer-section" },
+              h("h4", { text: "工具说明（中文）" }),
+              h("div", { class: "sub", text: info.desc }),
+              h("div", { class: "sub", style: "margin-top:4px", text: "分类：" + info.cat + " · 风险等级：" + info.risk })
+            ),
             h("div", { class: "drawer-section" },
               h("h4", { text: "角色绑定（只读）" }),
               h("div", { class: "chips", style: "display:flex;gap:5px;flex-wrap:wrap" }, (tool.roles || []).map(function (r) {
@@ -310,7 +362,7 @@
         state.tools = data.tools || [];
         state.roles = data.roles || [];
         roleSel.replaceChildren.apply(roleSel, [h("option", { value: "all", text: "全部角色" })].concat(
-          state.roles.map(function (r) { return h("option", { value: r.role, text: r.role }); })
+          state.roles.map(function (r) { return h("option", { value: r.role, text: roleZh(r.role) }); })
         ));
         roleSel.value = state.role;
         renderStats(); renderGrid();
@@ -320,6 +372,7 @@
 
       searchInput.addEventListener("input", function () { state.q = searchInput.value.trim().toLowerCase(); renderGrid(); });
       roleSel.addEventListener("change", function () { state.role = roleSel.value; renderGrid(); });
+      catSel.addEventListener("change", function () { state.cat = catSel.value; renderGrid(); });
       var onRefresh = function () { ctx.closeDrawer(); load().catch(showErr); };
       window.addEventListener("agentloop:refresh", onRefresh);
       await load();

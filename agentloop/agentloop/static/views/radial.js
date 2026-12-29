@@ -17,7 +17,7 @@
     if (p && p.auditProcess) {
       var rs = p.auditProcess.run_status;
       var tok = subs.reduce(function (a, s) { return a + Number(s.tokens || 0); }, 0);
-      hubSub = (STATUS_LABEL[rs] || rs || "") + " · " + subs.length + " 代理 · " + (tok / 1000).toFixed(1) + "k tok";
+      hubSub = (STATUS_LABEL[rs] || rs || "") + " · " + subs.length + " 代理 · " + (tok / 1000).toFixed(1) + "k 令牌";
     }
     return { auditProcess: p ? p.auditProcess : null, project: p ? p.project : { facts: [], intents: [], subagents: [] }, hubSub: hubSub };
   }
@@ -136,7 +136,7 @@
     var actions = [];
     if (f.type === "candidate_finding") {
       actions.push(h("a", { class: "btn small", href: "#/runs/" + enc(runId) + "?tab=findings", text: "候选发现" }));
-      actions.push(h("a", { class: "btn small", href: "#/runs/" + enc(runId) + "?tab=session", text: "会话记录" }));
+      actions.push(h("a", { class: "btn small", href: "#/runs/" + enc(runId) + "?tab=process", text: "运行过程" }));
     }
     drawerOpen(title, sections, actions);
   }
@@ -159,7 +159,7 @@
         h("dt", { text: "Agent ID" }), h("dd", { text: a.id }),
         h("dt", { text: "父代理" }), h("dd", { text: a.parent_id || "—" }),
         h("dt", { text: "步骤" }), h("dd", { text: String(a.steps != null ? a.steps : "—") }),
-        h("dt", { text: "Tokens" }), h("dd", { text: Number(a.tokens || 0).toLocaleString("en-US") }),
+        h("dt", { text: "令牌用量" }), h("dd", { text: Number(a.tokens || 0).toLocaleString("en-US") }),
         h("dt", { text: "读取文件" }), h("dd", { text: String((a.files_read || []).length) }),
         h("dt", { text: "事实" }), h("dd", { text: String((a.fact_ids || []).length) })
       ),
@@ -173,7 +173,7 @@
     if (a.mission) sections.push(h("div", { class: "drawer-section" }, h("h4", { text: "Mission" }), h("pre", { class: "pre-wrap", text: a.mission })));
     if (a.summary) sections.push(h("div", { class: "drawer-section" }, h("h4", { text: "收尾摘要" }), h("pre", { class: "pre-wrap", text: a.summary })));
     var actions = [
-      h("a", { class: "btn small primary", href: "#/runs/" + enc(runId) + "?tab=session&agent=" + enc(a.id), text: "查看会话记录" }),
+      h("a", { class: "btn small primary", href: "#/runs/" + enc(runId) + "?tab=process&agent=" + enc(a.id), text: "查看会话记录" }),
       h("a", { class: "btn small", href: "#/runs/" + enc(runId), text: "运行详情" }),
     ];
     drawerOpen("子代理实例详情", sections, actions);

@@ -279,17 +279,24 @@ class ProjectRegistry:
             empty = {
                 "confirmed": 0, "rejected": 0, "unverified": 0, "needs_validation": 0,
                 "candidates": 0, "coverage_pct": 0.0, "agents": 0, "tokens": 0,
+                "severity_counts": {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0},
+                "runtime_validated": 0, "reviewed": 0, "human_confirmed": 0, "human_false_positive": 0,
             }
             latest_stats = dict(stats_getter(last["run_id"])) if last else dict(empty)
             # Aggregate across EVERY run in this group (same semantics as findings explorer),
             # never just the latest run. Keep stats_latest for callers that need last-run scope.
             agg = dict(empty)
+            agg["severity_counts"] = dict(empty["severity_counts"])
             agg_cov_sum = 0.0
             agg_cov_n = 0
             for r in rlist:
                 s = stats_getter(r["run_id"])
-                for k in ("confirmed", "rejected", "unverified", "needs_validation", "candidates", "agents", "tokens"):
+                for k in ("confirmed", "rejected", "unverified", "needs_validation", "candidates", "agents",
+                          "tokens", "runtime_validated", "reviewed", "human_confirmed", "human_false_positive"):
                     agg[k] += int(s.get(k) or 0)
+                for sv, cnt in (s.get("severity_counts") or {}).items():
+                    if sv in agg["severity_counts"]:
+                        agg["severity_counts"][sv] += int(cnt or 0)
                 if isinstance(s.get("coverage_pct"), (int, float)) and r.get("status") != "running":
                     agg_cov_sum += float(s.get("coverage_pct") or 0)
                     agg_cov_n += 1

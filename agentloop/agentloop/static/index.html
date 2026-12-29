@@ -76,15 +76,7 @@
       </div>
     </nav>
     <div class="sidebar-foot">
-      <div class="auth-line" id="authChip">权限：加载中</div>
-      <div class="user-row">
-        <span class="avatar" id="topAvatar">A</span>
-        <div>
-          <div class="user-name" id="userName">本机用户</div>
-          <div class="user-sub" id="userSub">127.0.0.1 回环</div>
-        </div>
-      </div>
-      <button type="button" class="side-btn" id="logoutBtn" hidden>退出登录</button>
+      <a class="auth-line" id="authChip" href="#/settings/account" title="查看账户与权限">权限：加载中</a>
     </div>
   </aside>
   <div class="main">
@@ -106,10 +98,6 @@
       <button type="button" class="icon-btn" id="refreshBtn" aria-label="刷新当前视图" title="刷新当前视图">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3"/><path d="M20 4v7h-7"/></svg>
       </button>
-      <div class="top-account" id="topAccount" title="当前登录状态">
-        <span class="avatar" id="topAvatarMini">A</span>
-        <span class="top-name" id="topName">本机</span>
-      </div>
     </header>
     <main id="viewRoot" class="view-root"></main>
   </div>
@@ -117,6 +105,7 @@
 <div id="toast" class="toast" hidden role="status"></div>
 <div id="drawer" class="drawer" hidden role="dialog" aria-modal="true" aria-label="详情"></div>
 <script src="/static/app.js"></script>
+<script src="/static/ui.js"></script>
 <script src="/static/audit-radial.js"></script>
 <script src="/static/views/auth.js"></script>
 <script src="/static/views/overview.js"></script>

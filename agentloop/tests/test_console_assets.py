@@ -56,7 +56,7 @@ class ConsoleAssetTests(unittest.TestCase):
                                "/static/views/run.js", "href=\"#/workbench\"",
                                "data-nav=\"overview\"", "data-nav=\"findings\"", "data-nav=\"workbench\""):
                     self.assertIn(needle, shell, needle)
-                for p in ("/static/shell.css", "/static/app.js", "/static/audit-radial.js",
+                for p in ("/static/shell.css", "/static/app.js", "/static/ui.js", "/static/audit-radial.js",
                           "/static/views/auth.js", "/static/views/overview.js",
                           "/static/views/radial.js", "/static/views/workbench.js",
                           "/static/views/run.js", "/static/views/findings.js",
@@ -72,6 +72,20 @@ class ConsoleAssetTests(unittest.TestCase):
                 s, app_js = self._get(base, "/static/app.js")
                 self.assertIn('view: "extensions"', app_js)
                 self.assertIn('resolved.view === "extensions"', app_js)
+                # Redesign markers: shared UI vocabulary, conclusion-first views, structured logs, stage timeline.
+                s, ui_js = self._get(base, "/static/ui.js")
+                self.assertIn("window.AgentloopUI", ui_js)
+                self.assertIn("pipelineStage", ui_js)
+                for path, marker in (("/static/views/overview.js", "ov-conclusion"),
+                                     ("/static/views/findings.js", "可信度流水线"),
+                                     ("/static/views/run.js", "阶段时间线"),
+                                     ("/static/views/run.js", "事件日志"),
+                                     ("/static/views/compare.js", "两次结果无差异"),
+                                     ("/static/views/workbench.js", "三步发起第一次审计"),
+                                     ("/static/views/settings.js", "敏感配置"),
+                                     ("/static/shell.css", "sticky-actions")):
+                    _, body = self._get(base, path)
+                    self.assertIn(marker, body, path + " missing " + marker)
                 # Workbench merged into the console: legacy URLs redirect to in-console routes.
                 code, headers, _ = self._get_no_redirect(base, "/workbench")
                 self.assertEqual(code, 302)

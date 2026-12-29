@@ -31,7 +31,7 @@ graph.sqlite3 (append-only events     Content-addressed artifacts
 ```bash
 cd /path/to/repo
 
-# 1) 跑离线测试（200 项通过 + 3 项真实 Docker 测试默认跳过，共 203 项，约 25s）
+# 1) 跑离线测试（202 项通过 + 3 项真实 Docker 测试默认跳过，共 205 项，约 25s）
 make test
 
 # 2) 启动 Web 控制台（/ 统一控制台；项目工作台已并入 #/workbench，旧 /workbench 自动 302）
@@ -47,6 +47,16 @@ cd agentloop
 npm run dev                     # python3 -m agentloop serve（默认 8790，或 PORT 环境变量）
 npm test                        # 离线测试
 ```
+
+### 控制台演示数据（独立副本，不动真实历史）
+
+```bash
+# 把现有 runs_root 复制为新目录，添加 3 个具名项目、若干人工复核样例，并标记 1 次失败运行
+python3 scripts/seed_demo_console.py --source agentloop/.runs --dest demo-runs
+cd agentloop && python3 -m agentloop serve --runs-root ../demo-runs --port 8792
+```
+
+脚本只改副本：不改写真实 `.runs`、报告或候选桶，也不伪造 `runtime_validated`（运行时验证必须由真实 Docker 沙箱运行产生）。
 
 ### 动态沙箱体检与 1 分钟真实 PoC 差分演示
 
@@ -162,7 +172,7 @@ PYTHONPATH=agentloop python3 -m agentloop score \
 ## 测试
 
 ```bash
-make test          # 离线：203 项测试（200 通过 + 3 Docker 默认跳过），不调用模型；-W error::ResourceWarning
+make test          # 离线：205 项测试（202 通过 + 3 Docker 默认跳过），不调用模型；-W error::ResourceWarning
 make test-docker   # 真实 Docker：3 项差分 E2E 集成测试（需本地镜像与 daemon）
 ```
 

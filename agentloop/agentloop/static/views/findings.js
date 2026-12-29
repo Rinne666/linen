@@ -1,18 +1,11 @@
-/* Findings explorer: cross-run candidates backed by real reports + separate human review annotations. */
+/* Findings explorer: cross-run candidates with conclusion-first drawer, pipeline state and human review. */
 (function () {
   "use strict";
   var A = window.AgentloopApp;
   var h = A.h, api = A.api, ctx = A.ctx;
+  var U = window.AgentloopUI;
 
-  var BUCKETS = [
-    { key: "confirmed", label: "Agent 已确认", full: "Agent 已确认（双门静态，未经人工复核）", cls: "ok" },
-    { key: "needs_validation", label: "待运行时验证", full: "Agent 判定：待运行时验证", cls: "warn" },
-    { key: "unverified_candidates", label: "未核验", full: "Agent 判定：未核验（未完成独立双门复核）", cls: "info" },
-    { key: "rejected", label: "已驳回", full: "Agent 判定：已驳回", cls: "bad" },
-    { key: "needs_tiebreak", label: "待仲裁", full: "Agent 判定：同门冲突待仲裁", cls: "warn" },
-  ];
-  var SEVS = ["critical", "high", "medium", "low", "info"];
-  var SEV_RANK = { critical: 5, high: 4, medium: 3, low: 2, info: 1 };
+  var SEVS = U.SEV_ORDER;
   var REVIEW_VERDICTS = [
     ["confirmed_issue", "确认问题"],
     ["false_positive", "误报"],
@@ -20,26 +13,45 @@
     ["needs_repro", "需复现"],
   ];
   var REVIEW_CLS = { confirmed_issue: "ok", false_positive: "bad", needs_review: "info", needs_repro: "warn" };
+  var CWE_ZH = {
+    "CWE-22": "路径穿越", "CWE-23": "相对路径穿越", "CWE-36": "绝对路径穿越", "CWE-89": "SQL 注入",
+    "CWE-78": "命令注入", "CWE-79": "跨站脚本（XSS）", "CWE-862": "缺失授权", "CWE-863": "错误授权",
+    "CWE-840": "业务逻辑错误", "CWE-367": "竞态条件（TOCTOU）", "CWE-918": "SSRF（服务端请求伪造）",
+    "CWE-502": "pickle 等不安全反序列化", "CWE-798": "硬编码凭证", "CWE-327": "弱加密算法",
+    "CWE-200": "敏感信息泄露", "CWE-352": "跨站请求伪造（CSRF）", "CWE-434": "危险文件上传",
+    "CWE-611": "XML 外部实体注入（XXE）", "CWE-94": "代码注入", "CWE-287": "认证缺陷",
+    "CWE-639": "越权访问（IDOR）", "CWE-732": "权限配置错误", "CWE-400": "资源耗尽",
+  };
+  var FIX_BY_CWE = {
+    "CWE-22": "对用户可控路径做规范化（realpath/abspath）并校验必须位于允许目录内，拒绝绝对路径、.. 与空字节；优先使用 basename 白名单。",
+    "CWE-23": "对路径参数做规范化与目录前缀校验，拒绝 .. 穿越序列。",
+    "CWE-36": "拒绝以分隔符或盘符开头的绝对路径，或将输入限制为枚举 ID。",
+    "CWE-78": "避免拼接 shell 字符串；改用参数数组传参，并对输入做严格白名单校验。",
+    "CWE-89": "使用参数化查询/预编译语句，禁止将输入拼接进 SQL；对排序字段等结构性参数使用白名单映射。",
+    "CWE-79": "按输出上下文做 HTML/属性/JS 转义，优先使用自动转义模板并配置 CSP。",
+    "CWE-862": "在所有数据访问入口统一执行授权校验（校验租户与用户归属），默认拒绝；补充越权回归用例。",
+    "CWE-863": "使用统一的授权谓词同时校验租户、用户与对象归属，避免手写不完整的条件判断。",
+    "CWE-367": "将余额检查与扣减放入同一临界区（锁/事务/CAS），避免在两者之间执行可阻塞操作。",
+    "CWE-840": "以服务端可信目录与状态为准做业务校验，禁止信任客户端传入的价格、数量或权限字段。",
+    "CWE-918": "对目标地址做协议与主机白名单校验，禁止访问内网/回环地址，并禁止将凭证转发到不同源。",
+    "CWE-502": "禁止对不可信输入使用 pickle；改用 JSON 等无代码执行能力的数据格式并做 schema 校验。",
+    "CWE-798": "移除代码中的硬编码密钥，改用环境变量或密钥管理服务，并轮换已泄露凭证。",
+    "CWE-327": "改用标准强加密/哈希算法（AES-GCM、SHA-256+ 等），并安全生成与存储密钥。",
+    "CWE-200": "收敛返回字段与错误信息，避免向调用方泄露内部路径、堆栈或敏感数据。",
+    "CWE-352": "为状态变更请求增加 CSRF token 或 SameSite Cookie 校验。",
+    "CWE-434": "限制上传类型与大小、重命名存储并放到不可执行目录，上传后按内容重新校验。",
+    "CWE-611": "禁用外部实体解析（如 XMLParser resolve_entities=False），或改用不解析实体的解析器。",
+    "CWE-94": "禁止将输入拼接为可执行代码；使用结构化 API 或严格白名单。",
+    "CWE-287": "统一认证入口并校验凭证有效性、会话过期与失败限速。",
+    "CWE-639": "按当前主体重新校验对象归属，禁止仅凭客户端提供的对象 ID 访问数据。",
+    "CWE-732": "按最小权限收敛文件/目录与接口权限，默认拒绝未授权访问。",
+    "CWE-400": "增加输入规模、并发与频率限制，并设置超时与资源配额。",
+  };
 
   function enc(s) { return encodeURIComponent(String(s)); }
-  function bucketMeta(key) {
-    for (var i = 0; i < BUCKETS.length; i++) if (BUCKETS[i].key === key) return BUCKETS[i];
-    return { key: key, label: key, full: key, cls: "" };
-  }
-  function reviewLabel(v) {
-    for (var i = 0; i < REVIEW_VERDICTS.length; i++) if (REVIEW_VERDICTS[i][0] === v) return REVIEW_VERDICTS[i][1];
-    return v || "";
-  }
-  function sevCls(sev) {
-    sev = String(sev || "").toLowerCase();
-    if (sev === "critical" || sev === "high" || sev === "medium" || sev === "low") return sev;
-    return "info";
-  }
-  function fmtTime(ts) {
-    var n = Number(ts);
-    if (!isFinite(n) || n <= 0) return "—";
-    return new Date(n * 1000).toLocaleString("zh-CN", { hour12: false });
-  }
+  function bucketMeta(key) { return U.bucketMeta(key); }
+  function reviewLabel(v) { return U.reviewLabel(v); }
+  function fmtTime(ts) { return U.fmtTime(ts); }
   function pill(text, cls) { return h("span", { class: "pill " + (cls || ""), text: text }); }
   function citeLoc(c) {
     if (!c) return "—";
@@ -48,8 +60,12 @@
     return (c.file || "?") + ":" + s + (e && e !== s ? "-" + e : "");
   }
   function firstCitation(item) { return citeLoc((item.citations || [])[0]); }
-  function allCitationsText(item) {
-    return (item.citations || []).map(citeLoc).join("; ");
+  function allCitationsText(item) { return (item.citations || []).map(citeLoc).join("; "); }
+  function cweText(cwe) {
+    var k = String(cwe || "").trim().toUpperCase();
+    if (!k) return "未标注 CWE";
+    var zh = CWE_ZH[k];
+    return zh ? k + " · " + zh : k;
   }
   function gateText(gate, which) {
     if (!gate) return "";
@@ -77,6 +93,83 @@
   var currentRerender = null;
   var reviewStore = {};
 
+  function humanOf(it) {
+    return (reviewStore[it._run] || {})[it.fact_id] || it._human || null;
+  }
+  function conclusionText(it, human) {
+    if (human) {
+      if (human.verdict === "false_positive") return "人工复核判定为误报：该候选不成立。";
+      if (human.verdict === "confirmed_issue") return "人工复核已确认：该问题成立，进入修复跟踪。";
+      if (human.verdict === "needs_repro") return "人工复核要求先复现：暂不作为已确认结论。";
+      return "人工复核标记为待复核：尚无最终人工结论。";
+    }
+    switch (it._bucket) {
+      case "confirmed": return "Agent 双门静态已确认该问题成立（尚未人工复核）。";
+      case "needs_validation": return "Agent 判定需要运行时或可达性证据，尚未验证。";
+      case "unverified_candidates": return "候选尚未完成独立双门复核，不能视作已确认。";
+      case "rejected": return "Agent 复核判定为误报或防护成立。";
+      case "needs_tiebreak": return "初核与终核结论冲突，等待仲裁。";
+      default: return "候选状态未知。";
+    }
+  }
+  function adviceText(it, human) {
+    var sev = U.sevKey(it.severity);
+    var highRisk = sev === "critical" || sev === "high";
+    if (human && human.verdict === "false_positive") return "归档为误报；如代码或契约变更，后续运行可再次核对。";
+    if (human && human.verdict === "confirmed_issue") {
+      return highRisk ? "优先安排修复；修复后重跑同类审计并核对本条结论。" : "安排修复并补充回归用例。";
+    }
+    if (human && human.verdict === "needs_repro") return "先构造最小复现（或补充运行时验证），再决定修复优先级。";
+    if (it._bucket === "rejected") return "保留驳回理由；如后续代码变更可重跑对照。";
+    if (it._bucket === "needs_validation" || it._bucket === "unverified_candidates") {
+      return highRisk ? "先补充运行时验证与人工复核；确认成立后优先修复。" : "补充运行时验证或人工复核；未复核前不要计入已确认结论。";
+    }
+    if (it._bucket === "confirmed" && it.runtime_validated !== true) {
+      return highRisk ? "先人工复核确认影响范围，并补一次运行时复现；随后安排修复。" : "人工复核确认后安排修复。";
+    }
+    if (!(it.citations || []).length) return "证据缺少源码引用，建议补充引用后再复核。";
+    return "人工复核后安排修复，并补充回归验证。";
+  }
+  function fixAdvice(it) {
+    var cwe = String(it.cwe || "").trim().toUpperCase();
+    if (FIX_BY_CWE[cwe]) return FIX_BY_CWE[cwe];
+    return "结合引用代码确定根因：在信任边界处做输入校验与授权检查，并补充覆盖该路径的回归用例。（通用建议，需结合代码确认）";
+  }
+  function pipelineSteps(it, human) {
+    var b = it._bucket;
+    var agentDone = b === "confirmed" || b === "needs_validation";
+    var rejected = b === "rejected";
+    var runtimeDone = it.runtime_validated === true;
+    var humanDone = !!human;
+    var steps = [
+      { key: "candidate", label: "候选", state: "done", note: "已记录 " + (it.citations || []).length + " 处源码引用" },
+      {
+        key: "agent", label: "Agent 确认", state: agentDone ? "done" : (rejected ? "failed" : "current"),
+        note: agentDone ? "初核与终核均已给出结论" : (rejected ? "复核判定驳回" : "等待独立双门复核"),
+      },
+      {
+        key: "runtime", label: "运行时验证",
+        state: runtimeDone ? "done" : (humanDone ? "pending" : (b === "needs_validation" ? "current" : "pending")),
+        note: runtimeDone ? "已在隔离沙箱中通过差分验证" : (b === "needs_validation" ? "缺少运行时证据（停在运行时验证）" : "尚无运行时复现记录"),
+      },
+      {
+        key: "human", label: "人工复核",
+        state: humanDone ? "done" : (agentDone ? "current" : "pending"),
+        note: humanDone ? "人工结论：" + reviewLabel(human.verdict) : (agentDone ? "等待人工复核（停在人工复核）" : "尚未进入人工复核"),
+      },
+    ];
+    return steps;
+  }
+  function pipelineSummary(it, human) {
+    if (human) return "人工复核：" + reviewLabel(human.verdict);
+    if (it.runtime_validated === true) return "运行时验证通过 · 待人工复核";
+    if (it._bucket === "rejected") return "已驳回";
+    if (it._bucket === "needs_validation") return "停在：运行时验证";
+    if (it._bucket === "unverified_candidates") return "停在：Agent 确认";
+    if (it._bucket === "confirmed") return "停在：人工复核";
+    return bucketMeta(it._bucket).label;
+  }
+
   function gateBlock(title, gate) {
     if (!gate) return h("div", { class: "gate-block" }, h("h4", { text: title }), h("div", { class: "sub", text: "未记录" }));
     if (typeof gate !== "object") {
@@ -85,8 +178,8 @@
     var decision = String(gate.decision || "—");
     var cls = decision === "supported" ? "ok" : (decision === "rejected" ? "bad" : (decision === "unresolved" ? "warn" : "info"));
     return h("div", { class: "gate-block" },
-      h("h4", {}, title, " ", pill(decision, cls), gate.fact_id ? h("span", { class: "mono muted gate-fid", text: gate.fact_id }) : null),
-      h("details", { class: "gate-detail", open: true },
+      h("h4", {}, title, " ", pill(decision, cls)),
+      h("details", { class: "gate-detail" },
         h("summary", { text: "独立复核人裁决理由" }),
         h("pre", { class: "pre-wrap", text: gate.detail || "（无详细理由）" })
       )
@@ -97,38 +190,46 @@
     var drawer = document.getElementById("drawer");
     if (!drawer) return;
     var b = bucketMeta(item._bucket);
-    var human = (reviewStore[item._run] || {})[item.fact_id] || null;
-    var meta = h("div", { class: "drawer-meta" },
-      pill("Agent · " + b.label, b.cls),
-      item.severity ? pill(String(item.severity).toUpperCase(), sevCls(item.severity)) : null,
-      item.cwe ? pill(item.cwe, "info") : null,
-      item.runtime_validated ? pill("runtime validated", "ok") : null,
-      item._run ? pill(item._run, "mono") : null,
-      item._model ? pill(item._model, "mono") : null,
-      human ? pill("人工：" + reviewLabel(human.verdict), REVIEW_CLS[human.verdict] || "") : null
+    var human = humanOf(item);
+    var sev = U.sevKey(item.severity);
+    var ps = U.pipelineStage(item, human);
+    var summary = h("div", { class: "drawer-summary" },
+      h("div", { class: "filters" },
+        pill(U.sevLabel(item.severity), sev),
+        pill("Agent：" + b.label, b.cls),
+        pill(ps.label, ps.cls || ""),
+        human ? pill("人工：" + reviewLabel(human.verdict), REVIEW_CLS[human.verdict] || "") : pill("未人工复核", ""),
+        item.cwe ? h("span", { class: "raw-tag", text: cweText(item.cwe) }) : null
+      ),
+      h("div", { class: "conclusion-line", text: conclusionText(item, human) }),
+      h("div", { class: "advice-box" }, h("b", { text: "建议动作：" }), adviceText(item, human))
     );
-    var digest = item._sourceDigest || "";
-    var statusLine = h("dl", { class: "kv" },
-      h("dt", { text: "fact_id" }), h("dd", { text: item.fact_id || "—" }),
-      h("dt", { text: "Agent 判定桶" }), h("dd", { text: b.full + "（未经人工复核）" }),
-      h("dt", { text: "status" }), h("dd", { text: (item.status || "—") + (item.raw_status && item.raw_status !== item.status ? " (raw: " + item.raw_status + ")" : "") }),
-      h("dt", { text: "作者代理" }), h("dd", { text: String(item.author_agent_id || "—") }),
-      h("dt", { text: "运行" }), h("dd", { text: String(item._runStatus || "—") + " · " + fmtTime(item._created) }),
-      h("dt", { text: "source_digest" }), h("dd", { class: "mono", title: digest, text: digest ? digest.slice(0, 16) + "…" : "—" })
+    var steps = pipelineSteps(item, human);
+    var pipeline = h("div", { class: "drawer-section" },
+      h("h4", { text: "可信度流水线" }),
+      h("div", { class: "pipeline" }, steps.map(function (s, i) {
+        return h("div", { class: "pipe-step " + s.state },
+          h("span", { class: "pipe-dot", text: s.state === "done" ? "✓" : (s.state === "failed" ? "×" : (s.state === "current" ? "→" : String(i + 1))) }),
+          h("div", { class: "pipe-body" },
+            h("div", { class: "pipe-label", text: s.label }),
+            h("div", { class: "pipe-note", text: s.note })
+          )
+        );
+      }))
     );
-    var sections = [meta, statusLine];
-    sections.push(gateBlock("初核门 candidate_review", item.candidate_gate));
-    sections.push(gateBlock("终核门 record_review", item.record_gate));
-    if (item.verdict) {
-      sections.push(gateBlock("最新裁决 verdict", item.verdict));
-    }
-    if (item.detail) {
-      sections.push(h("div", { class: "drawer-section" }, h("h4", { text: "候选详情" }), h("pre", { class: "pre-wrap", text: item.detail })));
-    }
+    var impact = h("div", { class: "drawer-section" },
+      h("h4", { text: "影响" }),
+      h("dl", { class: "kv" },
+        h("dt", { text: "严重程度" }), h("dd", { text: U.sevLabel(item.severity) }),
+        h("dt", { text: "问题类型" }), h("dd", { text: cweText(item.cwe) }),
+        h("dt", { text: "受影响位置" }), h("dd", { text: firstCitation(item) }),
+        h("dt", { text: "一句话结论" }), h("dd", { class: "dd-text", text: conclusionText(item, human) })
+      )
+    );
     var cites = item.citations || [];
-    var citeBox = h("div", { class: "drawer-section" }, h("h4", { text: "引用（" + cites.length + "）· 来自冻结快照" }));
-    if (!cites.length) citeBox.appendChild(h("div", { class: "sub", text: "无引用" }));
-    cites.forEach(function (c, idx) {
+    var evidence = h("div", { class: "drawer-section" }, h("h4", { text: "证据（" + cites.length + " 处源码引用 · 来自冻结快照）" }));
+    if (!cites.length) evidence.appendChild(h("div", { class: "sub", text: "无源码引用：证据不足，建议补充引用后再复核。" }));
+    cites.forEach(function (c) {
       var loc = citeLoc(c);
       var srcHost = h("div", { class: "source-preview" });
       var viewBtn = h("button", {
@@ -146,13 +247,12 @@
             var copyBtn = h("button", {
               type: "button", class: "btn small", text: "复制路径+行号",
               onclick: function () {
-                var txt = pathText;
-                if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(function () { A.toast("已复制 " + txt); }).catch(function () { window.prompt("复制路径与行号", txt); });
-                else window.prompt("复制路径与行号", txt);
+                if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(pathText).then(function () { A.toast("已复制 " + pathText); }).catch(function () { window.prompt("复制路径与行号", pathText); });
+                else window.prompt("复制路径与行号", pathText);
               },
             });
             srcHost.replaceChildren(
-              h("div", { class: "notice-box", text: "冻结快照 source_digest " + String(res.source_digest || digest || "").slice(0, 16) + "…（不是工作区当前文件）" }),
+              h("div", { class: "notice-box", text: "冻结快照来源（不是工作区当前文件）· digest " + String(res.source_digest || item._sourceDigest || "").slice(0, 12) + "…" }),
               h("div", { class: "filters source-path" }, h("span", { class: "mono", text: pathText }), copyBtn),
               h("pre", { class: "code", text: (res.lines || []).map(function (r) { return String(r.no).padStart(4) + " " + r.code; }).join("\n") })
             );
@@ -161,30 +261,47 @@
           }
         },
       });
-      citeBox.appendChild(h("div", { class: "cite-item" },
+      evidence.appendChild(h("div", { class: "cite-item" },
         h("div", { class: "filters" }, h("span", { class: "mono cite-loc", text: loc }), viewBtn),
         c.code ? h("pre", { class: "code", text: c.code }) : null,
         srcHost
       ));
     });
-    sections.push(citeBox);
-    var rv = item.runtime_validation;
-    if ((rv && typeof rv === "object") || item.runtime_validated === true) {
-      var rvBox = h("div", { class: "drawer-section" }, h("h4", { text: "运行时验证（代码写入）" }),
-        h("div", { class: "sub", text: "runtime_validated = " + String(!!item.runtime_validated) }));
-      if (rv && typeof rv === "object") {
-        Object.keys(rv).forEach(function (k) {
-          var v = rv[k];
-          if (typeof v === "string" && /^[0-9a-f]{64}$/.test(v)) {
-            rvBox.appendChild(h("div", {}, h("span", { class: "mono", text: k + ": " }),
-              h("a", { href: "/api/runs/" + enc(item._run) + "/artifact/" + v, target: "_blank", rel: "noopener", class: "mono", text: v.slice(0, 16) + "…" })));
-          } else if (v !== null && typeof v !== "object") {
-            rvBox.appendChild(h("div", { class: "sub", text: k + ": " + String(v) }));
-          }
-        });
-      }
-      sections.push(rvBox);
+    if (item.detail) {
+      evidence.appendChild(h("details", { class: "gate-detail detail-analysis" },
+        h("summary", { text: "详细分析（Agent 原始发现说明）" }),
+        h("pre", { class: "pre-wrap", text: item.detail })
+      ));
     }
+    evidence.appendChild(gateBlock("初核门", item.candidate_gate));
+    evidence.appendChild(gateBlock("终核门", item.record_gate));
+    if (item.verdict) evidence.appendChild(gateBlock("最新裁决", item.verdict));
+
+    var repro = h("div", { class: "drawer-section" }, h("h4", { text: "复现步骤" }));
+    var rv = item.runtime_validation || item.runtime_verification;
+    if (rv && typeof rv === "object") {
+      var rvBox = h("div", { class: "repro-box" }, h("div", { class: "sub", text: "运行时验证记录：" }));
+      Object.keys(rv).forEach(function (k) {
+        var v = rv[k];
+        if (typeof v === "string" && /^[0-9a-f]{64}$/.test(v)) {
+          rvBox.appendChild(h("div", {}, h("span", { class: "mono", text: k + "：" }),
+            h("a", { href: "/api/runs/" + enc(item._run) + "/artifact/" + v, target: "_blank", rel: "noopener", class: "mono", text: v.slice(0, 16) + "…" })));
+        } else if (v !== null && typeof v !== "object") {
+          rvBox.appendChild(h("div", { class: "sub", text: k + "：" + String(v) }));
+        }
+      });
+      repro.appendChild(rvBox);
+    } else if (item.runtime_validated === true) {
+      repro.appendChild(h("div", { class: "notice-box", text: "运行时验证通过（代码写入 runtime_validated=true）；详细记录见证据链。" }));
+    } else {
+      repro.appendChild(h("div", { class: "notice-box", text: "尚无运行时复现记录（当前为静态结论）。" }));
+    }
+    repro.appendChild(h("div", { class: "sub", style: "margin-top:6px", text: "手工复现思路：以「" + (firstCitation(item) || "引用位置") + "」为入口，构造能到达该代码路径的最小输入，观察是否产生与结论一致的行为；先确认前置条件与可达性。" }));
+
+    var fix = h("div", { class: "drawer-section" },
+      h("h4", { text: "修复建议" }),
+      h("div", { class: "advice-box" }, h("div", { class: "sub", style: "margin-bottom:4px", text: "基于 " + cweText(item.cwe) + " 的通用建议，需结合代码确认：" }), fixAdvice(item))
+    );
 
     // Human review editor (separate file, never touches agent graph/report)
     var verdictSel = h("select", { "aria-label": "人工判定" }, [h("option", { value: "", text: "未判定" })].concat(
@@ -227,21 +344,38 @@
         } catch (err) { hrMsg.textContent = "清除失败：" + ((err && err.message) || err); }
       },
     });
-    sections.push(h("div", { class: "drawer-section human-review-box" },
-      h("h4", { text: "人工判定（独立于 Agent 账本，不修改报告）" }),
+    var humanBox = h("div", { class: "drawer-section human-review-box" },
+      h("h4", { text: "人工复核（独立于 Agent 账本，不修改报告）" }),
       h("div", { class: "field" }, h("label", { text: "我的判定" }), verdictSel),
       h("div", { class: "field" }, h("label", { text: "备注" }), noteInput),
       h("div", { class: "filters" }, saveHr, clearHr, hrMsg)
-    ));
+    );
 
-    var sessionLink = h("a", { class: "btn small", href: "#/runs/" + enc(item._run) + "?tab=session", text: "查看运行会话" });
+    var digest = item._sourceDigest || "";
+    var raw = h("details", { class: "raw-meta" },
+      h("summary", { text: "原始元数据（技术字段）" }),
+      h("dl", { class: "kv" },
+        h("dt", { text: "fact_id" }), h("dd", { text: item.fact_id || "—" }),
+        h("dt", { text: "status" }), h("dd", { text: (item.status || "—") + (item.raw_status && item.raw_status !== item.status ? "（原始 " + item.raw_status + "）" : "") }),
+        h("dt", { text: "作者代理" }), h("dd", { text: String(item.author_agent_id || "—") }),
+        h("dt", { text: "运行" }), h("dd", { text: String(item._run || "—") + " · " + fmtTime(item._created) }),
+        h("dt", { text: "运行目标" }), h("dd", { text: item._runLabel || "—" }),
+        h("dt", { text: "source_digest" }), h("dd", { class: "mono", title: digest, text: digest || "—" }),
+        h("dt", { text: "runtime_validated" }), h("dd", { text: String(!!item.runtime_validated) })
+      )
+    );
+
+    var sessionLink = h("a", { class: "btn small", href: "#/runs/" + enc(item._run) + "?tab=process", text: "运行过程" });
     var closeBtn = h("button", { type: "button", class: "btn small", text: "关闭", onclick: function () { ctx.closeDrawer(); } });
     drawer.replaceChildren(
       h("div", { class: "drawer-head" },
-        h("h3", { text: item.title || item.fact_id || "候选详情" }),
+        h("h3", { text: item.title || "候选详情" }),
         h("div", { class: "filters" }, sessionLink, closeBtn)
       ),
-      h("div", { class: "drawer-body" }, sections)
+      h("div", { class: "drawer-body" },
+        summary, pipeline, impact, evidence, repro, fix, humanBox,
+        h("div", { class: "drawer-section" }, h("h4", { text: "原始元数据" }), raw)
+      )
     );
     drawer.hidden = false;
   }
@@ -250,15 +384,16 @@
     opts = opts || {};
     var embedded = !!opts.embedded;
     var state = {
-      runId: opts.runId || "all", bucket: "all", severity: "all", cwe: "all", file: "all",
-      gate: "all", author: "all", review: "all", q: String(opts.query || "").trim().toLowerCase(),
+      runId: opts.runId || "all", bucket: "all", severity: "all", cwe: "all",
+      review: "all", q: String(opts.query || "").trim().toLowerCase(),
       group: "flat", sort: "severity",
     };
     var items = [];
     var runs = [];
     reviewStore = {};
 
-    var statsHost = h("section", { class: "stat-row" });
+    var statsHost = h("section", { class: "stat-row kpi-row" });
+    var bannerHost = h("div", { class: "findings-banner" });
     var panel = h("div", { class: "panel" });
     var toolbar = h("div", { class: "panel-b" });
     var chipsHost = h("div", { class: "filters" });
@@ -266,18 +401,15 @@
     toolbar.append(chipsHost);
 
     var runSel = h("select", { "aria-label": "选择运行" });
-    var sevSel = h("select", { "aria-label": "严重度筛选" });
-    var cweSel = h("select", { "aria-label": "CWE 筛选" });
-    var fileSel = h("select", { "aria-label": "文件筛选" });
-    var gateSel = h("select", { "aria-label": "门禁筛选" });
-    var authorSel = h("select", { "aria-label": "作者代理筛选" });
-    var reviewSel = h("select", { "aria-label": "人工判定筛选" });
+    var sevSel = h("select", { "aria-label": "严重程度筛选" });
+    var cweSel = h("select", { "aria-label": "问题分类筛选" });
+    var reviewSel = h("select", { "aria-label": "人工复核筛选" });
     var sortSel = h("select", { "aria-label": "排序方式" });
     var searchInput = h("input", { type: "text", placeholder: "搜索标题 / CWE / 文件 / fact_id / 详情", "aria-label": "搜索候选" });
     var countEl = h("span", { class: "sub result-count" });
     var groupChips = h("div", { class: "chips" });
     var exportBtn = h("button", { type: "button", class: "btn small", text: "导出 CSV", onclick: exportCsv });
-    var exportMd = h("button", { type: "button", class: "btn small", text: "导出汇总 Markdown", onclick: exportMarkdown });
+    var exportMd = h("button", { type: "button", class: "btn small", text: "导出汇总", onclick: exportMarkdown });
     var filterRow = h("div", { class: "filters findings-filters" });
     if (!embedded && !opts.runId) filterRow.appendChild(runSel);
     filterRow.append(
@@ -285,33 +417,30 @@
         h("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, h("path", { d: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM20 20l-4-4" })),
         searchInput
       ),
-      sevSel, cweSel, fileSel, gateSel, authorSel, reviewSel, sortSel, groupChips, countEl, exportBtn, exportMd
+      sevSel, cweSel, reviewSel, sortSel, groupChips, countEl, exportBtn, exportMd
     );
     toolbar.appendChild(filterRow);
     panel.append(h("div", { class: "panel-h" },
-      h("span", { text: embedded ? "候选列表" : "全部候选项" }),
-      h("span", { class: "sub", text: "Agent 桶来自 report.findings（未经人工复核）· 人工判定独立保存" }),
+      h("span", { text: embedded ? "本次运行候选" : "全部候选发现" }),
+      h("span", { class: "sub", text: "Agent 结论来自报告，未经人工复核 · 人工复核结论独立保存" }),
       h("span", { class: "spacer" }),
-      h("span", { class: "sub", id: "findingsHint", text: "数据来自真实运行报告 · 点击行查看证据" })
+      h("span", { class: "sub", text: "点击行查看结论与证据" })
     ), toolbar, tableHost);
     searchInput.value = state.q;
-    host.append(statsHost, panel);
+    host.append(statsHost, bannerHost, panel);
     var reload = null;
     runSel.addEventListener("change", function () { state.runId = runSel.value; render(); });
     sevSel.addEventListener("change", function () { state.severity = sevSel.value; render(); });
     cweSel.addEventListener("change", function () { state.cwe = cweSel.value; render(); });
-    fileSel.addEventListener("change", function () { state.file = fileSel.value; render(); });
-    gateSel.addEventListener("change", function () { state.gate = gateSel.value; render(); });
-    authorSel.addEventListener("change", function () { state.author = authorSel.value; render(); });
     reviewSel.addEventListener("change", function () { state.review = reviewSel.value; render(); });
     sortSel.addEventListener("change", function () { state.sort = sortSel.value; render(); });
     searchInput.addEventListener("input", function () { state.q = searchInput.value.trim().toLowerCase(); render(); });
 
     var GROUP_MODES = [
-      { id: "flat", label: "全部发现" },
+      { id: "flat", label: "全部" },
       { id: "issue", label: "按问题" },
       { id: "run", label: "按运行" },
-      { id: "bucket", label: "按 Agent 桶" },
+      { id: "bucket", label: "按状态" },
     ];
     function renderGroupChips() {
       groupChips.replaceChildren.apply(groupChips, GROUP_MODES.map(function (m) {
@@ -324,18 +453,6 @@
     function options(sel, pairs) {
       sel.replaceChildren.apply(sel, pairs.map(function (p) { return h("option", { value: p[0], text: p[1] }); }));
     }
-    function humanOf(it) { return (reviewStore[it._run] || {})[it.fact_id] || null; }
-    function gateStateOf(it) {
-      var g = it.candidate_gate, r = it.record_gate;
-      var gd = g && typeof g === "object" ? g.decision : (typeof g === "string" ? g : null);
-      var rd = r && typeof r === "object" ? r.decision : (typeof r === "string" ? r : null);
-      if (gd === "supported" && rd === "supported") return "dual_supported";
-      if (gd === "rejected" || rd === "rejected") return "rejected";
-      if (gd === "unresolved" || rd === "unresolved") return "unresolved";
-      if (gd === "supported") return "candidate_only";
-      if (!g && !r) return "none";
-      return "other";
-    }
     function issueKey(it) {
       var cwe = String(it.cwe || "无CWE").toUpperCase();
       var cs = it.citations || [];
@@ -345,16 +462,15 @@
     function filtered() {
       var out = items.filter(function (it) {
         if (state.bucket !== "all" && it._bucket !== state.bucket) return false;
-        if (state.severity !== "all" && String(it.severity || "").toLowerCase() !== state.severity) return false;
+        if (state.severity !== "all" && U.sevKey(it.severity) !== state.severity) return false;
         if (state.cwe !== "all" && String(it.cwe || "") !== state.cwe) return false;
-        if (state.file !== "all" && String(firstCitation(it)).split(":")[0] !== state.file) return false;
-        if (state.gate !== "all" && gateStateOf(it) !== state.gate) return false;
-        if (state.author !== "all" && String(it.author_agent_id || "") !== state.author) return false;
         var hr = humanOf(it);
         if (state.review === "unreviewed") { if (hr) return false; }
         else if (state.review !== "all") { if (!hr || hr.verdict !== state.review) return false; }
         if (state.q) {
-          var hay = [it.title, it.detail, it.cwe, it.fact_id, allCitationsText(it), it._run, it.author_agent_id, hr ? (hr.note + " " + reviewLabel(hr.verdict)) : ""].join(" ").toLowerCase();
+          var hay = [it.title, it.detail, it.cwe, CWE_ZH[String(it.cwe || "").toUpperCase()], it.fact_id,
+            allCitationsText(it), it._runLabel, it._run, it.author_agent_id, U.sevLabel(it.severity),
+            bucketMeta(it._bucket).label, hr ? (hr.note + " " + reviewLabel(hr.verdict)) : ""].join(" ").toLowerCase();
           if (hay.indexOf(state.q) === -1) return false;
         }
         return true;
@@ -362,8 +478,10 @@
       out.sort(function (a, b) {
         if (state.sort === "time") return Number(b._created || 0) - Number(a._created || 0);
         if (state.sort === "title") return String(a.title || "").localeCompare(String(b.title || ""));
-        var d = (SEV_RANK[String(b.severity || "").toLowerCase()] || 0) - (SEV_RANK[String(a.severity || "").toLowerCase()] || 0);
+        var d = (U.SEV_RANK[U.sevKey(b.severity)] || 0) - (U.SEV_RANK[U.sevKey(a.severity)] || 0);
         if (d) return d;
+        if (a._bucket === "confirmed" && b._bucket !== "confirmed") return -1;
+        if (b._bucket === "confirmed" && a._bucket !== "confirmed") return 1;
         return Number(b._created || 0) - Number(a._created || 0);
       });
       return out;
@@ -371,7 +489,7 @@
 
     function exportCsv() {
       var rows = filtered();
-      var header = ["severity", "cwe", "status", "agent_bucket", "agent_bucket_label", "runtime_validated", "run", "fact_id", "title", "detail", "first_location", "all_citations", "candidate_gate_decision", "candidate_gate_detail", "record_gate_decision", "record_gate_detail", "verdict_decision", "verdict_detail", "author_agent_id", "human_verdict", "human_verdict_label", "human_note", "human_updated_at"];
+      var header = ["severity", "severity_label", "cwe", "status", "agent_bucket", "agent_bucket_label", "runtime_validated", "run", "run_label", "fact_id", "title", "detail", "first_location", "all_citations", "candidate_gate_decision", "candidate_gate_detail", "record_gate_decision", "record_gate_detail", "verdict_decision", "verdict_detail", "author_agent_id", "human_verdict", "human_verdict_label", "human_note", "human_updated_at"];
       var lines = [header.join(",")];
       rows.forEach(function (it) {
         var hr = humanOf(it);
@@ -379,8 +497,8 @@
         var rg = it.record_gate && typeof it.record_gate === "object" ? it.record_gate : {};
         var vg = it.verdict && typeof it.verdict === "object" ? it.verdict : {};
         lines.push([
-          it.severity || "", it.cwe || "", it.status || "", it._bucket, bucketMeta(it._bucket).label,
-          String(!!it.runtime_validated), it._run, it.fact_id || "", it.title || "", it.detail || "",
+          U.sevKey(it.severity), U.sevLabel(it.severity), it.cwe || "", it.status || "", it._bucket, bucketMeta(it._bucket).label,
+          String(!!it.runtime_validated), it._run, it._runLabel || "", it.fact_id || "", it.title || "", it.detail || "",
           firstCitation(it), allCitationsText(it),
           cg.decision || "", cg.detail || "", rg.decision || "", rg.detail || "", vg.decision || "", vg.detail || "",
           it.author_agent_id || "", hr ? hr.verdict : "", hr ? reviewLabel(hr.verdict) : "", hr ? (hr.note || "") : "",
@@ -396,97 +514,115 @@
     function exportMarkdown() {
       var rows = filtered();
       var byRun = {};
-      rows.forEach(function (it) { (byRun[it._run] = byRun[it._run] || []).push(it); });
-      var out = ["# Cairn 候选发现汇总", "", "- 导出筛选后候选数：" + rows.length + " / " + items.length, "- 口径：Agent 桶未经人工复核；人工判定独立保存在各运行 `.human_reviews.json`。", ""];
-      Object.keys(byRun).sort().forEach(function (rid) {
-        out.push("## 运行 `" + rid + "`（" + byRun[rid].length + " 条）", "");
-        byRun[rid].forEach(function (it) {
+      rows.forEach(function (it) { (byRun[it._runLabel || it._run] = byRun[it._runLabel || it._run] || []).push(it); });
+      var out = ["# Cairn 候选发现汇总", "", "- 导出筛选后候选数：" + rows.length + " / " + items.length, "- 口径：Agent 结论未经人工复核；人工判定独立保存在各运行 `.human_reviews.json`。", ""];
+      Object.keys(byRun).sort().forEach(function (label) {
+        out.push("## " + label + "（" + byRun[label].length + " 条）", "");
+        byRun[label].forEach(function (it) {
           var hr = humanOf(it);
           var b = bucketMeta(it._bucket);
-          out.push("### " + (it.title || it.fact_id) + "（" + (it.severity || "—") + " · " + (it.cwe || "—") + "）");
-          out.push("- fact_id: `" + it.fact_id + "`");
-          out.push("- Agent 桶: " + b.full + "；status=" + (it.status || "—"));
+          out.push("### " + (it.title || "候选") + "（" + U.sevLabel(it.severity) + " · " + cweText(it.cwe) + "）");
+          out.push("- Agent 结论: " + b.full + "；流水线：" + pipelineSummary(it, hr));
           out.push("- 位置: " + allCitationsText(it) + "；引用数 " + (it.citations || []).length);
           out.push("- 作者代理: " + (it.author_agent_id || "—"));
           out.push("- 初核门: " + (gateText(it.candidate_gate) || "未记录"));
           out.push("- 终核门: " + (gateText(it.record_gate) || "未记录"));
           if (it.verdict) out.push("- 最新裁决: " + gateText(it.verdict));
-          if (hr) out.push("- 人工判定: " + reviewLabel(hr.verdict) + (hr.note ? " — " + hr.note : ""));
-          else out.push("- 人工判定: 未判定");
+          if (hr) out.push("- 人工复核: " + reviewLabel(hr.verdict) + (hr.note ? " — " + hr.note : ""));
+          else out.push("- 人工复核: 未复核");
+          out.push("- 结论: " + conclusionText(it, hr));
+          out.push("- 建议: " + adviceText(it, hr));
           out.push("- 详情: " + (it.detail || "—"));
           out.push("");
         });
       });
       try {
         download("agentloop-findings-summary.md", out.join("\n"), "text/markdown;charset=utf-8");
-        A.toast("已导出汇总 Markdown");
+        A.toast("已导出候选汇总 Markdown");
       } catch (e) { A.toast("导出失败：" + ((e && e.message) || e)); }
     }
 
-    function statCard(label, value, cls, note) {
+    function statCard(label, value, cls, note, tip) {
       return h("div", { class: "stat-card" },
-        h("div", { class: "stat-label", text: label }),
+        h("div", { class: "stat-label" }, label, tip ? h("span", { class: "info-mark", title: tip, "aria-label": tip, text: "ⓘ" }) : null),
         h("div", { class: "stat-value " + (cls || ""), text: String(value) }),
         note ? h("div", { class: "stat-note", text: note }) : null
       );
     }
 
     function renderStats() {
-      var s = { total: items.length, confirmed: 0, needs: 0, unverified: 0, rejected: 0, critical: 0, high: 0, reviewed: 0, hConfirm: 0, hFalse: 0 };
+      var s = { total: items.length, confirmed: 0, needs: 0, unverified: 0, rejected: 0, rv: 0, reviewed: 0, high: 0, humanFalse: 0 };
       items.forEach(function (it) {
         if (it._bucket === "confirmed") s.confirmed++;
         else if (it._bucket === "needs_validation") s.needs++;
         else if (it._bucket === "unverified_candidates") s.unverified++;
         else if (it._bucket === "rejected") s.rejected++;
-        var sv = String(it.severity || "").toLowerCase();
-        if (sv in s) s[sv]++;
+        if (it.runtime_validated === true) s.rv++;
+        var sev = U.sevKey(it.severity);
+        if (sev === "critical" || sev === "high") s.high++;
         var hr = humanOf(it);
-        if (hr) { s.reviewed++; if (hr.verdict === "confirmed_issue") s.hConfirm++; if (hr.verdict === "false_positive") s.hFalse++; }
+        if (hr) { s.reviewed++; if (hr.verdict === "false_positive") s.humanFalse++; }
       });
+      var pending = Math.max(0, s.total - s.reviewed);
       statsHost.replaceChildren(
-        statCard("候选总数", s.total),
-        statCard("Agent 已确认", s.confirmed, s.confirmed ? "ok" : "", "双门静态 · 未经人工复核"),
-        statCard("待运行时验证", s.needs, s.needs ? "warn" : ""),
-        statCard("未核验", s.unverified, s.unverified ? "info" : ""),
-        statCard("Agent 已驳回", s.rejected, s.rejected ? "bad" : ""),
-        statCard("Critical", s.critical, s.critical ? "critical" : ""),
-        statCard("High", s.high, s.high ? "warn" : ""),
-        statCard("人工已判", s.reviewed, s.reviewed ? "ok" : "", "确认问题 " + s.hConfirm + " · 误报 " + s.hFalse)
+        statCard("候选总数", s.total, "", "全部运行汇总 · 高危/严重 " + s.high, "候选 = 全部运行报告中的发现总数（含已确认、待验证、未核验、驳回）"),
+        statCard("已确认", s.confirmed, s.confirmed ? "ok" : "", "Agent 双门静态 · 未经人工复核", "已确认 = Agent 初核门与终核门均判 supported；不等于人工确认"),
+        statCard("待人工复核", pending, pending ? "warn" : "", "已复核 " + s.reviewed, "待人工复核 = 尚未录入人工复核结论的候选"),
+        statCard("已驳回", s.rejected, s.rejected ? "bad" : "", "Agent 判定驳回 · 人工误报 " + s.humanFalse, "已驳回 = Agent 复核判定误报或防护成立；人工复核误报单独统计")
       );
+      if (!s.total) {
+        bannerHost.replaceChildren();
+        return;
+      }
+      var unreviewed = s.total - s.reviewed;
+      var rvPct = s.total ? Math.round(s.rv * 100 / s.total) : 0;
+      var lead = unreviewed === s.total
+        ? "全部 " + s.total + " 条均未经人工复核，运行时验证覆盖率 " + rvPct + "%"
+        : (unreviewed + " / " + s.total + " 条未经人工复核，运行时验证覆盖率 " + rvPct + "%");
+      bannerHost.replaceChildren(h("div", { class: "notice-banner " + (unreviewed ? "warn" : "ok") },
+        h("span", { class: "notice-icon", "aria-hidden": "true", text: unreviewed ? "!" : "✓" }),
+        h("div", { class: "notice-body" },
+          h("div", { class: "notice-title", text: lead }),
+          h("div", { class: "notice-sub", text: "待运行时验证 " + s.needs + " · 未核验 " + s.unverified + " · 已驳回 " + s.rejected + " · 高危/严重 " + s.high + " · 人工已复核 " + s.reviewed + "（误报 " + s.humanFalse + "）" })
+        )
+      ));
     }
 
     function rowOf(it) {
       var b = bucketMeta(it._bucket);
       var hr = humanOf(it);
+      var ps = U.pipelineStage(it, hr);
       var cites = it.citations || [];
       var citeDetails = h("details", { class: "inline-cites", onclick: function (ev) { ev.stopPropagation(); } },
         h("summary", { text: "引用 " + cites.length }),
         h("div", { class: "inline-cites-list" }, cites.length ? cites.map(function (c) { return h("div", { class: "mono", text: citeLoc(c) }); }) : [h("div", { class: "sub", text: "无引用" })])
       );
+      var sev = U.sevKey(it.severity);
       return h("tr", { class: "clickable", onclick: function () { openDrawer(it); } },
-        h("td", {}, pill(String(it.severity || "—").toUpperCase(), sevCls(it.severity))),
-        h("td", {},
-          h("div", { class: "cell-title", text: it.title || "(无标题)" }),
-          h("div", { class: "cell-sub" }, (it.cwe ? it.cwe + " · " : "") + (it.fact_id || "")),
+        h("td", { class: "nowrap" }, pill(U.sevLabel(it.severity), sev)),
+        h("td", { class: "col-main" },
+          h("div", { class: "cell-title cell-ellipsis", title: it.title || "", text: it.title || "(无标题)" }),
+          h("div", { class: "cell-sub" }, (it.cwe ? cweText(it.cwe) + " · " : "") + (it._runLabel || "")),
           citeDetails
         ),
-        h("td", { class: "mono muted", text: firstCitation(it) }),
-        h("td", {}, pill("Agent · " + b.label, b.cls), hr ? h("span", {}, " ", pill("人工·" + reviewLabel(hr.verdict), REVIEW_CLS[hr.verdict] || "")) : null),
-        h("td", { class: "mono muted", text: it._run }),
-        h("td", { class: "muted nowrap", text: fmtTime(it._created) }),
-        h("td", {}, h("button", {
-          type: "button", class: "btn small", text: "查看",
-          onclick: function (ev) { ev.stopPropagation(); openDrawer(it); },
-        }))
+        h("td", { class: "mono muted cell-ellipsis", title: firstCitation(it), text: firstCitation(it) }),
+        h("td", {}, pill(ps.label, ps.cls || b.cls)),
+        h("td", {}, hr ? pill(reviewLabel(hr.verdict), REVIEW_CLS[hr.verdict] || "") : h("span", { class: "sub", text: "未复核" })),
+        h("td", { class: "cell-actions sticky-actions" },
+          h("button", {
+            type: "button", class: "btn small", text: "查看",
+            onclick: function (ev) { ev.stopPropagation(); openDrawer(it); },
+          })
+        )
       );
     }
 
     function tableFor(rows) {
       return h("div", { class: "tbl-wrap" },
-        h("table", { class: "tbl" },
+        h("table", { class: "tbl findings-table" },
           h("thead", {}, h("tr", {},
-            h("th", { text: "严重度" }), h("th", { text: "候选 / 漏洞与引用" }), h("th", { text: "位置" }),
-            h("th", { text: "Agent 判定 / 人工判定" }), h("th", { text: "运行" }), h("th", { text: "时间" }), h("th", { text: "操作" })
+            h("th", { text: "严重程度" }), h("th", { text: "候选 / 分类" }), h("th", { text: "位置" }),
+            h("th", { text: "流水线状态" }), h("th", { text: "人工复核" }), h("th", { class: "cell-actions sticky-actions", text: "操作" })
           )),
           h("tbody", {}, rows.map(rowOf))
         )
@@ -505,28 +641,33 @@
         type: "button", class: "chip " + (state.bucket === "all" ? "active" : ""), text: "全部状态 " + items.length,
         onclick: function () { state.bucket = "all"; render(); },
       })];
-      BUCKETS.forEach(function (b) {
-        if (!(counts[b.key] > 0) && state.bucket !== b.key) return;
+      ["confirmed", "needs_validation", "unverified_candidates", "rejected", "needs_tiebreak"].forEach(function (key) {
+        if (!(counts[key] > 0) && state.bucket !== key) return;
+        var b = bucketMeta(key);
         chipList.push(h("button", {
-          type: "button", class: "chip " + (state.bucket === b.key ? "active" : ""), text: b.label + " " + (counts[b.key] || 0),
-          onclick: function () { state.bucket = b.key; render(); },
+          type: "button", class: "chip " + (state.bucket === key ? "active" : ""), text: b.label + " " + (counts[key] || 0),
+          onclick: function () { state.bucket = key; render(); },
         }));
       });
       chipsHost.replaceChildren.apply(chipsHost, chipList);
       countEl.textContent = "显示 " + rows.length + " / " + items.length + " 条";
       renderStats();
       renderGroupChips();
-      ctx.setMeta("候选 " + items.length + " · Agent 已确认 " + (counts.confirmed || 0));
+      ctx.setMeta("候选 " + items.length + " · 已确认 " + (counts.confirmed || 0) + " · 待人工复核 " + (items.length - items.filter(function (x) { return !!humanOf(x); }).length));
 
       if (!rows.length) {
-        tableHost.replaceChildren(h("div", { class: "tbl-empty", text: items.length ? "当前筛选没有匹配的候选。试试放宽状态 / 严重度 / 运行筛选。" : "还没有可用的运行报告。先到「项目工作台」发起一次审计。" }));
+        tableHost.replaceChildren(h("div", { class: "state-box" },
+          h("div", { class: "state-title", text: items.length ? "当前筛选没有匹配的候选" : "还没有候选发现" }),
+          h("div", { class: "state-desc", text: items.length ? "试试放宽严重程度 / 状态 / 分类 / 搜索条件。" : "先到「项目工作台」创建项目并发起一次审计。" }),
+          items.length ? null : h("div", { class: "state-actions" }, h("a", { class: "btn primary", href: "#/workbench", text: "打开项目工作台" }))
+        ));
         return;
       }
       if (state.group === "flat") {
         tableHost.replaceChildren(tableFor(rows));
         return;
       }
-      var keyFn = state.group === "run" ? function (it) { return it._run || "—"; }
+      var keyFn = state.group === "run" ? function (it) { return it._runLabel || it._run || "—"; }
         : (state.group === "bucket" ? function (it) { return it._bucket || "—"; }
           : function (it) { return issueKey(it); });
       var keys = [];
@@ -536,8 +677,7 @@
         var groupRows = rows.filter(function (it) { return keyFn(it) === k; });
         var label = k;
         if (state.group === "run") {
-          var run = runs.filter(function (r) { return r.run_id === k; })[0];
-          label = k + (run ? " · " + run.status + (run.model ? " · " + run.model : "") : "");
+          label = k;
         } else if (state.group === "bucket") {
           label = bucketMeta(k).full;
         } else {
@@ -552,16 +692,16 @@
     async function load() {
       var runsRes = await api("/api/runs");
       runs = runsRes.runs || [];
-      var runOpts = [h("option", { value: "all", text: "全部运行 (" + runs.length + ")" })];
-      runs.forEach(function (r) { runOpts.push(h("option", { value: r.run_id, text: r.run_id + " · " + r.status + (r.model ? " · " + r.model : "") })); });
+      var runOpts = [h("option", { value: "all", text: "全部运行（" + runs.length + "）" })];
+      runs.forEach(function (r) { runOpts.push(h("option", { value: r.run_id, text: U.runLabel(r) })); });
       if (state.runId !== "all" && !runs.some(function (r) { return r.run_id === state.runId; })) {
         runOpts.push(h("option", { value: state.runId, text: state.runId }));
       }
       runSel.replaceChildren.apply(runSel, runOpts);
       runSel.value = state.runId;
-      options(sevSel, [["all", "全部严重度"]].concat(SEVS.map(function (s) { return [s, s]; })));
+      options(sevSel, [["all", "全部严重程度"]].concat(SEVS.map(function (s) { return [s, U.SEV_LABEL[s]]; })));
       sevSel.value = state.severity;
-      options(sortSel, [["severity", "按严重度"], ["time", "按时间（新→旧）"], ["title", "按标题"]]);
+      options(sortSel, [["severity", "按严重程度（默认）"], ["time", "按时间（新→旧）"], ["title", "按标题"]]);
       sortSel.value = state.sort;
 
       var targets = runs;
@@ -580,46 +720,33 @@
         if (res.status === "fulfilled" && res.value) reviewStore[targets[idx].run_id] = res.value.reviews || {};
       });
       var next = [];
-      var cwes = {}, files = {}, authors = {}, gateStates = {};
+      var cwes = {};
       reports.forEach(function (res, idx) {
         if (res.status !== "fulfilled" || !res.value) return;
         var run = targets[idx];
         var rep = res.value;
         var findings = rep.findings || {};
+        var runLabel = run.created_at ? U.runLabel(run) : "未知时间运行";
         Object.keys(findings).forEach(function (bucket) {
           var arr = findings[bucket];
           if (!Array.isArray(arr)) return;
           arr.forEach(function (it) {
             var full = Object.assign({}, it, {
               _bucket: bucket, _run: run.run_id, _runStatus: run.status,
+              _runLabel: runLabel,
               _model: run.model || "", _created: run.created_at,
               _sourceDigest: rep.source_digest || "",
             });
             next.push(full);
             if (it.cwe) cwes[it.cwe] = true;
-            var f0 = String(firstCitation(full)).split(":")[0];
-            if (f0 && f0 !== "—") files[f0] = true;
-            if (it.author_agent_id) authors[it.author_agent_id] = true;
-            gateStates[gateStateOf(full)] = true;
           });
         });
       });
       items = next;
       if (state.cwe !== "all" && !cwes[state.cwe]) state.cwe = "all";
-      if (state.file !== "all" && !files[state.file]) state.file = "all";
-      if (state.author !== "all" && !authors[state.author]) state.author = "all";
-      options(cweSel, [["all", "全部 CWE"]].concat(Object.keys(cwes).sort().map(function (c) { return [c, c]; })));
+      options(cweSel, [["all", "全部分类"]].concat(Object.keys(cwes).sort().map(function (c) { return [c, cweText(c)]; })));
       cweSel.value = state.cwe;
-      options(fileSel, [["all", "全部文件"]].concat(Object.keys(files).sort().map(function (f) { return [f, f]; })));
-      fileSel.value = state.file;
-      options(authorSel, [["all", "全部作者代理"]].concat(Object.keys(authors).sort().map(function (a) { return [a, a]; })));
-      authorSel.value = state.author;
-      options(gateSel, [
-        ["all", "全部门禁结果"], ["dual_supported", "双门 supported"], ["candidate_only", "仅初核 supported"],
-        ["unresolved", "存在 unresolved"], ["rejected", "存在 rejected"], ["none", "无门禁记录"], ["other", "其他"],
-      ]);
-      gateSel.value = state.gate;
-      options(reviewSel, [["all", "全部人工判定"], ["unreviewed", "未人工判定"]].concat(REVIEW_VERDICTS.map(function (v) { return [v[0], "人工：" + v[1]]; })));
+      options(reviewSel, [["all", "全部人工复核"], ["unreviewed", "未人工复核"]].concat(REVIEW_VERDICTS.map(function (v) { return [v[0], "人工：" + v[1]]; })));
       reviewSel.value = state.review;
       render();
       if (opts.openFactId) {
@@ -628,7 +755,6 @@
       }
     }
     currentRerender = render;
-    // expose reload for drawer changes? render enough; no refetch needed.
     reload = load;
 
     var onRefresh = function () { load().catch(function (e) { A.toast("刷新失败：" + ((e && e.message) || e)); }); };
@@ -646,7 +772,7 @@
       var pageHead = h("div", { class: "page-head" },
         h("div", { class: "titles" },
           h("h2", { text: "候选发现" }),
-          h("div", { class: "sub", text: "跨运行候选总览：Agent 判定桶来自 report.findings（未经人工复核）；人工判定独立保存并可筛选、导出。" })
+          h("div", { class: "sub", text: "跨运行候选总览：严重程度优先排序；Agent 结论与人工复核分开呈现，人工判定独立保存。未核验 = 尚未运行时复现或人工复核，不等于不存在。" })
         )
       );
       var host = h("div");
@@ -655,5 +781,5 @@
     },
   });
 
-  window.AgentloopFindings = { mount: mount, openDrawer: openDrawer, reviewStore: reviewStore };
+  window.AgentloopFindings = { mount: mount, openDrawer: openDrawer, reviewStore: reviewStore, cweText: cweText };
 })();

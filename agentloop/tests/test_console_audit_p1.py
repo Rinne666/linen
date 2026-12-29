@@ -73,6 +73,28 @@ class AggregationTests(unittest.TestCase):
             self.assertEqual(proj["stats_latest_run_id"], "r2")
             self.assertEqual(proj["run_count"], 2)
 
+    def test_project_stats_aggregate_severity_and_review_counts(self):
+        with tempfile.TemporaryDirectory() as d:
+            reg = ProjectRegistry(d, d, "goal")
+            p = reg.create_project({"title": "p", "target_dir": d})
+            reg.assign_new_run("r1", {"target_dir": d, "goal": "g", "backend": "openai", "model": ""}, explicit_pid=p["id"])
+            reg.assign_new_run("r2", {"target_dir": d, "goal": "g", "backend": "openai", "model": ""}, explicit_pid=p["id"])
+            runs = [{"run_id": "r2", "status": "completed", "created_at": 20}, {"run_id": "r1", "status": "completed", "created_at": 10}]
+            by = {
+                "r1": {"confirmed": 1, "rejected": 0, "unverified": 0, "needs_validation": 0, "candidates": 1,
+                       "tokens": 10, "severity_counts": {"critical": 1, "high": 0, "medium": 0, "low": 0, "info": 0},
+                       "runtime_validated": 1, "reviewed": 1, "human_confirmed": 1, "human_false_positive": 0},
+                "r2": {"confirmed": 1, "rejected": 0, "unverified": 0, "needs_validation": 0, "candidates": 1,
+                       "tokens": 20, "severity_counts": {"critical": 0, "high": 2, "medium": 0, "low": 0, "info": 0},
+                       "runtime_validated": 0, "reviewed": 0, "human_confirmed": 0, "human_false_positive": 0},
+            }
+            proj = next(x for x in reg.list_projects(runs, lambda rid: by[rid]) if x["id"] == p["id"])
+            self.assertEqual(proj["stats"]["severity_counts"]["critical"], 1)
+            self.assertEqual(proj["stats"]["severity_counts"]["high"], 2)
+            self.assertEqual(proj["stats"]["runtime_validated"], 1)
+            self.assertEqual(proj["stats"]["reviewed"], 1)
+            self.assertEqual(proj["stats"]["human_confirmed"], 1)
+
 
 class CompareModuleTests(unittest.TestCase):
     def test_compare_matches_cwe_line_title_and_flags_bucket_changes(self):
@@ -90,6 +112,21 @@ class CompareModuleTests(unittest.TestCase):
         self.assertTrue(any(g["match_reason"].startswith("CWE + 引用行重叠") for g in both))
         self.assertTrue(any(g.get("bucket_change") for g in both))
         self.assertGreaterEqual(res["summary"]["bucket_changes"], 2)
+        self.assertFalse(res["summary"]["identical"])
+
+    def test_compare_identical_reports_and_severity_change(self):
+        rep = {"run_id": "A", "findings": {"confirmed": [_cand("f_1", "SQL injection in query builder", "CWE-89", "app.py", 13, 14, "c", "high")]}}
+        same = compare_reports(rep, rep, "A", "B")
+        self.assertTrue(same["summary"]["identical"])
+        self.assertEqual(same["summary"]["added"], 0)
+        self.assertEqual(same["summary"]["removed"], 0)
+        self.assertEqual(same["summary"]["severity_changes"], 0)
+        bumped = {"run_id": "B", "findings": {"confirmed": [_cand("f_2", "SQL injection in query builder", "CWE-89", "app.py", 13, 14, "c", "critical")]}}
+        changed = compare_reports(rep, bumped, "A", "B")
+        self.assertFalse(changed["summary"]["identical"])
+        self.assertEqual(changed["summary"]["severity_changes"], 1)
+        both = [g for g in changed["groups"] if g["status"] == "both"][0]
+        self.assertEqual(both["severity_change"], "high → critical")
 
 
 class ConsoleP1ApiTests(unittest.TestCase):
@@ -233,6 +270,16 @@ class ConsoleP1ApiTests(unittest.TestCase):
         self.assertEqual(group["stats"]["confirmed"] + group["stats"]["unverified"], 2)
         self.assertGreaterEqual(group["stats"]["tokens"], 1234 + 4321 - 5000)  # total across grouped historical runs
         self.assertEqual(group["stats"]["tokens"], 1234 + 4321)
+        self.assertEqual(group["stats"]["severity_counts"]["high"], 2)
+        self.assertEqual(group["stats"]["runtime_validated"], 0)
+        # run list carries severity / review aggregates used by overview and compare cards
+        code, runs_res = _call(self.base, "GET", "/api/runs")
+        self.assertEqual(code, 200)
+        run_row = next(r for r in runs_res["runs"] if r["run_id"] == self.run_a)
+        self.assertEqual(run_row["severity_counts"]["high"], 1)
+        self.assertEqual(run_row["reviewed"], 0)
+        self.assertIn("runtime_validated", run_row)
+        self.assertIn("target_dir", run_row)
 
     def test_rerun_endpoint_clones_config_and_rejects_missing(self):
         code, res = _call(self.base, "POST", f"/api/runs/{self.run_a}/rerun", {})

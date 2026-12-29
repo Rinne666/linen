@@ -3,6 +3,7 @@
   "use strict";
   var A = window.AgentloopApp;
   var h = A.h, api = A.api, ctx = A.ctx;
+  var U = window.AgentloopUI;
   var activeModal = null;
 
   function enc(s) { return encodeURIComponent(String(s)); }
@@ -142,11 +143,14 @@
         projects: [],
         radial: null,
         timer: null,
+        autoNew: params.action === "new",
+        graphView: "timeline",
       };
 
       var pageHead = h("div", { class: "page-head" },
         h("div", { class: "titles" },
-          h("h2", { text: "项目工作台" })
+          h("h2", { text: "项目工作台" }),
+          h("div", { class: "sub", text: "一个项目对应一个审计目标；项目卡片汇总其全部运行的风险分布。" })
         ),
         h("div", { class: "page-actions" },
           h("button", { type: "button", class: "btn primary", text: "＋ 新建项目", onclick: function () { openProjectModal(null); } })
@@ -175,7 +179,7 @@
       function renderTabs() {
         var defs = [
           { id: "projects", label: "项目管理", href: "#/workbench?tab=projects" + (state.projectId ? "&project=" + enc(state.projectId) : "") },
-          { id: "graph", label: "径向过程图谱", href: "#/workbench?tab=graph" + (state.projectId ? "&project=" + enc(state.projectId) + (state.runId ? "&run=" + enc(state.runId) : "") : "") },
+          { id: "graph", label: "过程时间线 / 图谱", href: "#/workbench?tab=graph" + (state.projectId ? "&project=" + enc(state.projectId) + (state.runId ? "&run=" + enc(state.runId) : "") : "") },
         ];
         tabsHost.replaceChildren(h("div", { class: "tabs" }, defs.map(function (d) {
           return h("a", { class: "tab " + (d.id === state.tab ? "active" : ""), href: d.href, text: d.label });
@@ -321,19 +325,6 @@
                 } catch (err) { errEl.textContent = (err && err.message) || "操作失败"; }
               },
             }),
-            h("button", {
-              type: "button", class: "btn small danger", text: "删除项目",
-              onclick: async function () {
-                if (!window.confirm("确定删除项目「" + (p.title || p.id) + "」？其历史运行会保留在未分组运行中。")) return;
-                try {
-                  await api("/api/projects/" + enc(p.id), { method: "DELETE" });
-                  closeActiveModal();
-                  A.toast("项目已删除");
-                  state.projectId = ""; state.runId = "";
-                  ctx.navigate("#/workbench?tab=projects");
-                } catch (err) { errEl.textContent = (err && err.message) || "删除失败"; }
-              },
-            }),
             h("span", { class: "spacer" })
           );
         }
@@ -371,9 +362,9 @@
         try { allRuns = (await api("/api/runs")).runs || []; } catch (e) { allRuns = []; }
         var tokList = allRuns.map(function (r) { return Number(r.tokens || 0); }).filter(function (n) { return n > 0; });
         var durList = allRuns.map(function (r) { return Number(r.wall_time_seconds || 0); }).filter(function (n) { return n > 0; });
-        var refText = "默认令牌上限 2.0M、时长上限 1500s；";
+        var refText = "默认令牌用量上限 2.0M、时长上限 1500s；";
         if (tokList.length || durList.length) {
-          refText += "历史 " + allRuns.length + " 次运行参考：tokens " + (tokList.length ? fmtTokens(Math.min.apply(null, tokList)) + "–" + fmtTokens(Math.max.apply(null, tokList)) : "—") +
+          refText += "历史 " + allRuns.length + " 次运行参考：令牌用量 " + (tokList.length ? fmtTokens(Math.min.apply(null, tokList)) + "–" + fmtTokens(Math.max.apply(null, tokList)) : "—") +
             "，耗时 " + (durList.length ? fmtDur(Math.min.apply(null, durList)) + "–" + fmtDur(Math.max.apply(null, durList)) : "—") + "。";
         }
         var pset = p.settings || {};
@@ -385,7 +376,7 @@
         var modelInput = h("input", { type: "text", placeholder: (cfg.default_openai_model || "kimi/k3.2-flash"), value: p.model || "" });
         var baseInput = h("input", { type: "text", placeholder: (cfg.openai_base_url || "http://127.0.0.1:3425/v1"), value: p.base_url || "" });
         var keyInput = h("input", { type: "password", autocomplete: "off", placeholder: "留空则使用环境变量 / 默认本机网关" });
-        var depthSel = makeSelect([["1", "1 层"], ["2", "2 层（默认）"], ["3", "3 层"]], String(pset.max_depth || 3));
+        var depthSel = makeSelect([["1", "1 层"], ["2", "2 层"], ["3", "3 层（默认）"]], String(pset.max_depth || 3));
         var parallelSel = makeSelect([["2", "2 并发"], ["4", "4 并发（默认）"], ["6", "6 并发"]], String(pset.max_parallel_batch || 4));
         var dual = checkbox("wbRunDual", "双门独立复核（candidate_review + record_review）", pset.require_record_review !== false);
         var tokLimit = h("input", { type: "number", min: "0", step: "100000", value: String(pset.max_tokens_total || 2000000) });
@@ -463,7 +454,7 @@
             rowKey,
             h("div", { class: "sub cost-ref", text: refText }),
             h("div", { class: "form-grid" },
-              field("Token 上限（0=不限）", tokLimit), field("时长上限（秒）", timeoutInput),
+              field("令牌用量上限（0=不限）", tokLimit), field("时长上限（秒）", timeoutInput),
               field("最大代理数", agentsInput), field("运行时验证上限", rtInput)
             ),
             errEl,
@@ -488,7 +479,7 @@
               try { rv = (await api("/api/runs/" + enc(rid) + "/reviews")).reviews || {}; } catch (e2) { rv = {}; }
               out.push("## 运行 `" + rid + "` · " + (rep.status || runs[i].status || ""));
               out.push("- 目标：" + (rep.goal || "—"));
-              out.push("- Tokens：" + ((rep.metrics && rep.metrics.tokens && rep.metrics.tokens.total) || 0) + "，耗时：" + ((rep.metrics && rep.metrics.wall_time_seconds) || "—") + "s");
+              out.push("- 令牌用量：" + ((rep.metrics && rep.metrics.tokens && rep.metrics.tokens.total) || 0) + "，耗时：" + ((rep.metrics && rep.metrics.wall_time_seconds) || "—") + "s");
               var findings = rep.findings || {};
               var labels = { confirmed: "Agent 已确认", needs_validation: "待运行时验证", unverified_candidates: "未核验", rejected: "Agent 已驳回", needs_tiebreak: "待仲裁" };
               Object.keys(labels).forEach(function (b) {
@@ -522,40 +513,108 @@
       }
 
       // ------------------- projects tab -------------------
+      function sevMini(sc, total) {
+        var bar = h("div", { class: "sev-mini", title: "严重度分布" });
+        ["critical", "high", "medium", "low"].forEach(function (k) {
+          var n = Number((sc || {})[k] || 0);
+          if (!n || !total) return;
+          bar.appendChild(h("span", { class: "sev-seg s-" + k, style: "width:" + (n * 100 / total).toFixed(1) + "%" }));
+        });
+        if (!bar.childNodes.length) bar.appendChild(h("span", { class: "sev-seg s-empty", style: "width:100%" }));
+        return bar;
+      }
+
+      function renderCollectionBox(vp) {
+        if (!vp) return null;
+        var runs = projectRuns(vp);
+        var st = vp.stats || {};
+        var rows = runs.slice(0, 8).map(function (r) {
+          return h("tr", { class: "clickable", onclick: function () { A.navigate("#/runs/" + enc(r.run_id)); } },
+            h("td", { class: "nowrap muted", text: fmtTime(r.created_at) }),
+            h("td", {}, pill(statusText(r.status), statusCls(r.status))),
+            h("td", { class: "mono muted", text: r.model || "—" }),
+            h("td", { class: "cell-actions" }, h("a", { class: "btn small", href: "#/runs/" + enc(r.run_id), text: "查看", onclick: function (ev) { ev.stopPropagation(); } }))
+          );
+        });
+        return h("div", { class: "panel collection-box" },
+          h("div", { class: "panel-h" },
+            h("span", { text: "未分组运行（收集箱，不是项目）" }),
+            h("span", { class: "sub", text: runs.length + " 次历史运行 · 统计：候选 " + Number(st.candidates || 0) + " · 已确认 " + Number(st.confirmed || 0) }),
+            h("span", { class: "spacer" }),
+            h("span", { class: "sub", text: "可到运行详情把运行移动到项目" })
+          ),
+          runs.length ? h("div", { class: "tbl-wrap" },
+            h("table", { class: "tbl" },
+              h("thead", {}, h("tr", {}, h("th", { text: "时间" }), h("th", { text: "状态" }), h("th", { text: "模型" }), h("th", { class: "cell-actions", text: "操作" }))),
+              h("tbody", {}, rows)
+            )
+          ) : h("div", { class: "empty", text: "收集箱为空。" })
+        );
+      }
+
+      function onboardingPanel() {
+        var steps = [
+          { n: "01", title: "新建项目", desc: "填写项目名称，选择本地源码目录或 GitHub 仓库。", active: true, btn: h("button", { type: "button", class: "btn primary small", text: "新建项目", onclick: function () { openProjectModal(null); } }) },
+          { n: "02", title: "设置审计目标", desc: "在项目表单中填写审计目标（goal），并确认模型与最大深度。", active: false },
+          { n: "03", title: "发起审计", desc: "保存项目后点击「发起审计」，运行会实时显示在过程时间线。", active: false },
+        ];
+        return h("div", { class: "panel onboarding-panel" },
+          h("div", { class: "panel-b" },
+            h("div", { class: "onboarding-h" },
+              h("div", {},
+                h("h3", { text: "三步发起第一次审计" }),
+                h("div", { class: "sub", text: "当前还没有真实项目；历史运行暂存在收集箱，创建项目后可按目标归档。" })
+              ),
+              h("button", { type: "button", class: "btn primary", text: "＋ 新建项目", onclick: function () { openProjectModal(null); } })
+            ),
+            h("div", { class: "onboarding-steps" }, steps.map(function (s) {
+              return h("div", { class: "onboarding-step " + (s.active ? "active" : "") },
+                h("div", { class: "ob-num", text: s.n }),
+                h("div", { class: "ob-body" },
+                  h("div", { class: "ob-title", text: s.title }),
+                  h("div", { class: "ob-desc", text: s.desc }),
+                  s.btn || null
+                )
+              );
+            }))
+          )
+        );
+      }
+
       function renderProjects() {
         var projects = state.projects || [];
-        if (!projects.length) {
-          host.replaceChildren(h("div", { class: "panel" }, h("div", { class: "empty" },
-            h("div", { style: "margin-bottom:10px", class: "sub", text: "暂无项目" }),
-            h("button", { type: "button", class: "btn primary", text: "＋ 新建项目", onclick: function () { openProjectModal(null); } })
-          )));
+        var real = projects.filter(function (p) { return !p.virtual; });
+        var vp = projects.filter(function (p) { return p.virtual; })[0] || null;
+        if (!real.length) {
+          var children = [onboardingPanel()];
+          if (vp) children.push(renderCollectionBox(vp));
+          host.replaceChildren.apply(host, children);
           return;
         }
-        var grid = h("div", { class: "project-grid" }, projects.map(function (p) {
+        var cards = real.map(function (p) {
           var s = p.stats || {};
+          var sc = s.severity_counts || {};
           var runs = projectRuns(p);
-          var isVirtual = !!p.virtual;
           var last = p.last_run_status || (runs[0] && runs[0].status) || "";
+          var high = Number(sc.critical || 0) + Number(sc.high || 0);
           var actions = [];
-          if (runs.length) actions.push(h("a", { class: "btn small", href: graphHref(p.id, p.last_run_id || runs[0].run_id), text: "过程图谱" }));
-          if (runs.length) actions.push(h("button", { type: "button", class: "btn small", text: "导出汇总", onclick: function () { exportProjectMarkdown(p).catch(showErr); } }));
-          if (!isVirtual && p.status !== "archived") actions.push(h("button", { type: "button", class: "btn small primary", text: "发起审计", onclick: function () { openRunModal(p.id); } }));
-          if (!isVirtual) {
-            actions.push(h("button", { type: "button", class: "btn small", text: "编辑", onclick: function () { openProjectModal(p.id); } }));
-            actions.push(h("button", {
-              type: "button", class: "btn small", text: p.status === "archived" ? "恢复" : "归档",
-              onclick: async function () {
+          if (runs.length) actions.push(h("a", { class: "btn small", href: graphHref(p.id, p.last_run_id || runs[0].run_id), text: "过程" }));
+          if (p.status !== "archived") actions.push(h("button", { type: "button", class: "btn small primary", text: "发起审计", onclick: function () { openRunModal(p.id); } }));
+          actions.push(h("button", { type: "button", class: "btn small", text: "编辑", onclick: function () { openProjectModal(p.id); } }));
+          actions.push(U.moreMenu([
+            { label: "导出汇总 Markdown", onClick: function () { exportProjectMarkdown(p).catch(showErr); } },
+            {
+              label: p.status === "archived" ? "恢复项目" : "归档项目", onClick: async function () {
                 try {
                   await api("/api/projects/" + enc(p.id), { method: "PATCH", body: { status: p.status === "archived" ? "active" : "archived" } });
                   A.toast("已更新项目状态");
                   renderAll().catch(showErr);
                 } catch (err) { showErr(err); }
               },
-            }));
-            actions.push(h("button", {
-              type: "button", class: "btn small danger", text: "删除",
-              onclick: async function () {
-                if (!window.confirm("确定删除项目「" + (p.title || p.id) + "」？历史运行会保留在未分组运行中。")) return;
+            },
+            {
+              label: "删除项目", danger: true, onClick: async function () {
+                if (!window.confirm("确定删除项目「" + (p.title || p.id) + "」？历史运行会保留在未分组收集箱中。")) return;
                 try {
                   await api("/api/projects/" + enc(p.id), { method: "DELETE" });
                   A.toast("项目已删除");
@@ -563,41 +622,101 @@
                   ctx.navigate("#/workbench?tab=projects");
                 } catch (err) { showErr(err); }
               },
-            }));
-          }
+            },
+          ]));
           return h("div", { class: "panel project-card" },
             h("div", { class: "panel-b" },
               h("div", { class: "project-card-h" },
                 h("div", { style: "min-width:0" },
-                  h("div", { class: "project-title", text: isVirtual ? "未分组运行（收集箱，不是项目）" : (p.title || p.id) }),
-                  h("div", { class: "project-sub mono", text: p.id + " · " + sourceLabel(p) })
+                  h("div", { class: "project-title", text: p.title || p.id }),
+                  h("div", { class: "project-sub", text: U.basename(p.target_dir) || sourceLabel(p) })
                 ),
                 h("div", { class: "chips-row", style: "display:flex;gap:5px;flex-wrap:wrap" },
-                  pill(isVirtual ? "未分组" : statusText(p.status), isVirtual ? "" : statusCls(p.status)),
+                  pill(statusText(p.status), statusCls(p.status)),
                   last ? pill(statusText(last), statusCls(last)) : null
                 )
               ),
               h("div", { class: "project-goal", text: p.goal || "(未设置审计目标)" }),
-              h("div", { class: "project-stats" },
-                h("span", { class: "pill mono", text: runs.length + " runs" }),
-                h("span", { class: "pill ok", text: "Agent 已确认 " + Number(s.confirmed || 0) }),
-                h("span", { class: "pill " + (s.unverified ? "bad" : ""), text: "未核验 " + Number(s.unverified || 0) }),
-                h("span", { class: "pill " + ((s.needs_validation || 0) ? "warn" : ""), text: "待运行时验证 " + Number(s.needs_validation || 0) }),
-                h("span", { class: "pill mono", text: fmtTokens(s.tokens || 0) + " tok" }),
-                p.updated_at ? h("span", { class: "sub", text: fmtTime(p.updated_at) }) : null
+              h("div", { class: "project-risk" },
+                sevMini(sc, Number(s.candidates || 0)),
+                h("div", { class: "project-risk-text" },
+                  h("span", { class: "risk-high", text: "高危/严重 " + high }),
+                  h("span", { text: "候选 " + Number(s.candidates || 0) }),
+                  h("span", { text: "已确认 " + Number(s.confirmed || 0) }),
+                  h("span", { text: "未核验 " + Number(s.unverified || 0) }),
+                  h("span", { text: "运行 " + runs.length }),
+                  h("span", { class: "mono", text: "令牌 " + fmtTokens(s.tokens || 0) })
+                )
               ),
               h("div", { class: "project-actions" }, actions)
             )
           );
-        }));
-        host.replaceChildren(grid);
+        });
+        var children = [h("div", { class: "project-grid" }, cards)];
+        if (vp) children.push(renderCollectionBox(vp));
+        host.replaceChildren.apply(host, children);
       }
 
-      // ------------------- graph tab -------------------
-      function renderGraph() {
+      // ------------------- process tab: vertical timeline (default) + optional radial graph -------------------
+      var STAGE_ROLES = {
+        recon: "侦察", coverage: "侦察 / 主控", hunt: "猎查 / 追踪", critic: "复盘",
+        candidate_review: "初核", record_review: "终核 / 复现", report: "主控",
+      };
+      function timelineView(proc) {
+        var cc = (proc && proc.auditProcess) || {};
+        var stages = cc.stages || [];
+        var subs = (proc && proc.project && proc.project.subagents) || [];
+        var completed = stages.filter(function (s) { return s.state === "recorded" || s.state === "skipped"; }).length;
+        var box = h("div", { class: "timeline-wrap" });
+        if (!stages.length) {
+          box.appendChild(h("div", { class: "state-box" },
+            h("div", { class: "state-title", text: "尚未记录阶段状态" }),
+            h("div", { class: "state-desc", text: "运行开始后会按八阶段逐步记录；可切到径向图谱查看实时投影。" })
+          ));
+          return box;
+        }
+        box.appendChild(h("div", { class: "timeline-summary" },
+          h("span", { class: "sub", text: "已完成 " + completed + " / " + stages.length + " 阶段" }),
+          h("span", { class: "sub", text: "代理 " + subs.length + " 个" }),
+          h("span", { class: "spacer" }),
+          h("a", { class: "btn small", href: "#/runs/" + enc(state.runId) + "?tab=process", text: "完整过程与会话" })
+        ));
+        var list = h("div", { class: "v-timeline" });
+        stages.forEach(function (stg, idx) {
+          var cls = stg.state === "recorded" ? "done" : (stg.state === "running" ? "active" : (stg.state === "skipped" ? "skipped" : "pending"));
+          var role = STAGE_ROLES[stg.id];
+          var agents = subs.filter(function (a) { return a.stage_id === stg.id; });
+          var fc = (stg.counts && stg.counts.facts != null) ? stg.counts.facts : (stg.fact_ids || []).length;
+          var tc = (stg.counts && stg.counts.tasks != null) ? stg.counts.tasks : (stg.intent_ids || []).length;
+          list.appendChild(h("div", { class: "vt-item " + cls },
+            h("div", { class: "vt-marker", text: "0" + (idx + 1) }),
+            h("div", { class: "vt-card" },
+              h("div", { class: "vt-head" },
+                h("span", { class: "vt-title", text: stg.title || stg.id }),
+                pill(statusText(stg.state || "not_recorded"), cls === "done" ? "ok" : (cls === "active" ? "info" : ""))
+              ),
+              h("div", { class: "vt-meta" },
+                h("span", { text: "事实 " + fc }),
+                h("span", { text: "任务 " + tc }),
+                role ? h("span", { text: "负责角色：" + role }) : null,
+                agents.length ? h("span", { text: "参与代理 " + agents.length }) : null
+              )
+            )
+          ));
+        });
+        box.appendChild(list);
+        return box;
+      }
+
+      async function renderGraph() {
+        destroyRuntime();
         var proj = findProject(state.projectId);
         if (!proj) {
-          host.replaceChildren(h("div", { class: "panel" }, h("div", { class: "empty", text: "请先创建或选择一个项目。" })));
+          host.replaceChildren(h("div", { class: "panel state-panel" }, h("div", { class: "state-box" },
+            h("div", { class: "state-title", text: "还没有可查看的项目" }),
+            h("div", { class: "state-desc", text: "创建项目并完成一次审计后，这里会显示纵向阶段时间线与可选径向图谱。" }),
+            h("div", { class: "state-actions" }, h("button", { type: "button", class: "btn primary", text: "＋ 新建项目", onclick: function () { openProjectModal(null); } }))
+          )));
           return;
         }
         var runs = projectRuns(proj);
@@ -611,7 +730,7 @@
           ctx.navigate("#/workbench?tab=graph&project=" + enc(projSel.value));
         });
         var runSel = makeSelect(runs.map(function (r) {
-          return [r.run_id, r.run_id + " · " + statusText(r.status) + (r.model ? " · " + r.model : "")];
+          return [r.run_id, U.fmtShortTime(r.created_at) + " · " + statusText(r.status)];
         }), state.runId);
         runSel.setAttribute("aria-label", "选择运行");
         if (!runs.length) runSel.appendChild(h("option", { value: "", text: "（无运行）" }));
@@ -632,12 +751,19 @@
           } catch (err) { showErr(err); stopBtn.disabled = false; }
         });
         function paintStatus(st) {
-          var label = statusText(st || "—");
-          statusHost.replaceChildren(pill(label, statusCls(st)));
+          statusHost.replaceChildren(pill(statusText(st || "—"), statusCls(st)));
           stopBtn.hidden = !(st === "running" || st === "in_progress");
         }
         if (curRun) paintStatus(curRun.status);
 
+        var btnTimeline = h("button", {
+          type: "button", class: "chip " + (state.graphView === "timeline" ? "active" : ""), text: "阶段时间线",
+          onclick: function () { state.graphView = "timeline"; renderGraph(); },
+        });
+        var btnRadial = h("button", {
+          type: "button", class: "chip " + (state.graphView === "radial" ? "active" : ""), text: "径向图谱（可选）",
+          onclick: function () { state.graphView = "radial"; renderGraph(); },
+        });
         var toolbar = h("div", { class: "panel" }, h("div", { class: "panel-b" },
           h("div", { class: "filters" },
             h("span", { class: "sub", text: "项目" }), projSel,
@@ -648,27 +774,47 @@
             !proj.virtual ? h("button", { type: "button", class: "btn small", text: "编辑项目", onclick: function () { openProjectModal(proj.id); } }) : null,
             stopBtn,
             state.runId ? h("a", { class: "btn small", href: "#/runs/" + enc(state.runId), text: "运行详情" }) : null,
-            state.runId ? h("a", { class: "btn small", href: "#/runs/" + enc(state.runId) + "?tab=session", text: "会话记录" }) : null,
             state.runId ? h("a", { class: "btn small", href: "#/runs/" + enc(state.runId) + "?tab=findings", text: "候选发现" }) : null
           ),
-          h("div", { class: "sub", style: "margin-top:8px;word-break:break-word", text: "目标：" + (proj.goal || "—") })
+          h("div", { class: "filters", style: "margin-top:8px" },
+            h("div", { class: "chips" }, btnTimeline, btnRadial),
+            h("span", { class: "sub", text: state.graphView === "radial" ? "缩放：滚轮 / ± 按钮 · 图例在左上 · 点击节点查看详情" : "默认纵向阶段时间线；径向图谱仅作为可选视图" }),
+            h("span", { class: "spacer" }),
+            h("span", { class: "sub", text: "目标：" + (proj.goal || "—") })
+          )
         ));
         host.replaceChildren(toolbar);
 
         if (!state.runId || !curRun) {
-          host.appendChild(h("div", { class: "panel" }, h("div", { class: "empty" },
-            h("div", { style: "margin-bottom:10px", text: "该项目还没有运行记录。" }),
-            !proj.virtual && proj.status !== "archived" ? h("button", { type: "button", class: "btn primary", text: "发起第一次审计", onclick: function () { openRunModal(proj.id); } }) : null
+          host.appendChild(h("div", { class: "panel state-panel" }, h("div", { class: "state-box" },
+            h("div", { class: "state-title", text: "该项目还没有运行记录" }),
+            h("div", { class: "state-desc", text: "发起第一次审计后，这里会按八个阶段逐步展示进展。" }),
+            h("div", { class: "state-actions" },
+              !proj.virtual && proj.status !== "archived" ? h("button", { type: "button", class: "btn primary", text: "发起第一次审计", onclick: function () { openRunModal(proj.id); } }) : null
+            )
           )));
+          return;
+        }
+        if (state.graphView === "timeline") {
+          var timelineHost = h("div", { class: "panel" },
+            h("div", { class: "panel-h" }, h("span", { text: "阶段时间线" }), h("span", { class: "sub", text: "按八阶段展示事实、任务与负责角色" })),
+            h("div", { class: "panel-b" }, h("div", { class: "empty", text: "加载阶段过程…" }))
+          );
+          host.appendChild(timelineHost);
+          try {
+            var proc = await api("/api/runs/" + enc(state.runId) + "/process");
+            paintStatus((proc.auditProcess || {}).run_status);
+            timelineHost.querySelector(".panel-b").replaceChildren(timelineView(proc));
+          } catch (err) {
+            timelineHost.querySelector(".panel-b").replaceChildren(h("div", { class: "form-err", text: "读取阶段过程失败：" + ((err && err.message) || err) }));
+          }
           return;
         }
         var mountHost = h("div");
         host.appendChild(h("div", { class: "panel" },
           h("div", { class: "panel-h" },
-            h("span", { text: "径向过程图谱" }),
-            h("span", { class: "sub", text: "按事件账本渐进展开八阶段；点击事实/候选/代理节点查看证据抽屉；支持实时与回放" }),
-            h("span", { class: "spacer" }),
-            h("button", { type: "button", class: "btn small", text: "刷新图谱", onclick: function () { ctx.navigate("#/workbench?tab=graph&project=" + enc(state.projectId) + "&run=" + enc(state.runId)); } })
+            h("span", { text: "径向过程图谱（可选视图）" }),
+            h("span", { class: "sub", text: "按事件账本渐进展开八阶段；点击节点查看证据抽屉；支持缩放与回放" })
           ),
           h("div", { class: "panel-b" }, mountHost)
         ));
@@ -690,7 +836,7 @@
         await loadProjects();
         state.lastSig = JSON.stringify(state.projects);
         if (state.tab === "graph") {
-          renderGraph();
+          await renderGraph();
         } else {
           renderProjects();
           state.timer = setInterval(async function () {
@@ -704,7 +850,13 @@
             } catch (e) { /* keep last render */ }
           }, 4500);
         }
-        ctx.setMeta("项目 " + state.projects.filter(function (p) { return !p.virtual; }).length + " · " + (state.projectId ? "当前 " + state.projectId : "未选择"));
+        var realCount = state.projects.filter(function (p) { return !p.virtual; }).length;
+        var cur = findProject(state.projectId);
+        ctx.setMeta("项目 " + realCount + (cur ? " · 当前 " + (cur.virtual ? "收集箱" : (cur.title || cur.id)) : " · 未选择项目"));
+        if (state.autoNew) {
+          state.autoNew = false;
+          openProjectModal(null);
+        }
       }
 
       var onRefresh = function () { renderAll().catch(showErr); };

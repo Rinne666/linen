@@ -3,6 +3,7 @@
   "use strict";
   var A = window.AgentloopApp;
   var h = A.h, api = A.api, ctx = A.ctx;
+  var U = window.AgentloopUI;
 
   var TABS = [
     { id: "providers", label: "模型与服务", sub: "默认后端、网关预设与环境状态；api_key 只驻留内存，不落盘（只读）。" },
@@ -38,32 +39,43 @@
     var isLocalGateway = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(effectiveBase);
     var cards = backends.map(function (b) {
       var keyNote = b.env_key_present ? pill("环境变量 Key 已配置", "ok")
-        : (b.id === "openai" && isLocalGateway ? pill("环境变量 Key 未设置 · 本机回环默认使用内置 magpie 凭证", "info") : pill("未检测到环境变量 Key", "info"));
+        : (b.id === "openai" && isLocalGateway ? h("span", { class: "sub", text: "未设置环境变量 Key · 本机回环使用内置网关凭证" }) : pill("未检测到环境变量 Key", "info"));
       return h("div", { class: "stat-card" },
-        h("div", { class: "stat-label", text: b.id }),
+        h("div", { class: "stat-label", text: b.id === "openai" ? "OpenAI 兼容接口" : (b.id === "anthropic" ? "Anthropic 接口" : b.id) }),
         h("div", { class: "stat-value provider-label", text: b.label || b.id }),
         h("div", { class: "stat-note", text: b.available ? "可用" : "不可用" }),
         h("div", { class: "provider-key-row" }, keyNote)
       );
     });
     var healthRows = [
-      ["生效后端", "openai"],
-      ["生效 Base URL", effectiveBase],
+      ["生效后端", "OpenAI 兼容接口"],
+      ["生效 Base URL", U.maskUrl(effectiveBase)],
       ["生效模型", cfg.default_openai_model || "—"],
       ["网关连通性", health ? (health.reachable ? "可达（HTTP " + health.status + " · " + health.latency_ms + "ms）" : "不可达" + (health.error ? "：" + health.error : "")) : "探测失败"],
-      ["网关端点", health ? health.gateway_url : (effectiveBase === "—" ? "—" : effectiveBase.replace(/\/$/, "") + "/models")],
+      ["网关端点", health ? U.maskUrl(health.gateway_url) : U.maskUrl(String(effectiveBase).replace(/\/$/, "") + "/models")],
     ];
+    var sensitive = h("details", { class: "sensitive-box" },
+      h("summary", { text: "敏感配置（已脱敏，点击展开查看）" }),
+      h("div", { class: "sensitive-body" },
+        h("div", { class: "sub", text: "网关地址与预设端点默认脱敏显示；完整值仅在配置文件中维护。" }),
+        h("div", { class: "kv" },
+          h("span", { class: "mono", text: "OPENAI_BASE_URL：" + U.maskUrl(cfg.openai_base_url) }),
+          h("span", { class: "mono", text: "默认模型：" + (cfg.default_openai_model || "—") }),
+          h("span", { class: "mono", text: "默认目标目录：" + U.maskUrl(cfg.default_target) })
+        )
+      )
+    );
     var presets = (cfg.model_presets || []).map(function (p) {
       return h("tr", {},
         h("td", { text: p.id }), h("td", { text: p.label || "—" }),
         h("td", { class: "mono", text: p.backend || "—" }), h("td", { class: "mono", text: p.model || "—" }),
-        h("td", { class: "mono muted", text: p.base_url || "—" })
+        h("td", { class: "mono muted", text: U.maskUrl(p.base_url || "—") })
       );
     });
     host.replaceChildren(
       section("当前生效端点与网关连通性", h("div", {},
         kvList(healthRows),
-        health ? h("div", { class: "filters health-line" }, health.reachable ? pill("网关可达", "ok") : pill("网关不可达", "bad")) : null
+        h("div", { class: "filters health-line" }, health ? (health.reachable ? pill("网关可达", "ok") : pill("网关不可达", "bad")) : pill("探测失败", "bad"), sensitive)
       )),
       section("后端", h("div", {},
         h("div", { class: "stat-row" }, cards),
@@ -71,68 +83,120 @@
       )),
       section("模型预设", presets.length ? h("div", { class: "tbl-wrap" },
         h("table", { class: "tbl" },
-          h("thead", {}, h("tr", {}, h("th", { text: "ID" }), h("th", { text: "说明" }), h("th", { text: "后端" }), h("th", { text: "模型" }), h("th", { text: "Base URL" }))),
+          h("thead", {}, h("tr", {}, h("th", { text: "ID" }), h("th", { text: "说明" }), h("th", { text: "后端" }), h("th", { text: "模型" }), h("th", { text: "Base URL（已脱敏）" }))),
           h("tbody", {}, presets)
         )
       ) : h("div", { class: "empty", text: "没有模型预设" })),
-      section("默认端点", kvList([
-        ["OPENAI_BASE_URL", cfg.openai_base_url],
-        ["默认模型", cfg.default_openai_model],
-        ["默认目标目录", cfg.default_target],
-      ]))
+      section("默认端点", h("div", {}, h("div", { class: "sub", style: "margin-bottom:6px", text: "默认目标目录与网关地址已脱敏；敏感配置统一折叠在上方。「默认端点」保持只读。" }),
+        kvList([["OPENAI_BASE_URL", U.maskUrl(cfg.openai_base_url)], ["默认模型", cfg.default_openai_model], ["默认目标目录", U.maskUrl(cfg.default_target)]])))
     );
   }
+
+  var ROLE_STAGE_LABEL = {
+    lead: "全流程（编排）", recon: "阶段 2 · 侦察与架构", hunter: "阶段 4 · 分波狩猎", trace: "阶段 4 · 分波狩猎（跨文件追踪）",
+    verifier: "阶段 6 · 候选复核", record_verifier: "阶段 7 · 独立记录复核", critic: "阶段 5 · 覆盖复盘", reproducer: "阶段 7 · 运行时复现验证",
+  };
+  var ROLE_FAILURE = {
+    lead: "整次审计无主控：无法派发子代理、收敛或生成报告。",
+    recon: "入口与攻击面清单缺失，后续猎查盲区增大。",
+    hunter: "候选覆盖不足或误报增多，严重漏洞可能漏报。",
+    trace: "跨文件数据流链路不清，候选证据链不完整。",
+    verifier: "候选无法通过初核，停在未核验或待复核。",
+    record_verifier: "候选无法取得终核结论，不能成为已确认。",
+    critic: "覆盖缺口与误报风险未被评估，可能遗漏补查。",
+    reproducer: "高危候选无法取得运行时复现证据，只能保持静态结论。",
+  };
 
   async function renderAgents(host) {
     var data = await api("/api/agents");
     var roles = data.roles || [];
-    var tbl = h("table", { class: "tbl" },
-      h("thead", {}, h("tr", {}, h("th", { text: "角色" }), h("th", { text: "可派发" }), h("th", { text: "职责（代码定义）" }))),
-      h("tbody", {}, roles.map(function (r) {
-        return h("tr", {},
-          h("td", { class: "mono", text: r.role }),
-          h("td", {}, r.spawnable ? pill("spawnable", "ok") : pill("仅由运行时绑定", "")),
-          h("td", { text: r.description || "" })
-        );
-      }))
-    );
+    var cards = roles.map(function (r) {
+      return h("div", { class: "panel role-card" },
+        h("div", { class: "panel-b" },
+          h("div", { class: "role-head" },
+            h("div", {},
+              h("div", { class: "role-name", text: r.role }),
+              h("div", { class: "role-stage", text: ROLE_STAGE_LABEL[r.role] || "未映射阶段" })
+            ),
+            r.spawnable ? pill("可由主控派发", "ok") : pill("运行时绑定", "violet")
+          ),
+          h("div", { class: "role-desc", text: r.description || "" }),
+          h("div", { class: "role-meta" },
+            h("div", { class: "role-meta-row" }, h("b", { text: "负责阶段：" }), h("span", { text: ROLE_STAGE_LABEL[r.role] || "—" })),
+            h("div", { class: "role-meta-row fail" }, h("b", { text: "失败影响：" }), h("span", { text: ROLE_FAILURE[r.role] || "对应阶段可能停滞或缺少结论。" }))
+          )
+        )
+      );
+    });
     host.replaceChildren(
-      section("Agent 角色", h("div", {},
-        h("p", { class: "sub", text: data.editable === false ? "角色与工具权限在 runtime.py 中由代码定义，控制台只读展示（不学 ARTEX 的 DB 覆盖工具可见性）。" : "" }),
-        h("div", { class: "tbl-wrap" }, tbl)
+      section("Agent 角色与八阶段对应", h("div", {},
+        h("p", { class: "sub", text: data.editable === false ? "角色与工具权限由代码定义，控制台只读展示；每个角色对应八阶段中的固定位置。" : "" }),
+        h("div", { class: "role-grid" }, cards)
       )),
       section("系统提示基座（只读）", h("pre", { class: "pre-wrap", text: data.system_base || "" }))
     );
   }
 
   async function renderSandbox(host) {
-    var out = h("pre", { class: "pre-wrap", text: "点击「运行体检」调用 /api/sandbox/doctor。" });
-    var status = h("div", { class: "filters" });
-    var btn = h("button", {
-      type: "button", class: "btn primary", text: "运行体检",
-      onclick: async function () {
-        btn.disabled = true;
-        status.replaceChildren(h("span", { class: "sub", text: "正在检查 Docker 与沙箱镜像…" }));
-        try {
-          var rep = await api("/api/sandbox/doctor");
-          var checks = rep.checks || {};
-          status.replaceChildren.apply(status, Object.keys(checks).map(function (k) {
-            return pill(k + ": " + (checks[k] ? "ok" : "fail"), checks[k] ? "ok" : "bad");
-          }));
-          out.textContent = JSON.stringify(rep, null, 2);
-        } catch (err) {
-          status.replaceChildren(h("span", { class: "sub", text: "体检失败：" + ((err && err.message) || "未知错误") }));
-          out.textContent = (err && err.data) ? JSON.stringify(err.data, null, 2) : String((err && err.message) || err);
-        } finally {
-          btn.disabled = false;
-        }
-      },
-    });
-    host.replaceChildren(section("Docker 沙箱体检（fail-closed）", h("div", {},
-      h("p", { class: "sub", text: "沙箱不可用时运行时 fail-closed 记录原因，绝不回退宿主执行。体检只读，不启动审计。" }),
-      h("div", { class: "filters" }, btn, status),
-      out
-    )));
+    var body = h("div", { class: "panel-b" });
+    var panel = h("div", { class: "panel" },
+      h("div", { class: "panel-h" }, h("span", { text: "Docker 沙箱体检（fail-closed）" }),
+        h("span", { class: "sub", text: "只读检查，不启动审计" })),
+      body
+    );
+    host.replaceChildren(panel);
+    function showIdle() {
+      body.replaceChildren(h("div", { class: "state-box" },
+        h("div", { class: "state-title", text: "尚未体检" }),
+        h("div", { class: "state-desc", text: "检查 Docker 守护进程、沙箱运行时与本地镜像是否就绪。沙箱不可用时运行时 fail-closed 记录原因，绝不回退宿主执行。" }),
+        h("div", { class: "state-actions" }, h("button", { type: "button", class: "btn primary", text: "运行体检", onclick: runDoctor }))
+      ));
+    }
+    function showLoading() {
+      body.replaceChildren(h("div", { class: "state-box" },
+        h("div", { class: "state-title", text: "正在检查 Docker 与沙箱镜像…" }),
+        h("div", { class: "state-desc", text: "通常需要几秒钟。" })
+      ));
+    }
+    function showResult(rep, err) {
+      var ok = rep && rep.ready;
+      var checks = (rep && rep.checks) || {};
+      var pills = Object.keys(checks).map(function (k) {
+        var labels = { daemon: "Docker 守护进程", runtime_available: "沙箱运行时", image_present: "沙箱镜像" };
+        return pill((labels[k] || k) + "：" + (checks[k] ? "通过" : "未通过"), checks[k] ? "ok" : "bad");
+      });
+      var reasons = (rep && rep.reasons) || [];
+      var top = err
+        ? h("div", { class: "state-box error" },
+          h("div", { class: "state-title", text: "体检失败" }),
+          h("div", { class: "state-desc", text: (err && err.message) || "未知错误" }),
+          h("div", { class: "state-actions" }, h("button", { type: "button", class: "btn primary", text: "重试体检", onclick: runDoctor })))
+        : h("div", { class: "state-box " + (ok ? "ok" : "warn") },
+          h("div", { class: "state-title", text: ok ? "沙箱已就绪" : "沙箱暂不可用（fail-closed）" }),
+          h("div", { class: "state-desc", text: ok ? "可以进行运行时复现；验证在断网、只读快照的加固容器内执行。" : (reasons.join("；") || "请检查 Docker 与镜像配置；运行时将跳过动态验证并如实披露。") }),
+          h("div", { class: "filters", style: "justify-content:center" }, pills),
+          h("div", { class: "state-actions" }, h("button", { type: "button", class: "btn", text: "重新体检", onclick: runDoctor }))
+        );
+      var raw = h("details", { class: "raw-meta", style: "margin-top:12px" },
+        h("summary", { text: "体检原始结果（JSON）" }),
+        h("pre", { class: "pre-wrap", text: JSON.stringify(rep || { error: (err && err.message) || String(err) }, null, 2) })
+      );
+      body.replaceChildren(top, raw);
+    }
+    async function runDoctor() {
+      showLoading();
+      try {
+        var rep = await api("/api/sandbox/doctor");
+        try { sessionStorage.setItem("agentloop_sandbox_health", JSON.stringify({ ready: !!rep.ready, checks: rep.checks || {} })); } catch (e) { /* ignore */ }
+        if (window.AgentloopBadges) window.AgentloopBadges.refresh();
+        showResult(rep, null);
+      } catch (err) {
+        try { sessionStorage.setItem("agentloop_sandbox_health", JSON.stringify({ ready: false, error: (err && err.message) || "error" })); } catch (e2) { /* ignore */ }
+        if (window.AgentloopBadges) window.AgentloopBadges.refresh();
+        showResult(null, err);
+      }
+    }
+    showIdle();
   }
 
   function summarizeEvent(ev) {
@@ -154,7 +218,7 @@
     var runs = runsRes.runs || [];
     var select = h("select", { "aria-label": "选择运行" });
     runs.forEach(function (r) {
-      select.appendChild(h("option", { value: r.run_id, text: r.run_id + " · " + r.status + " · " + (r.backend || "") }));
+      select.appendChild(h("option", { value: r.run_id, text: U.runLabel(r) + " · " + U.statusText(r.status) }));
     });
     var hostBox = h("div");
     var eventView = h("div");
@@ -174,8 +238,8 @@
       hostBox.replaceChildren(h("div", { class: "empty", text: "事件视图组件未加载。" }));
     }
     select.addEventListener("change", loadEvents);
-    host.replaceChildren(section("事件日志（复用运行事件视图）", h("div", {},
-      h("div", { class: "filters" }, select),
+    host.replaceChildren(section("事件日志（结构化日志表）", h("div", {},
+      h("div", { class: "filters" }, h("span", { class: "sub", text: "选择运行" }), select),
       hostBox
     )));
     await loadEvents();
@@ -184,10 +248,12 @@
   async function renderAccount(host) {
     var st = await ctx.refreshStatus();
     var pairs = [
+      ["当前身份", st.enabled ? (st.authenticated ? "admin（管理员）" : "未登录") : "本机用户（回环免登录）"],
+      ["访问范围", st.enabled ? "需登录会话（127.0.0.1 回环）" : "仅 127.0.0.1 回环可访问"],
       ["认证开关", st.enabled ? "已启用 (AGENTLOOP_AUTH / --auth)" : "未启用（默认仅 127.0.0.1 回环）"],
       ["初始化", st.initialized ? "已完成" : "未完成"],
       ["当前会话", !st.enabled ? "未启用认证（回环免登录）" : (st.authenticated ? "已登录 admin" : "未登录")],
-      ["Token 有效期", st.token_ttl_seconds ? Math.round(st.token_ttl_seconds / 86400) + " 天" : "—"],
+      ["会话令牌有效期", st.token_ttl_seconds ? Math.round(st.token_ttl_seconds / 86400) + " 天" : "—"],
     ];
     var cards = [section("权限状态", kvList(pairs))];
     if (st.enabled && st.authenticated) {
