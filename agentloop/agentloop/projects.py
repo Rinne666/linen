@@ -171,6 +171,28 @@ class ProjectRegistry:
             pid = self._data["run_map"].get(run_id)
             return pid
 
+    def assign_run(self, run_id: str, project_id: str) -> str:
+        """Explicitly move a run to another existing project or to the ungrouped collection box."""
+        with self._lock:
+            pid = str(project_id or "").strip()
+            if pid == RUN_MAP_UNGROUPED:
+                self._data["run_map"][run_id] = RUN_MAP_UNGROUPED
+                self._save_locked()
+                return pid
+            p = self._get_locked(pid)
+            if p is None:
+                raise ValueError(f"project not found: {pid}")
+            self._data["run_map"][run_id] = pid
+            self._save_locked()
+            return pid
+
+    def unassign_run(self, run_id: str) -> None:
+        """Drop a deleted run's mapping without touching other projects/runs."""
+        with self._lock:
+            if run_id in self._data["run_map"]:
+                del self._data["run_map"][run_id]
+                self._save_locked()
+
     def _assign_locked(self, run_id: str, meta: dict, explicit_pid: str | None = None) -> str:
         if explicit_pid == RUN_MAP_UNGROUPED:
             self._data["run_map"][run_id] = RUN_MAP_UNGROUPED
@@ -254,13 +276,29 @@ class ProjectRegistry:
             last = rlist[0] if rlist else None
             is_running = any(r.get("status") == "running" for r in rlist)
             last_status = "running" if is_running else (last["status"] if last else "idle")
-            stats = stats_getter(last["run_id"]) if last else {
+            empty = {
                 "confirmed": 0, "rejected": 0, "unverified": 0, "needs_validation": 0,
                 "candidates": 0, "coverage_pct": 0.0, "agents": 0, "tokens": 0,
             }
+            latest_stats = dict(stats_getter(last["run_id"])) if last else dict(empty)
+            # Aggregate across EVERY run in this group (same semantics as findings explorer),
+            # never just the latest run. Keep stats_latest for callers that need last-run scope.
+            agg = dict(empty)
+            agg_cov_sum = 0.0
+            agg_cov_n = 0
+            for r in rlist:
+                s = stats_getter(r["run_id"])
+                for k in ("confirmed", "rejected", "unverified", "needs_validation", "candidates", "agents", "tokens"):
+                    agg[k] += int(s.get(k) or 0)
+                if isinstance(s.get("coverage_pct"), (int, float)) and r.get("status") != "running":
+                    agg_cov_sum += float(s.get("coverage_pct") or 0)
+                    agg_cov_n += 1
+            agg["coverage_pct"] = round(agg_cov_sum / agg_cov_n, 2) if agg_cov_n else 0.0
+            stats = agg
             act = max([float(p.get("updated_at") or 0)] + [float(r.get("created_at") or 0) for r in rlist])
             out = dict(p)
             out["virtual"] = virtual
+            out["is_collection"] = virtual
             out["run_count"] = len(rlist)
             out["is_running"] = is_running
             out["last_run_id"] = last["run_id"] if last else None
@@ -270,13 +308,17 @@ class ProjectRegistry:
             out["last_model"] = (last.get("model") if last else p.get("model")) or ""
             out["activity"] = act
             out["stats"] = stats
+            out["stats_scope"] = "all_runs"
+            out["stats_latest"] = latest_stats
+            out["stats_latest_run_id"] = last["run_id"] if last else None
+            # Keep all runs for sorting/inline inspection (UI may still paginate).
             out["runs"] = [
                 {
                     "run_id": r["run_id"], "status": r["status"], "backend": r.get("backend"),
                     "model": r.get("model"), "created_at": r.get("created_at"), "finished_at": r.get("finished_at"),
                     "agent_count": r.get("agent_count", 0), "fact_count": r.get("fact_count", 0),
                 }
-                for r in rlist[:50]
+                for r in rlist
             ]
             return out
 
@@ -286,7 +328,7 @@ class ProjectRegistry:
         ung = by_id.get(RUN_MAP_UNGROUPED, [])
         if ung:
             out_list.append(pack({
-                "id": RUN_MAP_UNGROUPED, "title": "未分组运行", "target_dir": "",
+                "id": RUN_MAP_UNGROUPED, "title": "未分组运行（收集箱）", "target_dir": "",
                 "goal": "未归属具体项目的独立审计运行（删除项目分组后运行数据在此保留）。",
                 "backend": "openai", "model": "", "base_url": "", "settings": {}, "status": "active",
                 "created_at": ung[0].get("created_at") or time.time(), "updated_at": ung[0].get("created_at") or time.time(),

@@ -22,9 +22,6 @@
         h("div", { class: "titles" },
           h("h2", { text: "工具目录" }),
           h("div", { class: "sub", text: "角色矩阵、handler 与 JSON-Schema 结构由 runtime.py 固定；这里只覆盖发给模型的描述与标量参数默认值，修改对新启动的 run 生效。" })
-        ),
-        h("div", { class: "page-actions" },
-          h("button", { type: "button", class: "btn", text: "刷新", onclick: function () { load().catch(showErr); } })
         )
       );
       var statsHost = h("section", { class: "stat-row" });

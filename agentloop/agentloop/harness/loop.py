@@ -460,6 +460,12 @@ class AgentLoopRunner:
             self.cfg, self._tool_overrides,
             skills_sha=ext.skills.catalog_sha(), mcp_sha=ext.mcp.tools_sha(),
         )
+        try:
+            (self.run_dir / "skills_attribution.json").write_text(json.dumps({
+                "loaded": ext.skills.catalog(), "skills_sha": self.harness_fingerprint.get("skills_sha"),
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
         self.store.create_run(
             self.run_id, self.goal, self.target_dir, str(self.source.snapshot_dir), self.source.source_digest,
             self.source.manifest, self.backend_name, self.model, asdict(self.cfg), self.lead_agent_id,
@@ -1134,10 +1140,22 @@ class AgentLoopRunner:
         try:
             if name == "read_skill":
                 ext = self._ensure_extensions()
-                return ext.skills.read(args.get("name") or "")
+                res = ext.skills.read(args.get("name") or "")
+                if isinstance(res, dict) and res.get("ok"):
+                    try:
+                        self.store.record_skill_usage(self.run_id, agent_id, str(res.get("name") or args.get("name") or ""), "read", True)
+                    except Exception:
+                        pass
+                return res
             if name == "read_skill_file":
                 ext = self._ensure_extensions()
-                return ext.skills.read_file(args.get("name") or "", args.get("path") or "")
+                res = ext.skills.read_file(args.get("name") or "", args.get("path") or "")
+                if isinstance(res, dict) and res.get("ok"):
+                    try:
+                        self.store.record_skill_usage(self.run_id, agent_id, str(res.get("name") or args.get("name") or ""), "file", True)
+                    except Exception:
+                        pass
+                return res
             if name.startswith(MCP_TOOL_PREFIX):
                 ext = self._ensure_extensions()
                 return ext.mcp.call(name, args, role=role)

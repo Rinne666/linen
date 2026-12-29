@@ -11,6 +11,19 @@
     if (!isFinite(n) || n <= 0) return "—";
     return new Date(n * 1000).toLocaleString("zh-CN", { hour12: false });
   }
+  function fmtTokens(n) {
+    n = Number(n || 0);
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+    return String(n);
+  }
+  function fmtDur(sec) {
+    var n = Number(sec);
+    if (!isFinite(n) || n <= 0) return "—";
+    if (n < 60) return n.toFixed(1) + "s";
+    if (n < 3600) return Math.floor(n / 60) + "m " + Math.round(n % 60) + "s";
+    return (n / 3600).toFixed(1) + "h";
+  }
   function pill(text, cls) { return h("span", { class: "pill " + (cls || ""), text: text }); }
   function statusText(st) {
     var map = {
@@ -40,8 +53,14 @@
     if (value !== undefined && value !== null) s.value = value;
     return s;
   }
+  var fieldSeq = 0;
   function field(label, input, hint) {
-    return h("div", { class: "field" }, h("label", { text: label }), input, hint ? h("div", { class: "hint", text: hint }) : null);
+    var lab = h("label", { text: label });
+    if (input && input.tagName && /^(INPUT|SELECT|TEXTAREA)$/.test(input.tagName)) {
+      if (!input.id) input.id = "wbField" + (++fieldSeq);
+      lab.setAttribute("for", input.id);
+    }
+    return h("div", { class: "field" }, lab, input, hint ? h("div", { class: "hint", text: hint }) : null);
   }
   function checkbox(id, text, checked) {
     var input = h("input", { type: "checkbox", id: id });
@@ -49,14 +68,20 @@
     return { input: input, node: h("label", { class: "f-check", for: id }, input, " ", text) };
   }
 
+  var lastModalFocus = null;
+  var modalKeyHandler = null;
   function closeActiveModal() {
+    if (modalKeyHandler) { document.removeEventListener("keydown", modalKeyHandler); modalKeyHandler = null; }
     if (activeModal && activeModal.parentNode) activeModal.parentNode.removeChild(activeModal);
     activeModal = null;
+    if (lastModalFocus && lastModalFocus.focus) { try { lastModalFocus.focus(); } catch (e) { /* ignore */ } }
+    lastModalFocus = null;
   }
 
   function openModal(opts) {
     closeActiveModal();
-    var el = h("div", { class: "modal-backdrop", id: "wbModal", role: "dialog", "aria-modal": "true" });
+    lastModalFocus = document.activeElement;
+    var el = h("div", { class: "modal-backdrop", id: "wbModal", role: "dialog", "aria-modal": "true", "aria-label": opts.title || "对话框" });
     var modal = h("div", { class: "modal " + (opts.wide ? "wide " : "") + (opts.modalClass || "") },
       h("div", { class: "modal-h" },
         h("h3", { text: opts.title || "" }),
@@ -70,6 +95,12 @@
     el.addEventListener("click", function (ev) { if (ev.target === el) closeActiveModal(); });
     document.body.appendChild(el);
     activeModal = el;
+    modalKeyHandler = function (ev) { if (ev.key === "Escape") { ev.preventDefault(); closeActiveModal(); } };
+    document.addEventListener("keydown", modalKeyHandler);
+    setTimeout(function () {
+      var f = el.querySelector("input:not([type=hidden]), textarea, select, button");
+      if (f && f.focus) { try { f.focus(); } catch (e) { /* ignore */ } }
+    }, 0);
     return el;
   }
 
@@ -118,7 +149,6 @@
           h("h2", { text: "项目工作台" })
         ),
         h("div", { class: "page-actions" },
-          h("button", { type: "button", class: "btn", text: "刷新", onclick: function () { renderAll().catch(showErr); } }),
           h("button", { type: "button", class: "btn primary", text: "＋ 新建项目", onclick: function () { openProjectModal(null); } })
         )
       );
@@ -200,10 +230,23 @@
         var browserHost = h("div", { class: "dir-browser", hidden: true });
         targetInput.addEventListener("input", function () { pickedTarget = targetInput.value.trim(); });
         var browseBtn = h("button", {
-          type: "button", class: "btn small", text: "浏览目录…",
+          type: "button", class: "btn small", text: "网页浏览…",
           onclick: function () { openDirBrowser(browserHost, pickedTarget || "", function (path) { pickedTarget = path; targetInput.value = path; }); },
         });
-        var localPane = h("div", {}, field("本地源码目录", h("div", { class: "filters" }, targetInput, browseBtn)), browserHost);
+        var nativeBtn = h("button", {
+          type: "button", class: "btn small primary", text: "系统选择目录…",
+          onclick: async function () {
+            nativeBtn.disabled = true;
+            try {
+              var res = await api("/api/fs/pick-dir", { method: "POST", body: { default_path: targetInput.value.trim() || "" } });
+              if (res && res.path) { pickedTarget = res.path; targetInput.value = res.path; A.toast("已选择目录"); }
+            } catch (err) {
+              A.toast("原生选择不可用，已展开网页浏览：" + ((err && err.message) || err));
+              openDirBrowser(browserHost, pickedTarget || "", function (path) { pickedTarget = path; targetInput.value = path; });
+            } finally { nativeBtn.disabled = false; }
+          },
+        });
+        var localPane = h("div", {}, field("本地源码目录", h("div", { class: "filters" }, targetInput, nativeBtn, browseBtn)), browserHost);
         var ghPane = h("div", { hidden: true }, field("GitHub 仓库地址", ghInput));
         var btnLocal = h("button", { type: "button", class: "chip", text: "本地目录", onclick: function () { setMode("local"); } });
         var btnGh = h("button", { type: "button", class: "chip", text: "GitHub", onclick: function () { setMode("github"); } });
@@ -220,7 +263,7 @@
         var backendSel = makeSelect([["openai", "OpenAI 兼容 API"], ["anthropic", "Anthropic API"]], (p && p.backend) || "openai");
         var modelInput = h("input", { type: "text", placeholder: "kimi/k3.2-flash", value: p ? (p.model || "") : "" });
         var baseInput = h("input", { type: "text", placeholder: "http://127.0.0.1:3425/v1", value: p ? (p.base_url || "") : "" });
-        var depthSel = makeSelect([["1", "1 层"], ["2", "2 层（默认）"], ["3", "3 层"]], String(settings.max_depth || 2));
+        var depthSel = makeSelect([["1", "1 层"], ["2", "2 层"], ["3", "3 层（默认）"]], String(settings.max_depth || 3));
         var dual = checkbox("wbPrDual", "双门独立复核（candidate_review + record_review，推荐）", settings.require_record_review !== false);
         var errEl = h("div", { class: "form-err", text: "" });
 
@@ -324,7 +367,17 @@
         if (p.virtual) { A.toast("未分组运行不能直接发起审计，请先创建项目"); return; }
         var cfg = {};
         try { cfg = await api("/api/config"); } catch (e) { cfg = {}; }
-        var goalInput = h("textarea", { rows: "3" });
+        var allRuns = [];
+        try { allRuns = (await api("/api/runs")).runs || []; } catch (e) { allRuns = []; }
+        var tokList = allRuns.map(function (r) { return Number(r.tokens || 0); }).filter(function (n) { return n > 0; });
+        var durList = allRuns.map(function (r) { return Number(r.wall_time_seconds || 0); }).filter(function (n) { return n > 0; });
+        var refText = "默认令牌上限 2.0M、时长上限 1500s；";
+        if (tokList.length || durList.length) {
+          refText += "历史 " + allRuns.length + " 次运行参考：tokens " + (tokList.length ? fmtTokens(Math.min.apply(null, tokList)) + "–" + fmtTokens(Math.max.apply(null, tokList)) : "—") +
+            "，耗时 " + (durList.length ? fmtDur(Math.min.apply(null, durList)) + "–" + fmtDur(Math.max.apply(null, durList)) : "—") + "。";
+        }
+        var pset = p.settings || {};
+        var goalInput = h("textarea", { rows: "3", placeholder: "审计目标" });
         goalInput.value = p.goal || cfg.default_goal || "";
         var backendSel = makeSelect([["openai", "OpenAI 兼容 API"], ["anthropic", "Anthropic API"]], p.backend || "openai");
         var presets = cfg.model_presets || [];
@@ -332,48 +385,59 @@
         var modelInput = h("input", { type: "text", placeholder: (cfg.default_openai_model || "kimi/k3.2-flash"), value: p.model || "" });
         var baseInput = h("input", { type: "text", placeholder: (cfg.openai_base_url || "http://127.0.0.1:3425/v1"), value: p.base_url || "" });
         var keyInput = h("input", { type: "password", autocomplete: "off", placeholder: "留空则使用环境变量 / 默认本机网关" });
-        var depthSel = makeSelect([["1", "1 层"], ["2", "2 层（默认）"], ["3", "3 层"]], String((p.settings && p.settings.max_depth) || 2));
-        var parallelSel = makeSelect([["2", "2 并发"], ["4", "4 并发（默认）"], ["6", "6 并发"]], String((p.settings && p.settings.max_parallel_batch) || 4));
-        var dual = checkbox("wbRunDual", "双门独立复核（candidate_review + record_review）", (p.settings && p.settings.require_record_review) !== false);
+        var depthSel = makeSelect([["1", "1 层"], ["2", "2 层（默认）"], ["3", "3 层"]], String(pset.max_depth || 3));
+        var parallelSel = makeSelect([["2", "2 并发"], ["4", "4 并发（默认）"], ["6", "6 并发"]], String(pset.max_parallel_batch || 4));
+        var dual = checkbox("wbRunDual", "双门独立复核（candidate_review + record_review）", pset.require_record_review !== false);
+        var tokLimit = h("input", { type: "number", min: "0", step: "100000", value: String(pset.max_tokens_total || 2000000) });
+        var timeoutInput = h("input", { type: "number", min: "30", step: "30", value: String(pset.timeout_seconds || 1500) });
+        var agentsInput = h("input", { type: "number", min: "1", max: "200", value: String(pset.max_agents || 40) });
+        var rtInput = h("input", { type: "number", min: "0", max: "50", value: String(pset.max_runtime_verifications || 6) });
         var rowModel = field("模型", modelInput);
         var rowBase = field("Base URL", baseInput);
-        var rowKey = field("API Key（仅本次内存）", keyInput, "不写入项目配置、SQLite、事件或报告；跨源 base_url 不会附带环境变量 Key。");
+        var rowKey = field("API Key（仅本次内存）", keyInput, "不写入项目配置、SQLite、事件或报告；跨源 base_url 不会附加环境变量 Key。");
         var rowPreset = field("模型预设", presetSel);
-        var selfFields = {
-          selfBackend: field("后端", backendSel),
-          selfDepth: field("最大深度", depthSel),
-          selfParallel: field("批并发", parallelSel),
-        };
-        function syncRows() {
-          rowPreset.hidden = backendSel.value !== "openai";
-        }
-        backendSel.addEventListener("change", function () { syncRows(); });
+        var overrideParams = checkbox("wbRunOverride", "为本次运行覆盖模型 / 深度 / 并发参数", false);
+        var overrideBox = h("div", { class: "override-box", hidden: true },
+          h("div", { class: "form-grid" }, field("后端", backendSel), rowPreset),
+          h("div", { class: "form-grid" }, rowModel, rowBase),
+          h("div", { class: "form-grid" }, field("最大深度", depthSel), field("批并发", parallelSel)),
+          h("div", { class: "filters" }, dual.node)
+        );
+        overrideParams.input.addEventListener("change", function () { overrideBox.hidden = !overrideParams.input.checked; });
         presetSel.addEventListener("change", function () {
           var hit = presets.filter(function (x) { return x.id === presetSel.value; })[0];
           if (hit) {
             if (hit.model) modelInput.value = hit.model;
             if (hit.base_url) baseInput.value = hit.base_url;
-            if (hit.backend && hit.backend !== backendSel.value) { backendSel.value = hit.backend; syncRows(); }
+            if (hit.backend && hit.backend !== backendSel.value) backendSel.value = hit.backend;
           }
         });
-        syncRows();
+        var inheritSummary = h("div", { class: "notice-box" },
+          "沿用项目默认配置：" + [p.backend || "openai", p.model || "(默认模型)", p.base_url || (cfg.openai_base_url || "")].filter(Boolean).join(" · ") +
+          " · 深度 " + (pset.max_depth || 3) + " · 并发 " + (pset.max_parallel_batch || 4) + " · 双门复核 " + (pset.require_record_review !== false ? "开" : "关")
+        );
         var errEl = h("div", { class: "form-err", text: "" });
         var startBtn = h("button", {
           type: "button", class: "btn primary", text: "开始审计",
           onclick: async function () {
             errEl.textContent = "";
-            var backend = backendSel.value;
             var body = {
-              backend: backend,
               goal: goalInput.value.trim(),
               config: {
-                max_depth: Number(depthSel.value),
-                max_parallel_batch: Number(parallelSel.value),
-                require_record_review: dual.input.checked,
+                max_tokens_total: Math.max(0, Number(tokLimit.value) || 0),
+                timeout_seconds: Math.max(30, Number(timeoutInput.value) || 1500),
+                max_agents: Math.max(1, Number(agentsInput.value) || 40),
+                max_runtime_verifications: Math.max(0, Number(rtInput.value) || 0),
               },
             };
-            var m = modelInput.value.trim(); if (m) body.model = m;
-            var u = baseInput.value.trim(); if (u) body.base_url = u;
+            if (overrideParams.input.checked) {
+              body.backend = backendSel.value;
+              var m = modelInput.value.trim(); if (m) body.model = m;
+              var u = baseInput.value.trim(); if (u) body.base_url = u;
+              body.config.max_depth = Number(depthSel.value);
+              body.config.max_parallel_batch = Number(parallelSel.value);
+              body.config.require_record_review = dual.input.checked;
+            }
             var k = keyInput.value.trim(); if (k) body.api_key = k;
             startBtn.disabled = true;
             try {
@@ -390,13 +454,18 @@
         openModal({
           title: "发起审计 · " + (p.title || p.id),
           wide: true,
+          modalClass: "run-modal",
           body: [
             field("审计目标（goal）", goalInput),
-            h("div", { class: "form-grid" }, selfFields.selfBackend, rowPreset),
-            h("div", { class: "form-grid" }, rowModel, rowBase),
+            inheritSummary,
+            h("div", { class: "filters" }, overrideParams.node),
+            overrideBox,
             rowKey,
-            h("div", { class: "form-grid" }, selfFields.selfDepth, selfFields.selfParallel),
-            h("div", { class: "filters", style: "margin-bottom:8px" }, dual.node),
+            h("div", { class: "sub cost-ref", text: refText }),
+            h("div", { class: "form-grid" },
+              field("Token 上限（0=不限）", tokLimit), field("时长上限（秒）", timeoutInput),
+              field("最大代理数", agentsInput), field("运行时验证上限", rtInput)
+            ),
             errEl,
           ],
           footer: [
@@ -404,6 +473,52 @@
             startBtn,
           ],
         });
+      }
+
+      async function exportProjectMarkdown(p) {
+        try {
+          var runs = (p.runs || []).slice();
+          if (!runs.length) { A.toast("该项目还没有运行"); return; }
+          var out = ["# 项目汇总导出 · " + (p.title || p.id), "", "- 项目 ID: `" + p.id + "`", "- 目标：" + (p.goal || "—"), "- 运行数：" + runs.length, "- 统计口径：全部运行汇总；Agent 桶未经人工复核。", ""];
+          for (var i = 0; i < runs.length; i++) {
+            var rid = runs[i].run_id;
+            try {
+              var rep = await api("/api/runs/" + enc(rid) + "/report");
+              var rv = {};
+              try { rv = (await api("/api/runs/" + enc(rid) + "/reviews")).reviews || {}; } catch (e2) { rv = {}; }
+              out.push("## 运行 `" + rid + "` · " + (rep.status || runs[i].status || ""));
+              out.push("- 目标：" + (rep.goal || "—"));
+              out.push("- Tokens：" + ((rep.metrics && rep.metrics.tokens && rep.metrics.tokens.total) || 0) + "，耗时：" + ((rep.metrics && rep.metrics.wall_time_seconds) || "—") + "s");
+              var findings = rep.findings || {};
+              var labels = { confirmed: "Agent 已确认", needs_validation: "待运行时验证", unverified_candidates: "未核验", rejected: "Agent 已驳回", needs_tiebreak: "待仲裁" };
+              Object.keys(labels).forEach(function (b) {
+                var arr = findings[b] || [];
+                if (!arr.length) return;
+                out.push("### " + labels[b] + "（" + arr.length + "）");
+                arr.forEach(function (it) {
+                  var hr = rv[it.fact_id];
+                  out.push("- **" + (it.title || it.fact_id) + "**（" + (it.severity || "—") + " · " + (it.cwe || "—") + " · `" + it.fact_id + "`）");
+                  out.push("  - 位置：" + (it.citations || []).map(function (c) { return c.file + ":" + c.line_start + "-" + c.line_end; }).join("; "));
+                  var cg = it.candidate_gate && it.candidate_gate.decision ? ("初核 " + it.candidate_gate.decision + "：" + (it.candidate_gate.detail || "")) : "初核未记录";
+                  var rg = it.record_gate && it.record_gate.decision ? ("终核 " + it.record_gate.decision + "：" + (it.record_gate.detail || "")) : "终核未记录";
+                  out.push("  - " + cg);
+                  out.push("  - " + rg);
+                  out.push("  - 人工判定：" + (hr ? ((hr.verdict_label || hr.verdict) + (hr.note ? " — " + hr.note : "")) : "未判定"));
+                });
+              });
+              out.push("");
+            } catch (e3) {
+              out.push("## 运行 `" + rid + "`（报告不可用：" + ((e3 && e3.message) || e3) + "）", "");
+            }
+          }
+          var blob = new Blob([out.join("\n")], { type: "text/markdown;charset=utf-8" });
+          var url = URL.createObjectURL(blob);
+          var a = document.createElement("a");
+          a.href = url; a.download = "project-" + (p.id || "summary") + ".md";
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
+          A.toast("项目汇总 Markdown 已导出");
+        } catch (err) { showErr(err); }
       }
 
       // ------------------- projects tab -------------------
@@ -423,6 +538,7 @@
           var last = p.last_run_status || (runs[0] && runs[0].status) || "";
           var actions = [];
           if (runs.length) actions.push(h("a", { class: "btn small", href: graphHref(p.id, p.last_run_id || runs[0].run_id), text: "过程图谱" }));
+          if (runs.length) actions.push(h("button", { type: "button", class: "btn small", text: "导出汇总", onclick: function () { exportProjectMarkdown(p).catch(showErr); } }));
           if (!isVirtual && p.status !== "archived") actions.push(h("button", { type: "button", class: "btn small primary", text: "发起审计", onclick: function () { openRunModal(p.id); } }));
           if (!isVirtual) {
             actions.push(h("button", { type: "button", class: "btn small", text: "编辑", onclick: function () { openProjectModal(p.id); } }));
@@ -453,7 +569,7 @@
             h("div", { class: "panel-b" },
               h("div", { class: "project-card-h" },
                 h("div", { style: "min-width:0" },
-                  h("div", { class: "project-title", text: p.title || p.id }),
+                  h("div", { class: "project-title", text: isVirtual ? "未分组运行（收集箱，不是项目）" : (p.title || p.id) }),
                   h("div", { class: "project-sub mono", text: p.id + " · " + sourceLabel(p) })
                 ),
                 h("div", { class: "chips-row", style: "display:flex;gap:5px;flex-wrap:wrap" },
@@ -464,9 +580,10 @@
               h("div", { class: "project-goal", text: p.goal || "(未设置审计目标)" }),
               h("div", { class: "project-stats" },
                 h("span", { class: "pill mono", text: runs.length + " runs" }),
-                h("span", { class: "pill ok", text: "confirmed " + Number(s.confirmed || 0) }),
+                h("span", { class: "pill ok", text: "Agent 已确认 " + Number(s.confirmed || 0) }),
                 h("span", { class: "pill " + (s.unverified ? "bad" : ""), text: "未核验 " + Number(s.unverified || 0) }),
-                h("span", { class: "pill " + ((s.needs_validation || 0) ? "warn" : ""), text: "待验证 " + Number(s.needs_validation || 0) }),
+                h("span", { class: "pill " + ((s.needs_validation || 0) ? "warn" : ""), text: "待运行时验证 " + Number(s.needs_validation || 0) }),
+                h("span", { class: "pill mono", text: fmtTokens(s.tokens || 0) + " tok" }),
                 p.updated_at ? h("span", { class: "sub", text: fmtTime(p.updated_at) }) : null
               ),
               h("div", { class: "project-actions" }, actions)
@@ -571,6 +688,7 @@
       async function renderAll() {
         destroyRuntime();
         await loadProjects();
+        state.lastSig = JSON.stringify(state.projects);
         if (state.tab === "graph") {
           renderGraph();
         } else {
@@ -579,8 +697,10 @@
             if (document.hidden) return;
             try {
               await loadProjects();
+              var sig = JSON.stringify(state.projects);
+              if (sig === state.lastSig) return; // data unchanged -> keep DOM/selection stable
+              state.lastSig = sig;
               if (state.tab === "projects") renderProjects();
-              if (state.tab === "graph") renderGraph(); // switches tab via hash normally; keep status fresh if hash unchanged
             } catch (e) { /* keep last render */ }
           }, 4500);
         }

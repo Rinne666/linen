@@ -448,6 +448,15 @@ class GraphStore:
             })
         self._tx(work)
 
+    def record_skill_usage(self, run_id: str, agent_id: str, skill: str, action: str = "read", ok: bool = True) -> None:
+        """P1: append-only observation of an agent reading a skill (method guidance only)."""
+        def work():
+            self._emit(run_id, "skill.used", {
+                "agent_id": agent_id, "skill": str(skill or "")[:160], "action": str(action or "read")[:24],
+                "ok": bool(ok),
+            })
+        self._tx(work)
+
     def record_memory_recalled(self, run_id: str, agent_id: str, memory_ids: list[str], detail: str = "") -> None:
         def work():
             self._emit(run_id, "memory.recalled", {

@@ -24,7 +24,7 @@ The repository has converged on **one trunk**: `agentloop/`, a Python 3.11+ pure
 
 Always unset WorkBuddy's injected `PYTHONPATH` when running locally:
 
-- Offline unit & contract tests: `make test` (196 tests: 193 pass + 3 real-Docker tests skipped by default).
+- Offline unit & contract tests: `make test` (203 tests: 200 pass + 3 real-Docker tests skipped by default).
 - Real Docker tests (Docker daemon + local `python:3.12-slim-bookworm` required): `make test-docker`.
 - Sandbox doctor + active isolation probe: `make sandbox-doctor`.
 - Standalone differential PoC verification: `make demo-sandbox` (exit 0 only when `runtime_validated=true`).

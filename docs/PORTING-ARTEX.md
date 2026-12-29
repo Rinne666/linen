@@ -30,7 +30,7 @@
 
 ## 验收
 
-- `make test`（共 196 项：193 过 + 3 Docker 跳过；含 `tests/test_harness.py`、`tests/test_auth.py`、`tests/test_console_assets.py`、`tests/test_evaluation.py`、`tests/test_http_hardening.py`、`tests/test_harness_fingerprint.py`、`tests/test_docs_consistency.py`、`tests/test_backend_redirect.py`、`tests/test_context_and_loop_p1.py`、`tests/test_ops_p1.py`、`tests/test_context_collab_p1.py`、`tests/test_extensions.py`）。
+- `make test`（共 203 项：200 过 + 3 Docker 跳过；含 `tests/test_harness.py`、`tests/test_auth.py`、`tests/test_console_assets.py`、`tests/test_evaluation.py`、`tests/test_http_hardening.py`、`tests/test_harness_fingerprint.py`、`tests/test_docs_consistency.py`、`tests/test_backend_redirect.py`、`tests/test_context_and_loop_p1.py`、`tests/test_ops_p1.py`、`tests/test_context_collab_p1.py`、`tests/test_extensions.py`、`tests/test_console_audit_p1.py`）。
 - 改 `runtime.py` 后必跑 `make test`。
 - 工具覆盖红线：`key`/handler/角色矩阵/schema 结构(required/type/属性) 只来自 `runtime.build_tool_schemas`，overlay 只改 description 与标量 `default`；任何权限/裁决/双门路径（`report_fact`/`verify_runtime`/`finish`/`spawn_*`）仍由 handler 强制。
 - 技能库红线：仅 `skills/<name>/...` 白名单 confined 读写，无 symlink/遍历逃逸；每次工具覆盖/重置、技能创建/写文件/元信息/删除写 append-only `_settings/capabilities.sqlite3` audit。

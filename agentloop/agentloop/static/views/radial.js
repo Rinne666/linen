@@ -59,10 +59,10 @@
       var rtList = allFacts.filter(function (x) { return x.fact_type === "runtime_verification" && x.meta && x.meta.target_fact_id === f.id; });
       var latestRt = rtList.length ? rtList[rtList.length - 1] : null;
       var rv = Boolean(latestRt && latestRt.meta && latestRt.meta.runtime_validated);
-      pills.appendChild(pill("runtime_validated=" + rv, rv ? "ok" : ""));
+      if (rv) pills.appendChild(pill("runtime_validated=true", "ok"));
     } else if (isRtFact) {
       var rv2 = Boolean(m.runtime_validated);
-      pills.appendChild(pill("runtime_validated=" + rv2, rv2 ? "ok" : ""));
+      if (rv2) pills.appendChild(pill("runtime_validated=true", "ok"));
     }
     var sections = [pills,
       h("div", {}, h("div", { style: "font-weight:700;font-size:14px;margin-bottom:4px", text: f.title || f.display_title || f.id }),
@@ -164,6 +164,11 @@
         h("dt", { text: "事实" }), h("dd", { text: String((a.fact_ids || []).length) })
       ),
     ];
+    if ((a.files_read || []).length) {
+      sections.push(h("div", { class: "drawer-section" }, h("h4", { text: "读取文件清单（" + a.files_read.length + "）" }),
+        h("details", { class: "cov-details" }, h("summary", { text: "展开文件列表" }),
+          h("ul", { class: "plain-list mono" }, a.files_read.map(function (f) { return h("li", { text: f }); })))));
+    }
     if (a.error) sections.push(h("div", { class: "drawer-section" }, h("h4", { text: "错误" }), h("pre", { class: "pre-wrap", style: "color:var(--bad)", text: a.error })));
     if (a.mission) sections.push(h("div", { class: "drawer-section" }, h("h4", { text: "Mission" }), h("pre", { class: "pre-wrap", text: a.mission })));
     if (a.summary) sections.push(h("div", { class: "drawer-section" }, h("h4", { text: "收尾摘要" }), h("pre", { class: "pre-wrap", text: a.summary })));

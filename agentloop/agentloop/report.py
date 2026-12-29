@@ -163,6 +163,7 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
         },
         "coverage": {
             "code_files_total": len(code_files), "code_files_read": len(read_code),
+            "read_code_files": read_code,
             "unread_code_files": unread_code, "coverage_pct": coverage_pct,
         },
         "assumption_space_exhaustiveness": "not_proven",

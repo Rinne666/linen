@@ -31,7 +31,7 @@ graph.sqlite3 (append-only events     Content-addressed artifacts
 ```bash
 cd /path/to/repo
 
-# 1) 跑离线测试（193 项通过 + 3 项真实 Docker 测试默认跳过，共 196 项，约 25s）
+# 1) 跑离线测试（200 项通过 + 3 项真实 Docker 测试默认跳过，共 203 项，约 25s）
 make test
 
 # 2) 启动 Web 控制台（/ 统一控制台；项目工作台已并入 #/workbench，旧 /workbench 自动 302）
@@ -162,7 +162,7 @@ PYTHONPATH=agentloop python3 -m agentloop score \
 ## 测试
 
 ```bash
-make test          # 离线：196 项测试（193 通过 + 3 Docker 默认跳过），不调用模型；-W error::ResourceWarning
+make test          # 离线：203 项测试（200 通过 + 3 Docker 默认跳过），不调用模型；-W error::ResourceWarning
 make test-docker   # 真实 Docker：3 项差分 E2E 集成测试（需本地镜像与 daemon）
 ```
 

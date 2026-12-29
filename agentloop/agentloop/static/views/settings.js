@@ -31,15 +31,28 @@
 
   async function renderProviders(host) {
     var cfg = await api("/api/config");
+    var health = null;
+    try { health = await api("/api/providers/health"); } catch (e) { health = null; }
     var backends = cfg.backends || [];
+    var effectiveBase = cfg.openai_base_url || "—";
+    var isLocalGateway = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/.test(effectiveBase);
     var cards = backends.map(function (b) {
+      var keyNote = b.env_key_present ? pill("环境变量 Key 已配置", "ok")
+        : (b.id === "openai" && isLocalGateway ? pill("环境变量 Key 未设置 · 本机回环默认使用内置 magpie 凭证", "info") : pill("未检测到环境变量 Key", "info"));
       return h("div", { class: "stat-card" },
         h("div", { class: "stat-label", text: b.id }),
-        h("div", { class: "stat-value", style: "font-size:15px", text: b.label || b.id }),
+        h("div", { class: "stat-value provider-label", text: b.label || b.id }),
         h("div", { class: "stat-note", text: b.available ? "可用" : "不可用" }),
-        h("div", { style: "margin-top:6px" }, b.env_key_present ? pill("环境变量 Key 已配置", "ok") : pill("未检测到环境变量 Key", ""))
+        h("div", { class: "provider-key-row" }, keyNote)
       );
     });
+    var healthRows = [
+      ["生效后端", "openai"],
+      ["生效 Base URL", effectiveBase],
+      ["生效模型", cfg.default_openai_model || "—"],
+      ["网关连通性", health ? (health.reachable ? "可达（HTTP " + health.status + " · " + health.latency_ms + "ms）" : "不可达" + (health.error ? "：" + health.error : "")) : "探测失败"],
+      ["网关端点", health ? health.gateway_url : (effectiveBase === "—" ? "—" : effectiveBase.replace(/\/$/, "") + "/models")],
+    ];
     var presets = (cfg.model_presets || []).map(function (p) {
       return h("tr", {},
         h("td", { text: p.id }), h("td", { text: p.label || "—" }),
@@ -48,6 +61,10 @@
       );
     });
     host.replaceChildren(
+      section("当前生效端点与网关连通性", h("div", {},
+        kvList(healthRows),
+        health ? h("div", { class: "filters health-line" }, health.reachable ? pill("网关可达", "ok") : pill("网关不可达", "bad")) : null
+      )),
       section("后端", h("div", {},
         h("div", { class: "stat-row" }, cards),
         h("p", { class: "sub", text: "API Key 只在本次请求的内存中使用，永不写入项目配置、SQLite、事件或报告；环境变量 Key 不会附带发往不同源的显式 base_url。" })
@@ -135,38 +152,29 @@
   async function renderLogs(host) {
     var runsRes = await api("/api/runs");
     var runs = runsRes.runs || [];
-    var hostBox = h("div");
     var select = h("select", { "aria-label": "选择运行" });
     runs.forEach(function (r) {
       select.appendChild(h("option", { value: r.run_id, text: r.run_id + " · " + r.status + " · " + (r.backend || "") }));
     });
+    var hostBox = h("div");
+    var eventView = h("div");
     async function loadEvents() {
       var rid = select.value;
-      hostBox.replaceChildren(h("div", { class: "empty", text: "加载中…" }));
       if (!rid) { hostBox.replaceChildren(h("div", { class: "empty", text: "还没有运行记录。" })); return; }
-      try {
-        var snap = await api("/api/runs/" + encodeURIComponent(rid) + "/graph?since_seq=0");
-        var events = (snap.events || []).slice().reverse().slice(0, 100);
-        if (!events.length) { hostBox.replaceChildren(h("div", { class: "empty", text: "没有事件。" })); return; }
-        hostBox.replaceChildren(h("div", { class: "tbl-wrap" },
-          h("table", { class: "tbl" },
-            h("thead", {}, h("tr", {}, h("th", { text: "seq" }), h("th", { text: "类型" }), h("th", { text: "时间" }), h("th", { text: "摘要" }))),
-            h("tbody", {}, events.map(function (ev) {
-              return h("tr", {},
-                h("td", { class: "mono", text: String(ev.seq) }),
-                h("td", { class: "mono", text: ev.type }),
-                h("td", { class: "muted", text: new Date(Number(ev.created_at) * 1000).toLocaleString("zh-CN", { hour12: false }) }),
-                h("td", { text: summarizeEvent(ev) })
-              );
-            }))
-          )
-        ));
-      } catch (err) {
-        hostBox.replaceChildren(h("div", { class: "empty", text: "加载事件失败：" + ((err && err.message) || "未知错误") }));
+      if (window.AgentloopEventView && window.AgentloopEventView.mount) {
+        try {
+          await window.AgentloopEventView.mount(eventView, { runId: rid });
+          hostBox.replaceChildren(eventView);
+          return;
+        } catch (err) {
+          hostBox.replaceChildren(h("div", { class: "empty", text: "加载事件失败：" + ((err && err.message) || "未知错误") }));
+          return;
+        }
       }
+      hostBox.replaceChildren(h("div", { class: "empty", text: "事件视图组件未加载。" }));
     }
     select.addEventListener("change", loadEvents);
-    host.replaceChildren(section("事件日志（append-only 账本，最新在前）", h("div", {},
+    host.replaceChildren(section("事件日志（复用运行事件视图）", h("div", {},
       h("div", { class: "filters" }, select),
       hostBox
     )));
@@ -178,7 +186,7 @@
     var pairs = [
       ["认证开关", st.enabled ? "已启用 (AGENTLOOP_AUTH / --auth)" : "未启用（默认仅 127.0.0.1 回环）"],
       ["初始化", st.initialized ? "已完成" : "未完成"],
-      ["当前会话", st.authenticated ? "已登录 admin" : "未登录"],
+      ["当前会话", !st.enabled ? "未启用认证（回环免登录）" : (st.authenticated ? "已登录 admin" : "未登录")],
       ["Token 有效期", st.token_ttl_seconds ? Math.round(st.token_ttl_seconds / 86400) + " 天" : "—"],
     ];
     var cards = [section("权限状态", kvList(pairs))];

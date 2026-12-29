@@ -7,13 +7,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 
 from .auth import AuthError, AuthManager, COOKIE_NAME
-from .backends import DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL
+from .backends import DEFAULT_LOCAL_GATEWAY_API_KEY, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL
 from .capabilities import (
     CapabilityError, CapabilityStore, SkillStore, build_tool_catalog, catalog_roles,
     effective_tool_entry, validate_tool_override,
@@ -210,16 +214,23 @@ class RunManager:
         out = sorted(runs_by_id.values(), key=lambda r: r["created_at"], reverse=True)
         for r in out:
             r["project_id"] = self.registry.project_id_for(r["run_id"])
+            st = self._run_stats(r["run_id"], use_cache=False)
+            r["tokens"] = int(st.get("tokens") or 0)
+            r["wall_time_seconds"] = float(st.get("wall_time_seconds") or 0.0)
+            r["coverage_pct"] = float(st.get("coverage_pct") or 0.0)
+            r["coverage_code_files_read"] = int(st.get("coverage_code_files_read") or 0)
+            r["coverage_code_files_total"] = int(st.get("coverage_code_files_total") or 0)
+            r["candidate_counts"] = {k: int(st.get(k) or 0) for k in ("confirmed", "needs_validation", "unverified", "rejected")}
         return out
 
-    def _run_stats(self, run_id: str) -> dict:
+    def _run_stats(self, run_id: str, use_cache: bool = True) -> dict:
         now = time.time()
         with self._stats_lock:
             hit = self._stats_cache.get(run_id)
-            if hit and now - hit[0] < 1.5:
+            if use_cache and hit and now - hit[0] < 1.5:
                 return dict(hit[1])
         db_path = self.runs_root / run_id / "graph.sqlite3"
-        empty = {"confirmed": 0, "rejected": 0, "unverified": 0, "needs_validation": 0, "candidates": 0, "coverage_pct": 0.0, "agents": 0, "tokens": 0}
+        empty = {"confirmed": 0, "rejected": 0, "unverified": 0, "needs_validation": 0, "candidates": 0, "coverage_pct": 0.0, "agents": 0, "tokens": 0, "coverage_code_files_read": 0, "coverage_code_files_total": 0, "wall_time_seconds": 0.0}
         if not db_path.exists():
             return empty
         store = GraphStore(db_path)
@@ -236,6 +247,9 @@ class RunManager:
                     "unverified": int(cc.get("unverified") or 0), "needs_validation": int(cc.get("needs_validation") or 0),
                     "candidates": sum(int(v or 0) for v in cc.values()),
                     "coverage_pct": float(cov.get("coverage_pct") or 0),
+                    "coverage_code_files_read": int(cov.get("code_files_read") or 0),
+                    "coverage_code_files_total": int(cov.get("code_files_total") or 0),
+                    "wall_time_seconds": float((rep.get("metrics") or {}).get("wall_time_seconds") or 0.0),
                     "agents": int((rep.get("metrics") or {}).get("agents_total") or 0),
                     "tokens": int(tk.get("total") or 0),
                 }
@@ -255,6 +269,9 @@ class RunManager:
                 toks = sum(int((a.get("tokens") or {}).get("total") or 0) for a in agents)
                 stats = {
                     **counts, "candidates": len(cands), "coverage_pct": cov_pct,
+                    "coverage_code_files_read": len(set(code_files) & read_files),
+                    "coverage_code_files_total": len(code_files),
+                    "wall_time_seconds": round(max(0.0, float(r.get("finished_at") or time.time()) - float(r.get("created_at") or time.time())), 2),
                     "agents": len(agents), "tokens": toks,
                 }
         finally:
@@ -271,6 +288,169 @@ class RunManager:
             if p["id"] == pid:
                 return p
         return None
+
+    def assign_run(self, run_id: str, project_id: str) -> str:
+        if not re.match(r"^[A-Za-z0-9_.-]{1,96}$", str(run_id or "")):
+            raise ValueError("invalid run id")
+        if not (self.runs_root / run_id / "graph.sqlite3").is_file():
+            raise ValueError(f"run not found: {run_id}")
+        pid = self.registry.assign_run(run_id, project_id)
+        return pid
+
+    def delete_run(self, run_id: str) -> dict:
+        """Move a run directory to runs_root/_trash (never hard-delete) and drop its mapping."""
+        rid = str(run_id or "")
+        if not re.match(r"^[A-Za-z0-9_.-]{1,96}$", rid):
+            raise ValueError("invalid run id")
+        with self._lock:
+            if rid in self._runners:
+                raise ValueError("run is still active; stop it first")
+            src = self.runs_root / rid
+            if not (src / "graph.sqlite3").is_file():
+                raise ValueError(f"run not found: {rid}")
+            trash = self.runs_root / "_trash"
+            trash.mkdir(parents=True, exist_ok=True)
+            dst = trash / f"{rid}_{int(time.time())}"
+            shutil.move(str(src), str(dst))
+            self._threads.pop(rid, None)
+            with self._stats_lock:
+                self._stats_cache.pop(rid, None)
+        self.registry.unassign_run(rid)
+        return {"ok": True, "run_id": rid, "moved_to": str(dst.relative_to(self.runs_root))}
+
+    def rerun_run(self, run_id: str, payload: dict | None = None) -> str:
+        payload = payload if isinstance(payload, dict) else {}
+        db_path = self.runs_root / run_id / "graph.sqlite3"
+        if not db_path.is_file():
+            raise ValueError(f"run not found: {run_id}")
+        store = GraphStore(db_path)
+        try:
+            run = store.get_run(run_id)
+        finally:
+            store.close()
+        if not run:
+            raise ValueError(f"run not found: {run_id}")
+        cfg = dict(run.get("config") or {})
+        cfg.update(dict(payload.get("config") or {}))
+        pid = self.registry.project_id_for(run_id)
+        body = {
+            "goal": payload.get("goal") or run.get("goal") or DEFAULT_GOAL,
+            "target_dir": run.get("target_dir") or self.default_target,
+            "backend": payload.get("backend") or run.get("backend") or "openai",
+            "model": payload.get("model") or run.get("model") or "",
+            "config": cfg,
+        }
+        if payload.get("api_key"):
+            body["api_key"] = payload["api_key"]
+        if payload.get("base_url"):
+            body["base_url"] = payload["base_url"]
+        if pid and pid != RUN_MAP_UNGROUPED and self.registry.get(pid) is not None:
+            body["project_id"] = pid
+        return self.start_run(body)
+
+    def run_detail(self, run_id: str) -> dict | None:
+        db_path = self.runs_root / run_id / "graph.sqlite3"
+        if not db_path.is_file():
+            return None
+        store = GraphStore(db_path)
+        try:
+            run = store.get_run(run_id)
+        finally:
+            store.close()
+        if not run:
+            return None
+        return {
+            "run_id": run_id,
+            "goal": run.get("goal") or "",
+            "target_dir": run.get("target_dir") or "",
+            "snapshot_dir": run.get("snapshot_dir") or "",
+            "source_digest": run.get("source_digest") or "",
+            "backend": run.get("backend") or "",
+            "model": run.get("model") or "",
+            "status": run.get("status") or "",
+            "stop_reason": run.get("stop_reason"),
+            "created_at": run.get("created_at"),
+            "updated_at": run.get("updated_at"),
+            "finished_at": run.get("finished_at"),
+            "config": run.get("config") or {},
+            "harness": run.get("harness") or {},
+            "manifest_files": len(run.get("manifest") or {}),
+            "project_id": self.registry.project_id_for(run_id),
+            "has_report": bool(run.get("report")),
+        }
+
+    def source_slice(self, run_id: str, file: str, line: int = 1, end_line: int | None = None) -> dict | None:
+        detail = self.run_detail(run_id)
+        if detail is None:
+            return None
+        from .source import FrozenSource, SourceAccessError
+        db_path = self.runs_root / run_id / "graph.sqlite3"
+        store = GraphStore(db_path)
+        try:
+            run = store.get_run(run_id)
+        finally:
+            store.close()
+        if not run:
+            return None
+        snap = Path(run.get("snapshot_dir") or "")
+        if not snap.is_dir():
+            raise ValueError("frozen snapshot missing")
+        src = FrozenSource(snap, run.get("manifest") or {}, run.get("source_digest") or "")
+        try:
+            res = src.read_slice(file, line, end_line, max_lines=200)
+        except SourceAccessError as exc:
+            raise ValueError(str(exc))
+        if not res.get("ok"):
+            return res
+        res["snapshot_dir"] = str(snap)
+        res["source_digest"] = run.get("source_digest") or ""
+        res["absolute_path"] = str((snap / res["file"]).resolve())
+        res["from_frozen_snapshot"] = True
+        return res
+
+    def skill_usage_summary(self) -> dict:
+        from .process_view import skill_usage_for_run
+        summary: dict[str, dict] = {}
+        candidates: list[Path] = []
+        if self.runs_root.exists():
+            candidates = sorted(self.runs_root.iterdir(), key=lambda p: p.name)
+        for sub in candidates:
+            db = sub / "graph.sqlite3"
+            if not db.is_file():
+                continue
+            store = GraphStore(db)
+            try:
+                usage = skill_usage_for_run(store, sub.name)
+            except Exception:
+                usage = {"loaded": [], "used": []}
+            finally:
+                store.close()
+            for e in usage.get("loaded") or []:
+                name = e.get("name") if isinstance(e, dict) else None
+                if not name:
+                    continue
+                row = summary.setdefault(name, {"calls": 0, "tasks": 0, "usage_agents": [], "last_used": None, "loaded_runs": 0, "used_runs": 0, "runs": []})
+                row["loaded_runs"] += 1
+                row["runs"].append(sub.name)
+            for e in usage.get("used") or []:
+                name = e.get("name")
+                if not name:
+                    continue
+                row = summary.setdefault(name, {"calls": 0, "tasks": 0, "usage_agents": [], "last_used": None, "loaded_runs": 0, "used_runs": 0, "runs": []})
+                row["calls"] += int(e.get("calls") or 0)
+                row["loaded_runs"] += 0
+                row["used_runs"] += 1
+                for aid in e.get("agents") or []:
+                    if aid not in row["usage_agents"]:
+                        row["usage_agents"].append(aid)
+                if e.get("last_used"):
+                    row["last_used"] = max(float(row["last_used"] or 0), float(e["last_used"]))
+                if sub.name not in row["runs"]:
+                    row["runs"].append(sub.name)
+        for row in summary.values():
+            row["tasks"] = row.get("used_runs") or 0
+            row["runs"] = sorted(set(row.get("runs") or []))
+        return summary
 
     def graph(self, run_id: str, since_seq: int = 0) -> dict | None:
         db_path = self.runs_root / run_id / "graph.sqlite3"
@@ -305,7 +485,26 @@ class RunManager:
         store = GraphStore(db_path)
         try:
             r = store.get_run(run_id)
-            return r.get("report") if r else None
+            if not r:
+                return None
+            rep = r.get("report")
+            if isinstance(rep, dict):
+                # Backward-compatible enrichment for reports created before read_code_files existed;
+                # returned copy only, stored report is never rewritten.
+                cov = ((rep.get("metrics") or {}).get("coverage") or {}) if isinstance(rep.get("metrics"), dict) else {}
+                if isinstance(cov, dict) and "read_code_files" not in cov:
+                    try:
+                        manifest = r.get("manifest") or {}
+                        code_files = sorted(rel for rel in manifest if Path(rel).suffix.lower() in CODE_EXTS)
+                        read_files, _ = store.coverage_files(run_id)
+                        read_code = sorted(set(code_files) & read_files)
+                        rep = json.loads(json.dumps(rep, ensure_ascii=False))
+                        rep.setdefault("metrics", {}).setdefault("coverage", {})["read_code_files"] = read_code
+                        if "coverage" in rep and isinstance(rep["coverage"], dict):
+                            rep["coverage"]["read_code_files"] = read_code
+                    except Exception:
+                        pass
+            return rep
         finally:
             store.close()
 
@@ -371,6 +570,7 @@ STATIC_FILES = {
     "/static/views/radial.js": ("views/radial.js", "text/javascript; charset=utf-8"),
     "/static/views/workbench.js": ("views/workbench.js", "text/javascript; charset=utf-8"),
     "/static/views/run.js": ("views/run.js", "text/javascript; charset=utf-8"),
+    "/static/views/compare.js": ("views/compare.js", "text/javascript; charset=utf-8"),
     "/static/views/findings.js": ("views/findings.js", "text/javascript; charset=utf-8"),
     "/static/views/settings.js": ("views/settings.js", "text/javascript; charset=utf-8"),
     "/static/views/tools.js": ("views/tools.js", "text/javascript; charset=utf-8"),
@@ -389,6 +589,37 @@ def _prepare_project_body(raw_body: dict, manager: RunManager) -> dict:
         if not str(body.get("title") or "").strip():
             body["title"] = cloned["title"]
     return body
+
+
+def _provider_health() -> dict:
+    base = (os.environ.get("OPENAI_BASE_URL") or os.environ.get("HARNESS_BASE_URL") or DEFAULT_OPENAI_BASE_URL).rstrip("/")
+    model = os.environ.get("OPENAI_MODEL") or os.environ.get("HARNESS_MODEL") or DEFAULT_OPENAI_MODEL
+    key = os.environ.get("OPENAI_API_KEY") or os.environ.get("HARNESS_API_KEY") or ""
+    try:
+        host = urllib.parse.urlparse(base).hostname or ""
+    except ValueError:
+        host = ""
+    if not key and host in ("127.0.0.1", "localhost", "::1"):
+        key = DEFAULT_LOCAL_GATEWAY_API_KEY
+    url = base + "/models"
+    t0 = time.monotonic()
+    out = {"backend": "openai", "base_url": base, "model": model, "effective_model": model,
+           "gateway_url": url, "reachable": False, "status": None, "latency_ms": None, "error": None}
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        if key:
+            req.add_header("Authorization", "Bearer " + key)
+        with urllib.request.urlopen(req, timeout=2.5) as r:
+            out["status"] = int(r.status)
+            out["reachable"] = 200 <= int(r.status) < 500
+    except urllib.error.HTTPError as exc:
+        out["status"] = int(exc.code)
+        out["reachable"] = False
+        out["error"] = f"HTTP {exc.code}"
+    except Exception as exc:
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    out["latency_ms"] = round((time.monotonic() - t0) * 1000, 1)
+    return out
 
 
 def make_handler(
@@ -634,7 +865,21 @@ def make_handler(
                 self._json(200, {"events": cap_store.audit(limit)})
                 return
             if path == "/api/skills":
-                self._json(200, {"skills": skill_store.list_skills(), "missing": []})
+                skills = skill_store.list_skills()
+                try:
+                    usage = manager.skill_usage_summary()
+                except Exception:
+                    usage = {}
+                for s in skills:
+                    u = usage.get(s.get("name"), {})
+                    s["calls"] = int(u.get("calls") or 0)
+                    s["tasks"] = int(u.get("tasks") or 0)
+                    s["usage_agents"] = list(u.get("usage_agents") or [])
+                    s["last_used"] = u.get("last_used")
+                    s["loaded_runs"] = int(u.get("loaded_runs") or 0)
+                    s["used_runs"] = int(u.get("used_runs") or 0)
+                    s["usage_runs"] = list(u.get("runs") or [])
+                self._json(200, {"skills": skills, "missing": [], "usage_source": "run events + skills_attribution.json"})
                 return
             if path == "/api/extensions":
                 from .extensions import extension_overview
@@ -725,6 +970,22 @@ def make_handler(
                     ],
                 })
                 return
+            if path == "/api/providers/health":
+                self._json(200, _provider_health())
+                return
+            if path == "/api/compare":
+                a_id = str((qs.get("run_a") or qs.get("a") or [""])[0] or "").strip()
+                b_id = str((qs.get("run_b") or qs.get("b") or [""])[0] or "").strip()
+                if not a_id or not b_id:
+                    self._json(400, {"detail": "run_a and run_b are required"})
+                    return
+                ra, rb = manager.report(a_id), manager.report(b_id)
+                if ra is None or rb is None:
+                    self._json(404, {"detail": "one or both reports not ready"})
+                    return
+                from .compare import compare_reports
+                self._json(200, compare_reports(ra, rb, a_id, b_id))
+                return
             if path == "/api/runs":
                 self._json(200, {"runs": manager.list_runs()})
                 return
@@ -753,6 +1014,42 @@ def make_handler(
             if path.startswith("/api/runs/"):
                 parts = path.strip("/").split("/")
                 run_id = parts[2] if len(parts) >= 3 else ""
+                if len(parts) == 3:
+                    detail = manager.run_detail(run_id)
+                    if detail is None:
+                        self._json(404, {"detail": "run not found"})
+                    else:
+                        self._json(200, {"run": detail})
+                    return
+                if len(parts) == 4 and parts[3] == "reviews":
+                    from .reviews import HumanReviewStore, ReviewError
+                    try:
+                        self._json(200, HumanReviewStore(manager.runs_root).list(run_id))
+                    except ReviewError as exc:
+                        self._json(exc.status, {"detail": exc.detail})
+                    return
+                if len(parts) == 4 and parts[3] == "source":
+                    file = str((qs.get("file") or [""])[0] or "")
+                    try:
+                        line = int((qs.get("line") or qs.get("start_line") or ["1"])[0])
+                        end_raw = (qs.get("end") or qs.get("end_line") or [None])[0]
+                        end = int(end_raw) if end_raw not in (None, "") else None
+                    except ValueError:
+                        self._json(400, {"detail": "line and end must be integers"})
+                        return
+                    if not file:
+                        self._json(400, {"detail": "file is required"})
+                        return
+                    try:
+                        res = manager.source_slice(run_id, file, line, end)
+                    except ValueError as exc:
+                        self._json(400, {"detail": str(exc)})
+                        return
+                    if res is None:
+                        self._json(404, {"detail": "run not found"})
+                    else:
+                        self._json(200 if res.get("ok", True) else 404, res)
+                    return
                 if len(parts) == 4 and parts[3] == "graph":
                     since_seq = int((qs.get("since_seq") or ["0"])[0])
                     snap = manager.graph(run_id, since_seq)
@@ -999,6 +1296,21 @@ def make_handler(
                     rid = manager.resume_run(run_id, body if isinstance(body, dict) else {})
                     self._json(202, {"ok": True, "run_id": rid, "status": "resuming"})
                     return
+                if path.startswith("/api/runs/") and path.endswith("/rerun"):
+                    run_id = path.strip("/").split("/")[2]
+                    body = self._read_json()
+                    rid = manager.rerun_run(run_id, body if isinstance(body, dict) else {})
+                    self._json(201, {"ok": True, "run_id": rid, "project_id": manager.registry.project_id_for(rid), "rerun_of": run_id})
+                    return
+                if path.startswith("/api/runs/") and path.endswith("/assign"):
+                    run_id = path.strip("/").split("/")[2]
+                    body = self._read_json()
+                    if not isinstance(body, dict):
+                        self._json(400, {"detail": "JSON object body required"})
+                        return
+                    pid = manager.assign_run(run_id, str(body.get("project_id") or ""))
+                    self._json(200, {"ok": True, "run_id": run_id, "project_id": pid})
+                    return
                 if path.startswith("/api/runs/") and path.endswith("/stop"):
                     run_id = path.strip("/").split("/")[2]
                     res = manager.stop_run(run_id)
@@ -1024,6 +1336,20 @@ def make_handler(
             if path.startswith("/api/") and not self._gate_api(path):
                 return
             try:
+                if path.startswith("/api/runs/") and "/reviews/" in path:
+                    from .reviews import HumanReviewStore, ReviewError
+                    parts = path.strip("/").split("/")
+                    if len(parts) == 5 and parts[3] == "reviews":
+                        run_id, fact_id = parts[2], urllib.parse.unquote(parts[4])
+                        try:
+                            body = self._read_json()
+                            if not isinstance(body, dict):
+                                raise ReviewError(400, "JSON object body required")
+                            entry = HumanReviewStore(manager.runs_root).put(run_id, fact_id, body.get("verdict"), body.get("note") or "")
+                            self._json(200, {"ok": True, "review": entry})
+                        except ReviewError as exc:
+                            self._json(exc.status, {"detail": exc.detail})
+                        return
                 if path.startswith("/api/extensions/mcp/"):
                     from .extensions import ExtensionError, update_mcp_override
                     name = urllib.parse.unquote(path[len("/api/extensions/mcp/"):]).strip("/")
@@ -1147,6 +1473,25 @@ def make_handler(
                 except CapabilityError as exc:
                     self._json(exc.status, {"detail": exc.detail})
                 return
+            if path.startswith("/api/runs/") and "/reviews/" in path:
+                from .reviews import HumanReviewStore, ReviewError
+                parts = path.strip("/").split("/")
+                if len(parts) == 5 and parts[3] == "reviews":
+                    try:
+                        res = HumanReviewStore(manager.runs_root).delete(parts[2], urllib.parse.unquote(parts[4]))
+                        self._json(200, res)
+                    except ReviewError as exc:
+                        self._json(exc.status, {"detail": exc.detail})
+                    return
+            if path.startswith("/api/runs/"):
+                parts = path.strip("/").split("/")
+                if len(parts) == 3:
+                    try:
+                        res = manager.delete_run(parts[2])
+                        self._json(200, res)
+                    except ValueError as exc:
+                        self._json(400, {"detail": str(exc)})
+                    return
             if path.startswith("/api/projects/"):
                 parts = path.strip("/").split("/")
                 if len(parts) == 3:

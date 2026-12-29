@@ -282,7 +282,79 @@ def build_process_payload(store, run_id: str) -> dict | None:
         run["goal"], run_status_radial, project_status, radial_facts, intents, subagents,
         _coverage_state_for(store, run_id, run),
     )
-    return {"project": proj, "auditProcess": audit}
+    skill_usage = skill_usage_for_run(store, run_id)
+    audit["skills"] = skill_usage
+    return {"project": proj, "auditProcess": audit, "skills": skill_usage, "run": {
+        "run_id": run_id, "status": run.get("status"), "stop_reason": run.get("stop_reason"),
+        "created_at": run.get("created_at"), "finished_at": run.get("finished_at"),
+        "backend": run.get("backend"), "model": run.get("model"),
+        "max_depth": max((int(a.get("depth") or 0) for a in agents), default=0),
+    }}
+
+
+def skill_usage_for_run(store, run_id: str) -> dict:
+    """Skill attribution for one run: catalog loaded at prepare + read_skill(_file) observations."""
+    run_dir = Path(store.db_path).parent
+    loaded: list[dict] = []
+    attribution_file = run_dir / "skills_attribution.json"
+    if attribution_file.is_file():
+        try:
+            raw = json.loads(attribution_file.read_text(encoding="utf-8"))
+            for e in raw.get("loaded") or []:
+                if isinstance(e, dict) and e.get("name"):
+                    loaded.append({"name": str(e["name"]), "source": str(e.get("source") or ""), "description": str(e.get("description") or "")})
+        except Exception:
+            pass
+    used: dict[str, dict] = {}
+    events = []
+    try:
+        events = store.events_since(run_id, 0)
+    except Exception:
+        events = []
+    for ev in events:
+        if ev.get("type") == "skill.used":
+            p = ev.get("payload") or {}
+            if not p.get("ok", True):
+                continue
+            name = str(p.get("skill") or "")
+            if not name:
+                continue
+            row = used.setdefault(name, {"name": name, "calls": 0, "reads": 0, "files": 0, "agents": [], "last_used": None})
+            row["calls"] += 1
+            act = str(p.get("action") or "read")
+            if act == "file":
+                row["files"] += 1
+            else:
+                row["reads"] += 1
+            aid = p.get("agent_id")
+            if aid and aid not in row["agents"]:
+                row["agents"].append(aid)
+            row["last_used"] = max(float(row["last_used"] or 0), float(ev.get("created_at") or 0))
+    # Legacy fallback: derive read_skill calls from agent.step tool_calls for runs created before skill.used events.
+    if not used:
+        for ev in events:
+            if ev.get("type") != "agent.step":
+                continue
+            p = ev.get("payload") or {}
+            for tc in p.get("tool_calls") or []:
+                nm = tc.get("name")
+                if nm not in ("read_skill", "read_skill_file"):
+                    continue
+                try:
+                    a = json.loads(tc.get("arguments") or "{}") if isinstance(tc.get("arguments"), str) else (tc.get("arguments") or {})
+                except Exception:
+                    a = {}
+                skill = str(a.get("name") or "")
+                if not skill:
+                    continue
+                row = used.setdefault(skill, {"name": skill, "calls": 0, "reads": 0, "files": 0, "agents": [], "last_used": None})
+                row["calls"] += 1
+                row["files" if nm == "read_skill_file" else "reads"] += 1
+                aid = p.get("agent_id")
+                if aid and aid not in row["agents"]:
+                    row["agents"].append(aid)
+                row["last_used"] = max(float(row["last_used"] or 0), float(ev.get("created_at") or 0))
+    return {"loaded": loaded, "used": sorted(used.values(), key=lambda x: (-int(x.get("calls") or 0), x["name"]))}
 
 
 def _fmt_clock(seconds: float) -> str:

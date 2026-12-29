@@ -148,6 +148,7 @@
   function navKeyFor(resolved) {
     if (resolved.view === "overview" || resolved.view === "run") return "overview";
     if (resolved.view === "workbench") return "workbench";
+    if (resolved.view === "compare") return "compare";
     if (resolved.view === "tools") return "tools";
     if (resolved.view === "skills") return "skills";
     if (resolved.view === "extensions") return "extensions";
@@ -166,9 +167,42 @@
     });
   }
 
+  var drawerFocus = null;
   function closeDrawer() {
     var d = document.getElementById("drawer");
     if (d) { d.hidden = true; d.replaceChildren(); }
+    if (drawerFocus && drawerFocus.focus) { try { drawerFocus.focus(); } catch (e) { /* ignore */ } }
+    drawerFocus = null;
+  }
+  function setupDrawerA11y() {
+    var d = document.getElementById("drawer");
+    if (!d) return;
+    d.setAttribute("role", "dialog");
+    d.setAttribute("aria-modal", "true");
+    var openedAt = 0;
+    try {
+      new MutationObserver(function () {
+        if (!d.hidden) {
+          openedAt = Date.now();
+          if (!drawerFocus) drawerFocus = document.activeElement;
+          setTimeout(function () {
+            var f = d.querySelector("button, a, input, select, textarea");
+            if (f && d.contains(f)) { try { f.focus(); } catch (e) { /* ignore */ } }
+          }, 0);
+        }
+      }).observe(d, { attributes: true, attributeFilter: ["hidden"] });
+    } catch (e) { /* ignore */ }
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Escape") return;
+      if (!d.hidden) { ev.preventDefault(); closeDrawer(); }
+    });
+    // Capture phase: click that opens the drawer is seen before the target handler,
+    // so it never immediately closes the just-opened drawer while outside clicks do close it.
+    document.addEventListener("click", function (ev) {
+      if (d.hidden) return;
+      if (ev.target && ev.target.closest && ev.target.closest("#drawer")) return;
+      closeDrawer();
+    }, true);
   }
 
   var ctx = {
@@ -182,9 +216,12 @@
     var head = p[0] || "runs";
     if (head === "runs") {
       if (p[1]) {
-        return { view: "run", params: { runId: decodeURIComponent(p[1]), tab: route.query.get("tab") || "overview", agent: route.query.get("agent") || "" }, root: "overview" };
+        return { view: "run", params: { runId: decodeURIComponent(p[1]), tab: route.query.get("tab") || "overview", agent: route.query.get("agent") || "", fact: route.query.get("fact") || "" }, root: "overview" };
       }
       return { view: "overview", params: {}, root: "overview" };
+    }
+    if (head === "compare") {
+      return { view: "compare", params: {}, root: "compare" };
     }
     if (head === "workbench") {
       return { view: "workbench", params: {
@@ -205,7 +242,7 @@
     if (head === "login") {
       return { view: "login", params: { next: route.query.get("next") || "#/runs" }, root: "" };
     }
-    return { view: "overview", params: {}, root: "overview" };
+    return null;
   }
 
   async function router() {
@@ -221,6 +258,7 @@
     if (p0 === "login" && st.enabled && st.authenticated) { location.hash = "#/runs"; return; }
 
     var resolved = resolveRoute(route);
+    if (!resolved) { location.hash = "#/runs"; return; }
     var view = Views[resolved.view];
     var root = document.getElementById("viewRoot");
     if (!view || !root) return;
@@ -261,8 +299,30 @@
     } catch (e) { /* ignore */ }
   }
 
+  function applyNavGroups() {
+    try {
+      if (localStorage.getItem("agentloop_nav_engine_open") === "1") document.body.classList.add("nav-engine-open");
+    } catch (e) { /* ignore */ }
+    document.querySelectorAll("[data-toggle-group=\"engine\"]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var open = !document.body.classList.contains("nav-engine-open");
+        document.body.classList.toggle("nav-engine-open", open);
+        try { localStorage.setItem("agentloop_nav_engine_open", open ? "1" : "0"); } catch (e) { /* ignore */ }
+        document.querySelectorAll("[data-toggle-group=\"engine\"]").forEach(function (b) {
+          b.setAttribute("aria-expanded", open ? "true" : "false");
+          var c = b.querySelector(".nav-caret"); if (c) c.textContent = open ? "▾" : "▸";
+        });
+      });
+    });
+    // initial aria state
+    var isOpen = document.body.classList.contains("nav-engine-open");
+    document.querySelectorAll("[data-toggle-group=\"engine\"]").forEach(function (b) { b.setAttribute("aria-expanded", isOpen ? "true" : "false"); });
+  }
+
   async function start() {
     applySidebarPref();
+    applyNavGroups();
+    setupDrawerA11y();
     var menuBtn = document.getElementById("menuBtn");
     if (menuBtn) menuBtn.addEventListener("click", function () { document.body.classList.toggle("sidebar-open"); });
     var collapseBtn = document.getElementById("collapseBtn");

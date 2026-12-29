@@ -119,6 +119,91 @@
     return out;
   }
 
+  async function mountEventView(host, opts) {
+    opts = opts || {};
+    var events = await loadAllEvents(opts.runId);
+    var typeCounts = {};
+    events.forEach(function (ev) { typeCounts[ev.type] = (typeCounts[ev.type] || 0) + 1; });
+    var currentType = "";
+    var sel = h("select", { "aria-label": "事件类型" });
+    sel.replaceChildren.apply(sel, [h("option", { value: "", text: "全部类型 " + events.length })].concat(
+      Object.keys(typeCounts).sort().map(function (ty) { return h("option", { value: ty, text: ty + " " + typeCounts[ty] }); })
+    ));
+    var countEl = h("span", { class: "sub" });
+    var tableHost = h("div", { class: "panel-b flush" });
+    function paint() {
+      var list = events.filter(function (ev) { return !currentType || ev.type === currentType; }).slice().reverse().slice(0, 250);
+      countEl.textContent = "显示 " + list.length + " / " + events.length + " 条（最新在前）";
+      if (!list.length) { tableHost.replaceChildren(h("div", { class: "tbl-empty", text: "没有事件。" })); return; }
+      tableHost.replaceChildren(h("div", { class: "tbl-wrap" },
+        h("table", { class: "tbl" },
+          h("thead", {}, h("tr", {}, h("th", { text: "seq" }), h("th", { text: "类型" }), h("th", { text: "时间" }), h("th", { text: "代理" }), h("th", { text: "摘要" }))),
+          h("tbody", {}, list.map(function (ev) {
+            var p = ev.payload || {};
+            return h("tr", {},
+              h("td", { class: "mono", text: String(ev.seq) }),
+              h("td", {}, h("span", { class: "pill mono", text: ev.type })),
+              h("td", { class: "muted nowrap", text: fmtTime(ev.created_at) }),
+              h("td", { class: "mono muted", text: p.agent_id || (p.node && p.node.id) || "—" }),
+              h("td", { class: "cell-clamp", text: summarizeEvent(ev) })
+            );
+          }))
+        )
+      ));
+    }
+    sel.addEventListener("change", function () { currentType = sel.value; paint(); });
+    host.replaceChildren(h("div", { class: "panel" },
+      h("div", { class: "panel-h" }, h("span", { text: "原始事件账本" }), h("span", { class: "sub", text: "append-only · 触发器禁改删" }), h("span", { class: "spacer" }), countEl),
+      h("div", { class: "panel-b" }, h("div", { class: "filters" }, sel)),
+      tableHost
+    ));
+    paint();
+    return function () {};
+  }
+  window.AgentloopEventView = { mount: mountEventView };
+
+  function renderReportMarkdown(md, runId) {
+    var lines = String(md || "").split("\n");
+    var head = [];
+    var sections = [];
+    var cur = null;
+    lines.forEach(function (line) {
+      if (/^##\s+/.test(line)) {
+        cur = { title: line.replace(/^##\s+/, ""), lines: [line] };
+        sections.push(cur);
+      } else if (cur) cur.lines.push(line);
+      else head.push(line);
+    });
+    var toc = h("div", { class: "md-toc" }, h("div", { class: "sub", text: "目录" }));
+    var body = h("div", { class: "md-view" });
+    if (head.length) body.appendChild(h("pre", { class: "pre-wrap", text: head.join("\n").trim() }));
+    sections.forEach(function (sec, idx) {
+      var sid = "md-sec-" + idx;
+      var text = sec.lines.join("\n");
+      var facts = [];
+      var re = /`(f_[0-9a-f]{6,})`/g, m;
+      while ((m = re.exec(text))) { if (facts.indexOf(m[1]) === -1) facts.push(m[1]); }
+      var tocBtn = h("button", {
+        type: "button", class: "link-btn md-toc-link", text: (idx + 1) + ". " + sec.title,
+        onclick: function () {
+          var target = document.getElementById(sid);
+          if (target) { if (target.tagName === "DETAILS") target.open = true; target.scrollIntoView({ behavior: "smooth", block: "start" }); }
+        },
+      });
+      toc.appendChild(tocBtn);
+      var det = h("details", { class: "md-section", id: sid, open: idx === 0 },
+        h("summary", {}, h("span", { text: sec.title }),
+          facts.length ? h("span", { class: "md-fact-links" }, facts.map(function (fid) {
+            return h("a", { class: "btn small md-jump", href: "#/runs/" + encodeURIComponent(runId) + "?tab=findings&fact=" + encodeURIComponent(fid), text: "候选 " + fid.slice(0, 10), onclick: function (ev) { ev.stopPropagation(); } });
+          })) : null
+        ),
+        h("pre", { class: "pre-wrap", text: text })
+      );
+      body.appendChild(det);
+    });
+    return { toc: toc, body: body };
+  }
+
   function renderTranscript(host, agent, events) {
     host.replaceChildren();
     var steps = events.filter(function (ev) {
@@ -196,6 +281,12 @@
         }
         return state.report && state.report.goal || "";
       }
+      function stopReasonText() {
+        var d = state.base && state.base.detail;
+        if (d && d.stop_reason) return String(d.stop_reason);
+        if (state.report && state.report.stop_reason) return String(state.report.stop_reason);
+        return "";
+      }
       function backendText() {
         var r = state.base && state.base.graph && state.base.graph.run;
         if (r) return [r.backend, r.model].filter(Boolean).join(" · ");
@@ -212,6 +303,45 @@
           h("a", { class: "btn small", href: "#/workbench?run=" + encodeURIComponent(runId) + "&tab=graph", text: "项目工作台" }),
           h("a", { class: "btn small", href: "/api/runs/" + encodeURIComponent(runId) + "/report", target: "_blank", rel: "noopener", text: "报告 JSON" }),
         ];
+        if (!running) {
+          if (st === "incomplete" || st === "stopped" || st === "timeout" || st === "failed" || st === "error") {
+            actions.push(h("button", {
+              type: "button", class: "btn small", text: "续跑",
+              title: "从该运行最新的 Lead checkpoint 继续",
+              onclick: async function (ev) {
+                var btn = ev.currentTarget; btn.disabled = true;
+                try {
+                  await api("/api/runs/" + encodeURIComponent(runId) + "/resume", { method: "POST", body: {} });
+                  A.toast("已请求续跑");
+                  await reloadAll();
+                } catch (e) { A.toast("续跑失败：" + ((e && e.message) || e)); btn.disabled = false; }
+              },
+            }));
+          }
+          actions.push(h("button", {
+            type: "button", class: "btn small", text: "重跑",
+            title: "按上次运行配置重新发起一次审计",
+            onclick: async function (ev) {
+              var btn = ev.currentTarget; btn.disabled = true;
+              try {
+                var res = await api("/api/runs/" + encodeURIComponent(runId) + "/rerun", { method: "POST", body: {} });
+                A.toast("已按上次配置重跑：" + res.run_id);
+                ctx.navigate("#/runs/" + encodeURIComponent(res.run_id));
+              } catch (e) { A.toast("重跑失败：" + ((e && e.message) || e)); btn.disabled = false; }
+            },
+          }));
+          actions.push(h("button", {
+            type: "button", class: "btn small danger", text: "删除",
+            onclick: async function () {
+              if (!window.confirm("确定删除运行 " + runId + " ？目录会移入 runs_root/_trash，报告与事件不再出现在界面。")) return;
+              try {
+                await api("/api/runs/" + encodeURIComponent(runId), { method: "DELETE" });
+                A.toast("运行已移入 _trash");
+                ctx.navigate("#/runs");
+              } catch (e) { A.toast("删除失败：" + ((e && e.message) || e)); }
+            },
+          }));
+        }
         if (running) {
           var stopBtn = h("button", {
             type: "button", class: "btn small danger", text: "停止运行",
@@ -259,14 +389,16 @@
           api("/api/runs/" + encodeURIComponent(runId) + "/process"),
           api("/api/runs/" + encodeURIComponent(runId) + "/graph?since_seq=0"),
           api("/api/runs/" + encodeURIComponent(runId) + "/report"),
+          api("/api/runs/" + encodeURIComponent(runId)),
         ]);
         var process = r[0].status === "fulfilled" ? r[0].value : null;
         var graph = r[1].status === "fulfilled" ? r[1].value : null;
         var report = r[2].status === "fulfilled" ? r[2].value : null;
+        var detail = r[3].status === "fulfilled" && r[3].value ? (r[3].value.run || null) : null;
         if (!process && !graph && !report) {
           throw new Error("运行 " + runId + " 不存在或尚未就绪");
         }
-        state.base = { process: process, graph: graph };
+        state.base = { process: process, graph: graph, detail: detail };
         if (report) { state.report = report; state.reportLoaded = true; }
         return state.base;
       }
@@ -283,33 +415,64 @@
         return state.report;
       }
 
-      function tabOverview() {
-        var b = state.base, proc = b.process, graph = b.graph, report = state.report;
+      async function tabOverview() {
+        var b = state.base, proc = b.process, graph = b.graph, report = state.report, detail = b.detail || {};
         var metrics = (report && report.metrics) || {};
+        var cfg = detail.config || {};
         var cc = (proc && proc.auditProcess) || {};
         var agents = graph ? (graph.nodes || []).filter(function (n) { return n.kind === "agent"; }) : [];
         var stages = cc.stages || [];
-        var facts = cc.facts || [];
         var counts = (graph && graph.counts) || {};
         var candCounts = metrics.candidate_counts || {};
-        var confirmed = candCounts.confirmed != null ? candCounts.confirmed : (counts.verdicts != null ? "—" : 0);
+        var confirmed = candCounts.confirmed != null ? candCounts.confirmed : (counts.verdicts != null ? 0 : 0);
+        var needVal = candCounts.needs_validation != null ? candCounts.needs_validation : 0;
+        var unverified = candCounts.unverified != null ? candCounts.unverified : 0;
+        var rejected = candCounts.rejected != null ? candCounts.rejected : 0;
+        var candTotal = confirmed + needVal + unverified + rejected + (candCounts.needs_tiebreak || 0);
         var tokens = (metrics.tokens && metrics.tokens.total) || agents.reduce(function (acc, a) { return acc + Number((a.tokens || {}).total || 0); }, 0);
         var toolCalls = agents.reduce(function (acc, a) { return acc + Number(a.tool_calls || 0); }, 0);
         var steps = agents.reduce(function (acc, a) { return acc + Number(a.steps_used || 0); }, 0);
+        var st = runStatus();
+        var running = st === "running" || st === "in_progress";
+        var created = detail.created_at || (graph && graph.run && graph.run.created_at) || 0;
+        var finished = detail.finished_at || (graph && graph.run && graph.run.finished_at) || 0;
+        var elapsed = metrics.wall_time_seconds != null && metrics.wall_time_seconds > 0 ? Number(metrics.wall_time_seconds) : (created ? Math.max(0, (running ? Date.now() / 1000 : (finished || Date.now() / 1000)) - created) : 0);
+        var completedStages = stages.filter(function (s) { return s.state === "recorded" || s.state === "skipped"; }).length;
+        var activeStage = stages.filter(function (s) { return s.state === "running" || s.state === "pending"; })[0] || null;
+        var etaText = "";
+        if (running) {
+          if (completedStages > 0 && stages.length) {
+            var eta = elapsed * Math.max(0, stages.length - completedStages) / completedStages;
+            etaText = "粗略 ETA " + fmtDur(eta) + "（按已完成阶段线性估算）";
+          } else etaText = "粗略 ETA 待阶段完成后估算";
+        }
+        var cov = metrics.coverage || {};
+        var covRead = cov.code_files_read != null ? cov.code_files_read : null;
+        var covTotal = cov.code_files_total != null ? cov.code_files_total : null;
+        var covPct = cov.coverage_pct != null ? cov.coverage_pct : null;
+        var unreadFiles = Array.isArray(cov.unread_code_files) ? cov.unread_code_files : [];
+        var readFiles = Array.isArray(cov.read_code_files) ? cov.read_code_files : [];
+        var rvCount = (metrics.runtime_verifications && metrics.runtime_verifications.runtime_validated_candidates) || 0;
         var host = h("div");
         host.appendChild(h("section", { class: "stat-row" },
-          statCard("状态", statusText(runStatus()), statusCls(runStatus())),
-          statCard("代理", agents.length, "", "Lead + 子代理"),
+          statCard("状态", statusText(st || "未知"), statusCls(st), stopReasonText()),
+          statCard("代理", agents.length, "", "Lead + 子代理 · 最大深度 " + (metrics.max_depth != null ? metrics.max_depth : (cfg.max_depth != null ? cfg.max_depth : "—"))),
           statCard("步骤 / 工具调用", steps + " / " + toolCalls),
-          statCard("Tokens", fmtTokens(tokens), "mono", ((metrics.tokens && metrics.tokens.prompt) || 0) ? ("in " + fmtTokens(metrics.tokens.prompt) + " · out " + fmtTokens(metrics.tokens.completion)) : ""),
-          statCard("耗时", fmtDur(metrics.wall_time_seconds), "", "覆盖率 " + ((metrics.coverage && metrics.coverage.coverage_pct != null) ? metrics.coverage.coverage_pct + "%" : "—")),
-          statCard("已确认", confirmed, confirmed ? "ok" : "", "候选桶共 " + (candCounts.confirmed != null ? (candCounts.confirmed + (candCounts.needs_validation || 0) + (candCounts.unverified || 0) + (candCounts.rejected || 0)) : "—") + " 条")
+          statCard("Tokens", fmtTokens(tokens), "mono", ((metrics.tokens && metrics.tokens.prompt) || 0) ? ("in " + fmtTokens(metrics.tokens.prompt) + " · out " + fmtTokens(metrics.tokens.completion)) : "历史运行指标缺失时显示图账本合计"),
+          statCard("耗时", fmtDur(elapsed), "", "覆盖率 " + (covPct != null ? covPct + "%" : "未记录")),
+          statCard("Agent 已确认", confirmed, confirmed ? "ok" : "", "未经人工复核 · 候选桶共 " + (candTotal || 0) + " 条显示")
         ));
+        var progressBar = h("div", { class: "stage-progress" },
+          h("div", { class: "sub" },
+            "已完成 " + completedStages + " / " + stages.length + " 阶段 · 已用 " + fmtDur(elapsed) +
+            (running ? (" · 当前阶段：" + (activeStage ? (activeStage.title || activeStage.id) : "等待记录") + " · " + etaText) : (st ? " · 终态 " + statusText(st) : ""))
+          )
+        );
         var stagesPanel = h("div", { class: "panel" },
-          h("div", { class: "panel-h" }, h("span", { text: "八阶段过程" }), h("span", { class: "sub", text: stages.length + " stages" }), h("span", { class: "spacer" }),
+          h("div", { class: "panel-h" }, h("span", { text: "八阶段过程" }), h("span", { class: "sub", text: "已完成 " + completedStages + " / " + stages.length + " 阶段" }), h("span", { class: "spacer" }),
             h("a", { class: "btn small", href: "#/runs/" + encodeURIComponent(runId) + "?tab=graph", text: "打开过程图谱" })),
           h("div", { class: "panel-b" },
-            stages.length ? h("div", { class: "stage-grid" }, stages.map(function (stg, idx) {
+            stages.length ? h("div", {}, progressBar, h("div", { class: "stage-grid" }, stages.map(function (stg, idx) {
               var cls = stg.state === "recorded" ? "done" : (stg.state === "running" ? "active" : "");
               var fc = (stg.counts && stg.counts.facts != null) ? stg.counts.facts : (stg.fact_ids || []).length;
               return h("div", { class: "stage-card " + cls },
@@ -317,33 +480,111 @@
                 h("div", { class: "s-title", text: stg.title || stg.id }),
                 h("div", { class: "s-meta", text: statusText(stg.state) + " · 事实 " + fc + ((stg.intent_ids || []).length ? " · 任务 " + stg.intent_ids.length : "") })
               );
-            })) : h("div", { class: "empty", text: "尚未记录阶段状态" })
+            }))) : h("div", { class: "empty", text: "尚未记录阶段状态" })
           )
         );
+        var cfgRows = [
+          ["max_depth", cfg.max_depth], ["max_agents", cfg.max_agents], ["timeout_seconds", cfg.timeout_seconds],
+          ["agent_timeout_seconds", cfg.agent_timeout_seconds], ["max_tokens_total", cfg.max_tokens_total],
+          ["max_tokens_per_agent", cfg.max_tokens_per_agent], ["max_runtime_verifications", cfg.max_runtime_verifications],
+          ["require_record_review", cfg.require_record_review],
+        ];
         var infoPanel = h("div", { class: "panel" },
-          h("div", { class: "panel-h" }, h("span", { text: "运行信息" })),
+          h("div", { class: "panel-h" }, h("span", { text: "运行信息与生效配置" })),
           h("div", { class: "panel-b" }, kvList([
             ["目标", goalText() || "—"],
             ["后端 / 模型", backendText() || "—"],
-            ["创建时间", fmtTime(graph && graph.run && graph.run.created_at)],
-            ["结束时间", fmtTime(graph && graph.run && graph.run.finished_at)],
-            ["覆盖文件", ((metrics.coverage && metrics.coverage.files_read) != null ? metrics.coverage.files_read + " / " + (metrics.coverage.files_total || "?") : "—")],
-            ["覆盖率", ((metrics.coverage && metrics.coverage.coverage_pct != null) ? metrics.coverage.coverage_pct + "%" : "—")],
+            ["创建时间", fmtTime(created)],
+            ["结束时间", fmtTime(finished)],
+            ["终止原因 stop_reason", stopReasonText() || "—"],
+            ["覆盖文件", covRead != null && covTotal != null ? covRead + " / " + covTotal : "未记录"],
+            ["覆盖率", covPct != null ? covPct + "%" : "未记录"],
+            ["最大委派深度", metrics.max_depth != null ? String(metrics.max_depth) : (cfg.max_depth != null ? String(cfg.max_depth) : "—")],
+            ["引用门禁拦截 citation_rejections", metrics.citation_rejections != null ? String(metrics.citation_rejections) : "未记录"],
+            ["runtime_validated 候选", String(rvCount)],
+            ["source_digest", detail.source_digest || (report && report.source_digest) || "—"],
             ["假设空间", metrics.assumption_space_exhaustiveness || "—"],
             ["Lead 摘要", (report && report.lead_summary) || "—"],
           ]))
         );
+        var infoList = infoPanel.querySelector(".panel-b");
+        var cfgGrid = h("div", { class: "cfg-grid" }, cfgRows.map(function (r) {
+          return h("div", { class: "cfg-item" }, h("span", { class: "cfg-k", text: r[0] }), h("span", { class: "cfg-v mono", text: r[1] == null ? "—" : String(r[1]) }));
+        }));
+        infoList.appendChild(h("h4", { class: "sub-section", text: "生效 RunConfig" }));
+        infoList.appendChild(cfgGrid);
+        var covDetails = h("details", { class: "cov-details" },
+          h("summary", { text: "覆盖文件清单（已读 " + covRead + " / " + covTotal + " · 未读 " + unreadFiles.length + "）" }),
+          h("div", { class: "cov-cols" },
+            h("div", {}, h("h4", { text: "已读代码文件（" + readFiles.length + "）" }), readFiles.length ? h("ul", { class: "plain-list mono" }, readFiles.map(function (f) { return h("li", { text: f }); })) : h("div", { class: "sub", text: "报告未记录已读文件清单" })),
+            h("div", {}, h("h4", { text: "未读代码文件（" + unreadFiles.length + "）" }), unreadFiles.length ? h("ul", { class: "plain-list mono" }, unreadFiles.map(function (f) { return h("li", { text: f }); })) : h("div", { class: "sub", text: "无" }))
+          )
+        );
+        infoList.appendChild(covDetails);
         host.appendChild(h("div", { class: "split" }, stagesPanel, infoPanel));
+
+        // Project assignment (move run to another project / collection box)
+        try {
+          var projs = (await api("/api/projects")).projects || [];
+          var sel = h("select", { "aria-label": "移动运行到项目" });
+          projs.forEach(function (p) {
+            sel.appendChild(h("option", { value: p.virtual ? "ungrouped" : p.id, text: (p.virtual ? "未分组运行（收集箱）" : (p.title || p.id)) }));
+          });
+          var curPid = detail.project_id && detail.project_id !== "ungrouped" ? detail.project_id : "ungrouped";
+          if (projs.some(function (p) { return (p.virtual ? "ungrouped" : p.id) === curPid; })) sel.value = curPid;
+          var moveBtn = h("button", {
+            type: "button", class: "btn small", text: "移动到项目",
+            onclick: async function () {
+              try {
+                var res = await api("/api/runs/" + encodeURIComponent(runId) + "/assign", { method: "POST", body: { project_id: sel.value } });
+                A.toast("已移动到 " + (res.project_id === "ungrouped" ? "未分组收集箱" : res.project_id));
+                if (state.base && state.base.detail) state.base.detail.project_id = res.project_id;
+              } catch (e) { A.toast("移动失败：" + ((e && e.message) || e)); }
+            },
+          });
+          host.appendChild(h("div", { class: "panel" },
+            h("div", { class: "panel-h" }, h("span", { text: "运行归属" })),
+            h("div", { class: "panel-b" }, h("div", { class: "filters" }, h("span", { class: "sub", text: "所属项目" }), sel, moveBtn,
+              h("span", { class: "sub", text: "未分组运行是收集箱，不是项目" })))
+          ));
+        } catch (e) { /* project list unavailable is non-fatal */ }
+
+        // Skills attribution
+        var sk = (proc && proc.skills) || { loaded: [], used: [] };
+        if ((sk.loaded || []).length || (sk.used || []).length) {
+          var skRows = (sk.used || []).map(function (u) {
+            return h("tr", {},
+              h("td", { class: "mono", text: u.name }), h("td", { text: String(u.calls || 0) }),
+              h("td", { text: "read " + (u.reads || 0) + " · file " + (u.files || 0) }),
+              h("td", { class: "mono muted", text: (u.agents || []).join(", ") || "—" }),
+              h("td", { class: "muted", text: fmtTime(u.last_used) })
+            );
+          });
+          var loadedNames = (sk.loaded || []).map(function (x) { return x.name + "（" + (x.source || "project") + "）"; }).join("、");
+          host.appendChild(h("div", { class: "panel" },
+            h("div", { class: "panel-h" }, h("span", { text: "技能归因" }), h("span", { class: "sub", text: "加载 " + (sk.loaded || []).length + " · 使用 " + (sk.used || []).length }), h("span", { class: "spacer" }),
+              h("a", { class: "btn small", href: "#/settings/skills", text: "技能库" })),
+            h("div", { class: "panel-b" },
+              h("div", { class: "sub", text: "本次加载目录：" + (loadedNames || "未记录（历史运行无 skills_attribution.json）") }),
+              skRows.length ? h("div", { class: "tbl-wrap" }, h("table", { class: "tbl" },
+                h("thead", {}, h("tr", {}, h("th", { text: "技能" }), h("th", { text: "调用次数" }), h("th", { text: "read / file" }), h("th", { text: "使用代理" }), h("th", { text: "最近使用" }))),
+                h("tbody", {}, skRows)
+              )) : h("div", { class: "sub", text: "本次运行没有调用 read_skill / read_skill_file。" })
+            )
+          ));
+        }
+
         if (report && report.findings) {
+          var labelMap = { confirmed: "Agent 已确认", needs_validation: "待运行时验证", unverified_candidates: "未核验", rejected: "Agent 已驳回", needs_tiebreak: "待仲裁" };
           var total = 0;
           var links = [];
           Object.keys(report.findings).forEach(function (k) {
             var n = (report.findings[k] || []).length;
             total += n;
-            if (n) links.push(h("a", { class: "btn small", href: "#/runs/" + encodeURIComponent(runId) + "?tab=findings", text: k + " " + n }));
+            if (n) links.push(h("a", { class: "btn small", href: "#/runs/" + encodeURIComponent(runId) + "?tab=findings", text: (labelMap[k] || k) + " " + n }));
           });
           host.appendChild(h("div", { class: "panel" },
-            h("div", { class: "panel-h" }, h("span", { text: "候选与报告" }), h("span", { class: "sub", text: total + " 条候选" }), h("span", { class: "spacer" }),
+            h("div", { class: "panel-h" }, h("span", { text: "候选与报告" }), h("span", { class: "sub", text: total + " 条候选（未经人工复核）" }), h("span", { class: "spacer" }),
               h("a", { class: "btn small", href: "#/runs/" + encodeURIComponent(runId) + "?tab=report", text: "查看报告 Markdown" })),
             h("div", { class: "panel-b" }, h("div", { class: "filters" }, links.length ? links : h("span", { class: "sub", text: "报告尚未生成候选（运行中或未完成）。" })))
           ));
@@ -369,10 +610,21 @@
         var transcript = h("div", { class: "transcript" });
         var head = h("div", { class: "session-head" });
         var agentsList = h("div", { class: "session-agents" });
+        var agentFilter = h("input", { type: "text", placeholder: "筛选代理（角色 / ID / 任务）", "aria-label": "筛选会话代理" });
+        var agentCountEl = h("span", { class: "sub", text: agents.length + " agents" });
+        function visibleAgents() {
+          var q = agentFilter.value.trim().toLowerCase();
+          if (!q) return agents;
+          return agents.filter(function (a) {
+            return [a.label, a.role, a.id, a.mission, a.summary, a.state].join(" ").toLowerCase().indexOf(q) !== -1;
+          });
+        }
 
         function paint() {
           var agent = byId[state.selectedAgentId];
-          agentsList.replaceChildren.apply(agentsList, agents.map(function (a) {
+          var shown = visibleAgents();
+          agentCountEl.textContent = shown.length + " / " + agents.length + " agents";
+          agentsList.replaceChildren.apply(agentsList, shown.map(function (a) {
             var st = a.state || "";
             var tok = (a.tokens && a.tokens.total) || 0;
             return h("button", {
@@ -405,7 +657,8 @@
 
         var layout = h("div", { class: "session-layout" },
           h("aside", { class: "session-side" },
-            h("div", { class: "session-side-head" }, h("h3", { text: "会话代理" }), h("span", { class: "spacer" }), h("span", { class: "sub", text: agents.length + " agents" })),
+            h("div", { class: "session-side-head" }, h("h3", { text: "会话代理" }), h("span", { class: "spacer" }), agentCountEl),
+            h("div", { class: "session-agent-filter" }, agentFilter),
             agentsList
           ),
           h("section", { class: "session-main" },
@@ -413,6 +666,7 @@
             h("div", { class: "panel-foot", text: "只读会话账本：步骤来自 append-only 事件图（agent.step / agent.finished），非聊天输入框。" })
           )
         );
+        agentFilter.addEventListener("input", paint);
         paint();
         return layout;
       }
@@ -420,7 +674,7 @@
       async function tabFindings() {
         var host = h("div");
         if (!window.AgentloopFindings) { host.appendChild(h("div", { class: "panel" }, h("div", { class: "empty", text: "发现面板未加载。" }))); return host; }
-        var cleanup = await window.AgentloopFindings.mount(host, { runId: runId, embedded: true, ctx: ctx, query: "" });
+        var cleanup = await window.AgentloopFindings.mount(host, { runId: runId, embedded: true, ctx: ctx, query: "", openFactId: params.fact || "" });
         if (typeof cleanup === "function") state.cleanups.push(cleanup);
         return host;
       }
@@ -445,45 +699,8 @@
       }
 
       async function tabEvents() {
-        var events = await ensureEvents();
-        var typeCounts = {};
-        events.forEach(function (ev) { typeCounts[ev.type] = (typeCounts[ev.type] || 0) + 1; });
-        var currentType = "";
         var host = h("div");
-        var sel = h("select", { "aria-label": "事件类型" });
-        var rows = [];
-        var tableHost = h("div", { class: "panel-b flush" });
-        var countEl = h("span", { class: "sub" });
-        function paint() {
-          var list = events.filter(function (ev) { return !currentType || ev.type === currentType; }).slice().reverse().slice(0, 250);
-          countEl.textContent = "显示 " + list.length + " / " + events.length + " 条（最新在前）";
-          if (!list.length) { tableHost.replaceChildren(h("div", { class: "tbl-empty", text: "没有事件。" })); return; }
-          tableHost.replaceChildren(h("div", { class: "tbl-wrap" },
-            h("table", { class: "tbl" },
-              h("thead", {}, h("tr", {}, h("th", { text: "seq" }), h("th", { text: "类型" }), h("th", { text: "时间" }), h("th", { text: "代理" }), h("th", { text: "摘要" }))),
-              h("tbody", {}, list.map(function (ev) {
-                var p = ev.payload || {};
-                return h("tr", {},
-                  h("td", { class: "mono", text: String(ev.seq) }),
-                  h("td", {}, h("span", { class: "pill mono", text: ev.type })),
-                  h("td", { class: "muted", style: "white-space:nowrap", text: fmtTime(ev.created_at) }),
-                  h("td", { class: "mono muted", text: p.agent_id || (p.node && p.node.id) || "—" }),
-                  h("td", { class: "cell-clamp", text: summarizeEvent(ev) })
-                );
-              }))
-            )
-          ));
-        }
-        sel.replaceChildren.apply(sel, [h("option", { value: "", text: "全部类型 " + events.length })].concat(
-          Object.keys(typeCounts).sort().map(function (t) { return h("option", { value: t, text: t + " " + typeCounts[t] }); })
-        ));
-        sel.addEventListener("change", function () { currentType = sel.value; paint(); });
-        host.appendChild(h("div", { class: "panel" },
-          h("div", { class: "panel-h" }, h("span", { text: "原始事件账本" }), h("span", { class: "sub", text: "append-only · 触发器禁改删" }), h("span", { class: "spacer" }), countEl),
-          h("div", { class: "panel-b" }, h("div", { class: "filters" }, sel)),
-          tableHost
-        ));
-        paint();
+        await mountEventView(host, { runId: runId });
         return host;
       }
 
@@ -491,32 +708,43 @@
         var report = await ensureReport();
         if (!report) return h("div", { class: "panel" }, h("div", { class: "empty", text: "报告尚未生成（运行中或未完成）。" }));
         var buckets = report.findings || {};
+        var labelMap = { confirmed: "Agent 已确认", needs_validation: "待运行时验证", unverified_candidates: "未核验", rejected: "Agent 已驳回", needs_tiebreak: "待仲裁" };
         var counts = {};
         Object.keys(buckets).forEach(function (k) { counts[k] = (buckets[k] || []).length; });
         var md = report.markdown || "";
         var dlBtn = h("button", {
           type: "button", class: "btn small", text: "下载 Markdown",
+          onclick: function () { download(runId + "-report.md", md, "text/markdown;charset=utf-8"); },
+        });
+        var copyBtn = h("button", {
+          type: "button", class: "btn small", text: "复制全文",
           onclick: function () {
-            var blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
-            var url = URL.createObjectURL(blob);
-            var a = document.createElement("a");
-            a.href = url; a.download = runId + "-report.md";
-            document.body.appendChild(a); a.click(); a.remove();
-            setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(md).then(function () { A.toast("报告 Markdown 已复制"); }).catch(function () { A.toast("复制失败，请使用下载"); });
+            } else { A.toast("浏览器剪贴板不可用，请使用下载"); }
           },
         });
+        var rendered = renderReportMarkdown(md || JSON.stringify(report, null, 2), runId);
         return h("div", { class: "panel" },
           h("div", { class: "panel-h" },
             h("span", { text: "审计报告" }),
-            h("span", { class: "sub", text: Object.keys(counts).map(function (k) { return k + " " + counts[k]; }).join(" · ") || "" }),
+            h("span", { class: "sub", text: Object.keys(counts).map(function (k) { return (labelMap[k] || k) + " " + counts[k]; }).join(" · ") || "" }),
             h("span", { class: "spacer" }),
             h("a", { class: "btn small", href: "#/runs/" + encodeURIComponent(runId) + "?tab=findings", text: "候选发现" }),
+            copyBtn,
             dlBtn
           ),
-          h("div", { class: "panel-b" },
-            h("pre", { class: "pre-wrap", style: "max-height:72vh;overflow:auto", text: md || JSON.stringify(report, null, 2) })
-          )
+          h("div", { class: "panel-b report-layout" }, rendered.toc, rendered.body)
         );
+      }
+
+      function download(filename, text, mime) {
+        var blob = new Blob([text], { type: mime || "text/plain;charset=utf-8" });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement("a");
+        a.href = url; a.download = filename;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
       }
 
       async function renderTab() {
@@ -529,7 +757,7 @@
         renderHero();
         renderTabs();
         var node;
-        if (tab === "overview") node = tabOverview();
+        if (tab === "overview") node = await tabOverview();
         else if (tab === "session") node = await tabSession();
         else if (tab === "findings") node = await tabFindings();
         else if (tab === "graph") node = tabGraph();

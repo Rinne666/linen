@@ -53,9 +53,6 @@
         h("div", { class: "titles" },
           h("h2", { text: "扩展能力" }),
           h("div", { class: "sub", text: "Skill 运行时（渐进披露：名称+描述目录常驻、正文按需读取）、MCP 工具适配与 Plugin 信任。MCP 定义只在本地 mcp_servers.json（或 AGENTLOOP_MCP_CONFIG）；控制台只能写非执行字段的管理覆盖（mcp_overlay.json），不能新增命令或出口。" })
-        ),
-        h("div", { class: "page-actions" },
-          h("button", { type: "button", class: "btn", text: "刷新", onclick: function () { load().catch(showErr); } })
         )
       );
       var statsHost = h("section", { class: "stat-row" });

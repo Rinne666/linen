@@ -18,8 +18,8 @@
       </div>
     </div>
     <nav class="nav" id="mainNav">
-      <div class="nav-group">
-        <div class="nav-label">审计</div>
+      <div class="nav-group" data-nav-group="audit">
+        <div class="nav-label">审计流程</div>
         <a class="nav-item" href="#/runs" data-nav="overview">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19V5"/><path d="M4 19h16"/><path d="M8 16v-5"/><path d="M12 16V8"/><path d="M16 16v-9"/></svg>
           <span>运行总览</span>
@@ -32,9 +32,13 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M17.5 14v7M14 17.5h7"/></svg>
           <span>项目工作台</span>
         </a>
+        <a class="nav-item" href="#/compare" data-nav="compare">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v16M18 4v16M6 9h6M12 15h6"/><path d="M10 7l2 2-2 2M14 13l-2 2 2 2"/></svg>
+          <span>跨运行对照</span>
+        </a>
       </div>
-      <div class="nav-group">
-        <div class="nav-label">运行时</div>
+      <div class="nav-group nav-collapsible" data-nav-group="engine">
+        <button type="button" class="nav-label nav-toggle" data-toggle-group="engine" aria-expanded="false">引擎配置<span class="nav-caret">▸</span></button>
         <a class="nav-item" href="#/settings/agents" data-nav="agents">
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="8" width="16" height="11" rx="3"/><path d="M12 4v4M9 13h.01M15 13h.01M9 16h6"/><path d="M2 12v3M22 12v3"/></svg>
           <span>Agent 角色</span>
@@ -56,8 +60,7 @@
           <span>沙盒体检</span>
         </a>
       </div>
-      <div class="nav-group">
-        <div class="nav-label">系统</div>
+      <div class="nav-group nav-subgroup" data-nav-group="engine-more">
         <a class="nav-item" href="#/settings/logs" data-nav="logs">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
           <span>事件日志</span>
@@ -112,7 +115,7 @@
   </div>
 </div>
 <div id="toast" class="toast" hidden role="status"></div>
-<div id="drawer" class="drawer" hidden role="dialog" aria-label="详情"></div>
+<div id="drawer" class="drawer" hidden role="dialog" aria-modal="true" aria-label="详情"></div>
 <script src="/static/app.js"></script>
 <script src="/static/audit-radial.js"></script>
 <script src="/static/views/auth.js"></script>
@@ -120,6 +123,7 @@
 <script src="/static/views/radial.js"></script>
 <script src="/static/views/workbench.js"></script>
 <script src="/static/views/run.js"></script>
+<script src="/static/views/compare.js"></script>
 <script src="/static/views/findings.js"></script>
 <script src="/static/views/settings.js"></script>
 <script src="/static/views/tools.js"></script>
