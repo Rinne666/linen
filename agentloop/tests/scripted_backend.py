@@ -82,6 +82,18 @@ def _user_prompt(messages: list[dict]) -> str:
     return ""
 
 
+def _mission_from_prompt(prompt: str) -> str:
+    """Extract the runtime-authored MISSION block so role-template scaffolding cannot
+    change keyword-driven scenario selection (test double only)."""
+    text = str(prompt or "")
+    if "MISSION:\n" in text:
+        text = text.split("MISSION:\n", 1)[1]
+    for marker in ("\n父代理交接给你的上下文事实", "\n跨 run 记忆召回", "\n你当前委派深度", "\n你是一次性叶子"):
+        if marker in text:
+            text = text.split(marker, 1)[0]
+    return text
+
+
 def _context_facts_from_prompt(prompt: str) -> list[dict]:
     marker = "CONTEXT_FACTS_JSON:"
     if marker not in prompt:
@@ -333,6 +345,7 @@ class ScriptedBackend:
     def _hunter_or_trace(self, role: str, messages: list[dict], available: set[str]) -> dict:
         hist = _history(messages)
         prompt = _user_prompt(messages)
+        mission = _mission_from_prompt(prompt)
         greps = [h for h in hist if h["name"] == "grep_source"]
         reads = [h for h in hist if h["name"] == "read_code_slice"]
         reports = [h for h in hist if h["name"] == "report_fact"]
@@ -341,21 +354,21 @@ class ScriptedBackend:
         if fins:
             return _reply(len(hist), "已提交最终摘要。", None, messages)
 
-        is_trace = role == "trace" or "trace_symbol:" in prompt
-        is_followup = "followup" in prompt.lower() or "缺口" in prompt or "admin_tools" in prompt
+        is_trace = role == "trace" or "trace_symbol:" in mission
+        is_followup = "followup" in mission.lower() or "ROLE_STAGE:followup" in mission or "admin_tools" in mission
 
         if is_trace:
             pattern = r"def execute_raw|def execute_query"
-            sym_m = re.search(r"trace_symbol:([A-Za-z_][A-Za-z0-9_]*)", prompt)
+            sym_m = re.search(r"trace_symbol:([A-Za-z_][A-Za-z0-9_]*)", mission)
             if sym_m:
                 pattern = rf"def {sym_m.group(1)}\b"
         elif is_followup:
             pattern = r"pickle\.loads|yaml\.load|\beval\(|\bexec\(|os\.system"
-        elif "SQL" in prompt or "sql" in prompt.lower():
+        elif "SQL" in mission or "sql" in mission.lower():
             pattern = r"execute_raw|execute_query|sql\s*="
-        elif "命令" in prompt or "subprocess" in prompt:
+        elif "命令" in mission or "subprocess" in mission:
             pattern = r"subprocess\.|shell=True|os\.system"
-        elif "路径" in prompt or "open(" in prompt:
+        elif "路径" in mission or "open(" in mission:
             pattern = r"open\(|os\.path\.join"
         else:
             pattern = r"execute_raw|subprocess\.|pickle\.loads|os\.path\.join"
@@ -389,8 +402,8 @@ class ScriptedBackend:
 
         # SQL hunter: after reading app.py, spawn a depth+1 trace subagent for db.py sink helper.
         if (
-            role == "hunter" and ("SQL" in prompt or "sql" in prompt.lower())
-            and "trace_symbol:" not in prompt and not spawns and available and "spawn_subagent" in available
+            role == "hunter" and ("SQL" in mission or "sql" in mission.lower())
+            and "trace_symbol:" not in mission and not spawns and available and "spawn_subagent" in available
         ):
             return _reply(len(hist), "派发一个 trace 子代理独立定位跨文件 SQL 汇点实现。", [
                 _tool_call("h_spawn_trace", "spawn_subagent", {
@@ -400,7 +413,7 @@ class ScriptedBackend:
             ], messages)
 
         # Decide candidate locations from real read results.
-        findings = self._extract_hunter_candidates(prompt, reads, is_trace, is_followup)
+        findings = self._extract_hunter_candidates(mission, reads, is_trace, is_followup)
         already_titles = [
             r["arguments"].get("title") for r in reports
             if (r["result"] or {}).get("ok")
@@ -409,7 +422,7 @@ class ScriptedBackend:
         # Intentional first-attempt citation error for demo self-healing visibility.
         should_inject_error = (
             self.inject_citation_error and role == "hunter" and not is_trace and not is_followup
-            and ("SQL" in prompt or "sql" in prompt.lower())
+            and ("SQL" in mission or "sql" in mission.lower())
             and not any((r["result"] or {}).get("ok") is False for r in reports)
             and bool(findings)
         )

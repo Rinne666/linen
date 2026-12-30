@@ -34,6 +34,7 @@ from ..harness import capture_once, make_nonce, nonce_instruction, scrub_untrust
 from ..memory import MemoryStore
 from ..context_builder import build_agent_messages
 from ..redact import redact_text
+from ..role_templates import render_role_mission
 from ..sandbox import SandboxError, SandboxPolicy
 from ..sandbox.artifacts import ArtifactStore
 from ..sandbox.verify import VerificationInputError, run_differential_verification
@@ -309,6 +310,25 @@ class AgentLoopRunner:
                 ext.close()
             except Exception:
                 pass
+
+    def _render_role_mission(self, role: str, mission: str, context_ids: list[str] | None = None) -> str:
+        """Wrap the runtime-authored mission with the skill-library role template.
+
+        Templates are guidance only; missing/invalid templates fail back to the raw
+        mission so gates and tool permissions remain fully code-enforced.
+        """
+        raw = str(mission or "")
+        try:
+            ext = self._ensure_extensions()
+            res = render_role_mission(
+                ext.skills, role=role, mission=raw, goal=getattr(self, "goal", ""),
+                target=Path(self.target_dir).name, context_ids=context_ids,
+                tiebreak=(TIEBREAK_MARKER in raw),
+            )
+            text = res.get("text") if isinstance(res, dict) else None
+            return text if isinstance(text, str) and text else raw
+        except Exception:
+            return raw
 
     def _remaining_run_time(self) -> float:
         return self._run_deadline - time.monotonic()
@@ -2113,7 +2133,11 @@ class AgentLoopRunner:
                     self.run_id, aid, parent_agent_id, t["role"], t["mission"],
                     depth + 1, t["context_fact_ids"],
                 )
-                spawned_nodes.append((node, t))
+                # Keep the raw mission on the graph node (dedupe / audit / UI), but run
+                # the child with the skill-library role template rendered around it.
+                exec_t = dict(t)
+                exec_t["mission"] = self._render_role_mission(t["role"], t["mission"], t["context_fact_ids"])
+                spawned_nodes.append((node, exec_t))
 
         if not spawned_nodes:
             if blocked_by_reserve:
