@@ -35,6 +35,7 @@ from ..memory import MemoryStore
 from ..context_builder import build_agent_messages
 from ..redact import redact_text
 from ..role_templates import render_role_mission
+from ..coverage_ledger import LEDGER_FILENAME, build_coverage_ledger, ledger_brief
 from ..sandbox import SandboxError, SandboxPolicy
 from ..sandbox.artifacts import ArtifactStore
 from ..sandbox.verify import VerificationInputError, run_differential_verification
@@ -67,7 +68,7 @@ ROLE_DESCRIPTIONS = {
     "trace": "追踪子代理：跨文件用 grep_source / read_code_slice 追踪符号定义、调用点与数据流，用 report_fact(fact_type='observation', citations 非空且逐字) 产出事实供上级汇总。",
     "verifier": "候选复核门子代理（candidate_review）：全新上下文。先用 query_graph(only_unverified=true) 或使命附带的上下文定位待复核 candidate，再用 read_code_slice 独立重读其引用代码与周边防护，然后对每个 candidate 调用 report_fact(fact_type='verdict', target_fact_id=候选fact_id, decision='supported'|'rejected'|'unresolved', citations=[你从read_code_slice复制的逐字代码行])。",
     "record_verifier": "记录复核门子代理（record_review，第二道独立复核门，你有权签发终审 verdict）。先用 query_graph(needs_record_review=true) 或使命附带的上下文定位已过初核(pending_record)的 candidate，用 read_code_slice 核对候选引用原文与初核裁决证据链是否一致充分，然后对每个候选调用 report_fact(fact_type='verdict', target_fact_id=候选fact_id, decision='supported'|'rejected'|'unresolved', citations=[你从read_code_slice复制的逐字代码行])。只有你的 supported 才使其成为 confirmed；rejected 判误报归档；证据不足判 unresolved。",
-    "critic": "覆盖批判子代理：最多调用一次 coverage_status 加一次 query_graph(fact_type='candidate') 即可看清覆盖与候选分布，立即 report_fact(fact_type='coverage', title=..., detail=..., citations=[]) 提交 1 条覆盖评估结论并调用 finish_subagent（附可选 suggested_followups）。严禁逐个 get_fact 或逐文件通读，全程控制在 4 个工具轮以内。",
+    "critic": "覆盖批判子代理：最多调用一次 coverage_status 加一次 query_graph(fact_type='candidate') 即可看清覆盖账本校验结果、缺口与候选分布，立即 report_fact(fact_type='coverage', title=..., detail=..., citations=[]) 提交 1 条覆盖评估结论并调用 finish_subagent（附可选 suggested_followups）。覆盖是否完整以 coverage_status 返回的 ledger 校验（valid/complete/gaps/errors）为准，不得用自述覆盖；严禁逐个 get_fact 或逐文件通读，全程控制在 4 个工具轮以内。",
     "reproducer": "运行时复现子代理（只验证、不签静态 verdict）：围绕使命给定的 candidate_fact_id 编写最小 Python PoC 脚本（通过 read_code_slice 先确认真实接口），调用 verify_runtime 在 Docker 沙箱中做漏洞版/修复版差分验证。verify_runtime 强制要求 fixed_files 非空负对照补丁（.py 目标文件且 AST 可解析）；只有 PoC 在漏洞版执行 trace 命中全部候选引用区间并触发预期、且在修复版不触发预期、无未捕获异常栈且仍执行到引用邻域时，代码才会写入 runtime_validated=true 的 runtime_verification 事实。你不能自行报告 runtime_validated=true，不能签发 verdict。",
 }
 
@@ -85,9 +86,9 @@ LEAD_PLAYBOOK = """
 Graph Agent 主控编排指引（共享证据图 + 双门复核义务 + 可选非自证沙箱差分）：
 1. 侦察与猎查同批并行（严禁 Lead 亲自通读全库）：用 list_files 看文件清单后，立即用 spawn_subagents 并行发放 1 个轻量 role='recon'（只定位入口/路由/危险 sink/防护分布，grep 为主、小片段抽查，6 轮内 finish_subagent）与 2–3 个按代码漏洞方向分工的 role='hunter'（按鉴权/越权、注入/命令执行、路径/文件/反序列化/SSRF/并发等业务实际分配）。Lead 主要用 query_subgraph 查看候选邻域与证据关系，主动 read_code_slice 全程控制在 4 次以内。
 2. 复核义务由代码保证（用 spawn_reviewers，不要手工拼大批 verifier）：hunter 一落候选，图上就产生确定性的 candidate_review / record_review 复核义务（每次工具返回里的 open_review_obligations 会如实显示剩余数量）。调用 spawn_reviewers(gate='auto') 即可由代码自动优先派发初核（初核清零后自动派发终核）、自动补齐 context_fact_ids、按默认每个复核员 1 个候选的小批量并行发放。同步波次结束后检查 open_review_obligations，若仍有 unverified_count 或 pending_record_count > 0 就继续调用 spawn_reviewers，直到两者都为 0。严禁把 critic 与复核员混在同一批。
-3. 覆盖复盘与图补查：复核义务清零后发放 1 个 role='critic' 检查真实读码账本与覆盖缺口；若确需补查，发放定向 hunter 后对其新产生的候选再次调用 spawn_reviewers 直到清零。可用 query_subgraph 核对关键候选是否已有 supports/refutes 证据与双门裁决。
+3. 覆盖复盘与图补查：复核义务清零后发放 1 个 role='critic' 检查真实读码账本与覆盖缺口；coverage_status 每次都会返回确定性覆盖账本校验（工具读码账本 × 冻结清单 × 猎查声明 × 候选引用），未读/仅检索文件是缺口，声明与引用不被采信时必须如实列入；若确需补查，发放定向 hunter 后对其新产生的候选再次调用 spawn_reviewers 直到清零。可用 query_subgraph 核对关键候选是否已有 supports/refutes 证据与双门裁决。
 4. 可选动态运行时验证（Docker 沙箱差分，非自证）：对静态 confirmed 中的高价值 Python 候选，可发放 role='reproducer' 子代理（一次 1 个候选，用 context_fact_ids 传入候选 fact_id），让它编写 PoC 和真正的修复补丁负对照并调用 verify_runtime。代码会在加固容器（断网、只读快照、attestation）里验证 PoC trace 真实命中引用代码区间，并在修复版负对照上不触发、无异常栈；只有全过才由代码写入 runtime_validated=true 的 runtime_verification 事实。沙箱不可用会 fail-closed 记录原因，绝不回退宿主执行，也不改变静态 confirmed 口径。
-5. 收口：确认 open_review_obligations 的 unverified_count 与 pending_record_count 均为 0 后调用 finish(summary=中文总结)。needs_validation 残余或动态未验证项会被报告如实披露；若 finish 因未完成双门拒绝而你决定保留未复核残余，必须显式传 residual_risk=true 披露风险。
+5. 收口：确认 open_review_obligations 的 unverified_count 与 pending_record_count 均为 0 后调用 finish(summary=中文总结)。finish 会先做确定性覆盖账本校验：若返回 coverage_ledger_invalid，先调用 coverage_status 查看并处理不一致项（或显式 residual_risk=true 披露残余）；未覆盖缺口与 needs_validation / 动态未验证项会被报告如实披露。若 finish 因未完成双门拒绝而你决定保留未复核残余，必须显式传 residual_risk=true 披露风险。
 """
 
 
@@ -600,10 +601,25 @@ class AgentLoopRunner:
                 f"审计报告摘要 · {status}", report_summary, [],
                 {"run_status": status, "stop_reason": reason or ""},
             )
-            report = build_report(self.store, self.run_id, status, reason, report_summary)
+            coverage_ledger = None
+            try:
+                coverage_ledger = build_coverage_ledger(self.store, self.run_id)
+            except Exception:
+                coverage_ledger = None
+            report = build_report(
+                self.store, self.run_id, status, reason, report_summary,
+                coverage_ledger=coverage_ledger,
+            )
             self.store.finish_run(self.run_id, status, reason, report)
             (self.run_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
             (self.run_dir / "report.md").write_text(report["markdown"], encoding="utf-8")
+            if coverage_ledger is not None:
+                try:
+                    (self.run_dir / LEDGER_FILENAME).write_text(
+                        json.dumps(coverage_ledger, ensure_ascii=False, indent=2), encoding="utf-8",
+                    )
+                except OSError:
+                    pass
             return report
         finally:
             self._close_extensions()
@@ -1352,11 +1368,26 @@ class AgentLoopRunner:
         )
         unread = [f for f in code_files if f not in read_files]
         grep_only = sorted(f for f in touched_files - read_files if f in code_files)
+        try:
+            brief = ledger_brief(build_coverage_ledger(self.store, self.run_id))
+        except Exception:
+            brief = None
         return {
             "ok": True, "code_files": code_files, "read_files": sorted(read_files & set(code_files)),
             "unread_code_files": unread, "grep_only_files": grep_only,
             "total_code_count": len(code_files), "read_count": len(code_files) - len(unread),
-            "note": "read_files 仅统计实际执行过 read_code_slice 的文件，不信任模型自述。",
+            "ledger": {
+                "valid": bool((brief or {}).get("valid")),
+                "complete": bool((brief or {}).get("complete")),
+                "gap_count": int((brief or {}).get("gap_count") or 0),
+                "error_count": int((brief or {}).get("error_count") or 0),
+                "warning_count": int((brief or {}).get("warning_count") or 0),
+                "unsupported_claims": int((brief or {}).get("unsupported_claims") or 0),
+                "errors": (brief or {}).get("errors") or [],
+                "warnings": (brief or {}).get("warnings") or [],
+                "gaps": (brief or {}).get("gaps") or [],
+            } if brief is not None else None,
+            "note": "read_files 仅统计实际执行过 read_code_slice 的文件，不信任模型自述；ledger 为确定性覆盖账本校验（工具账本 × 冻结清单 × 猎查声明 × 候选引用），校验不通过项必须处理后才可干净收尾。",
         }
 
     def _tool_query_graph(self, args: dict) -> dict:
@@ -1635,6 +1666,11 @@ class AgentLoopRunner:
 
     def _exec_finish(self, agent_id: str, summary: str, residual_risk: bool) -> dict:
         summary = summary.strip() or "Lead 结束审计。"
+        ledger_info = None
+        try:
+            ledger_info = ledger_brief(build_coverage_ledger(self.store, self.run_id))
+        except Exception:
+            ledger_info = None
         if not residual_risk:
             all_facts = self._all_facts()
             if self.cfg.require_independent_verification:
@@ -1686,9 +1722,28 @@ class AgentLoopRunner:
                     "open_plan_items": open_plan[:10],
                     "open_questions": open_qs[:10],
                 }
+            # Deterministic coverage-ledger validation: integrity errors block a clean finish.
+            if ledger_info is not None and not ledger_info.get("valid"):
+                errs = ledger_info.get("errors") or []
+                sample = "；".join(
+                    f"{e.get('code')}: {str(e.get('detail') or '')[:180]}" for e in errs[:5]
+                )
+                detail = (
+                    f"覆盖账本校验未通过（{ledger_info.get('error_count', len(errs))} 项不一致）："
+                    + (sample or "请调用 coverage_status 查看")
+                    + "。请先调用 coverage_status 查看并处理账本错误；若确认作为残余保留，需显式传 residual_risk=true。"
+                )
+                self.store.record_step(self.run_id, agent_id, 0, "finish_refused", text=detail)
+                return {
+                    "ok": False, "accepted": False, "error": "coverage_ledger_invalid",
+                    "detail": detail, "coverage_ledger": ledger_info,
+                }
         self._finish_summary = summary
         self._residual_risk = bool(residual_risk)
-        return {"ok": True, "accepted": True, "summary": summary, "residual_risk": self._residual_risk}
+        out = {"ok": True, "accepted": True, "summary": summary, "residual_risk": self._residual_risk}
+        if ledger_info is not None:
+            out["coverage_ledger"] = ledger_info
+        return out
 
     def _tool_spawn_reviewers(self, agent_id: str, role: str, depth: int, is_root: bool, args: dict, finalize_window: bool = False) -> dict:
         all_facts = self._all_facts()

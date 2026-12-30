@@ -98,7 +98,7 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
         _fn("get_fact", "Get full detail of one fact node by fact_id, including its latest verdict.", {
             "fact_id": {"type": "string"},
         }, ["fact_id"]),
-        _fn("coverage_status", "Get real file-coverage status computed from actual read_code_slice tool execution logs.", {}, []),
+        _fn("coverage_status", "Get real file-coverage status from actual read_code_slice/grep_source logs plus deterministic coverage-ledger validation (manifest completeness, hunter claim vs tool log, candidate citation checks, gaps/errors).", {}, []),
     ]
 
     if role in ("lead", "critic", "verifier"):

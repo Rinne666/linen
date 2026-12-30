@@ -557,6 +557,42 @@ class RunManager:
         finally:
             store.close()
 
+    def coverage_ledger(self, run_id: str) -> dict | None:
+        """Build the live deterministic coverage ledger; also validate the stored artifact if present."""
+        from .coverage_ledger import LEDGER_FILENAME, build_coverage_ledger, validate_ledger_against_run
+        db_path = self.runs_root / run_id / "graph.sqlite3"
+        if not db_path.exists():
+            return None
+        store = GraphStore(db_path)
+        try:
+            run = store.get_run(run_id)
+            if not run:
+                return None
+            ledger = build_coverage_ledger(store, run_id)
+            stored_path = self.runs_root / run_id / LEDGER_FILENAME
+            if stored_path.is_file():
+                try:
+                    stored = json.loads(stored_path.read_text(encoding="utf-8"))
+                    sval = validate_ledger_against_run(stored, store, run_id, fresh=ledger)
+                    ledger["stored"] = {
+                        "present": True,
+                        "valid": bool(sval.get("valid")),
+                        "error_count": len(sval.get("errors") or []),
+                        "errors": (sval.get("errors") or [])[:10],
+                        "path": LEDGER_FILENAME,
+                    }
+                except Exception as exc:
+                    ledger["stored"] = {
+                        "present": True, "valid": False, "error_count": 1,
+                        "errors": [{"code": "invalid_stored_ledger", "detail": str(exc)}],
+                        "path": LEDGER_FILENAME,
+                    }
+            else:
+                ledger["stored"] = {"present": False, "valid": None, "error_count": 0, "errors": [], "path": LEDGER_FILENAME}
+            return ledger
+        finally:
+            store.close()
+
     def process(self, run_id: str) -> dict | None:
         db_path = self.runs_root / run_id / "graph.sqlite3"
         if not db_path.exists():
@@ -1114,6 +1150,13 @@ def make_handler(
                         self._json(404, {"detail": "report not ready"})
                     else:
                         self._json(200, rep)
+                    return
+                if len(parts) == 4 and parts[3] == "coverage-ledger":
+                    led = manager.coverage_ledger(run_id)
+                    if led is None:
+                        self._json(404, {"detail": "run not found"})
+                    else:
+                        self._json(200, led)
                     return
                 if len(parts) == 4 and parts[3] == "events":
                     try:

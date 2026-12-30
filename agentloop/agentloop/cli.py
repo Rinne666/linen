@@ -74,6 +74,77 @@ def _cmd_verify_sandbox(args: argparse.Namespace) -> int:
     return 0 if res.get("runtime_validated") else 1
 
 
+def _cmd_coverage_ledger(args: argparse.Namespace) -> int:
+    from .coverage_ledger import build_coverage_ledger, ledger_brief, validate_coverage_ledger, validate_ledger_against_run
+    from .graph import GraphStore
+
+    def _emit(payload: dict) -> None:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+    if args.ledger:
+        try:
+            data = json.loads(Path(args.ledger).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            _emit({"ok": False, "error": f"cannot read ledger JSON: {exc}"})
+            return 2
+        if args.run_id:
+            runs_root = Path(args.runs_root).resolve()
+            db = runs_root / args.run_id / "graph.sqlite3"
+            if not db.is_file():
+                _emit({"ok": False, "error": f"run not found: {args.run_id}"})
+                return 2
+            store = GraphStore(db)
+            try:
+                if store.get_run(args.run_id) is None:
+                    _emit({"ok": False, "error": f"run not found: {args.run_id}"})
+                    return 2
+                val = validate_ledger_against_run(data, store, args.run_id)
+            finally:
+                store.close()
+        else:
+            val = validate_coverage_ledger(data)
+        ok = bool(val.get("valid"))
+        if args.json:
+            _emit({"ok": ok, "mode": "validate-file", "validation": val})
+        else:
+            errs = val.get("errors") or []
+            _emit({
+                "ok": ok, "mode": "validate-file", "valid": ok,
+                "checked_units": val.get("checked_units", 0),
+                "checked_claims": val.get("checked_claims", 0),
+                "checked_candidates": val.get("checked_candidates", 0),
+                "error_count": len(errs), "errors": errs[:10],
+                "warning_count": len(val.get("warnings") or []),
+            })
+        return 0 if ok else 1
+
+    if not args.run_id:
+        _emit({"ok": False, "error": "--run-id is required (or pass --ledger <coverage_ledger.json>)"})
+        return 2
+    runs_root = Path(args.runs_root).resolve()
+    db = runs_root / args.run_id / "graph.sqlite3"
+    if not db.is_file():
+        _emit({"ok": False, "error": f"run not found: {args.run_id}"})
+        return 2
+    store = GraphStore(db)
+    try:
+        if store.get_run(args.run_id) is None:
+            _emit({"ok": False, "error": f"run not found: {args.run_id}"})
+            return 2
+        ledger = build_coverage_ledger(store, args.run_id)
+    finally:
+        store.close()
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.json:
+        _emit(ledger)
+    else:
+        _emit({"ok": bool(ledger["validation"]["valid"]), "mode": "build", **ledger_brief(ledger, max_errors=10, max_gaps=20)})
+    return 0 if ledger["validation"]["valid"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agentloop", description="Graph Agent: recursive subagent-loop audit runtime over an evidence graph")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -141,6 +212,13 @@ def main(argv: list[str] | None = None) -> int:
     p_prune.add_argument("--older-than-days", type=float, default=30.0)
     p_prune.add_argument("--apply", action="store_true", help="Actually move eligible run dirs into <runs_root>/_trash/ (default: dry run)")
 
+    p_cov = sub.add_parser("coverage-ledger", help="Build and validate a run coverage ledger, or validate an existing coverage_ledger.json")
+    p_cov.add_argument("--run-id", default=None, help="Run ID under --runs-root")
+    p_cov.add_argument("--runs-root", default=str(Path(".runs")), help="Runs root directory (default ./.runs)")
+    p_cov.add_argument("--ledger", default=None, help="Validate an existing coverage_ledger.json instead of building from the run")
+    p_cov.add_argument("--out", default=None, help="When building, also write the ledger JSON to this path")
+    p_cov.add_argument("--json", action="store_true", help="Print the full ledger/validation JSON")
+
     p_bench = sub.add_parser("benchmark", help="Run a benchmark suite with the real runner, evaluate, and persist artifacts")
     p_bench.add_argument("--suite", default=None, help="Suite JSON (default agentloop/benchmarks/micro.json)")
     p_bench.add_argument("--out", default=None, help="Output directory (default evaluations/<date>)")
@@ -155,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
     here = Path(__file__).resolve().parent.parent
     repo_root = Path(__file__).resolve().parents[2]
 
+    if args.cmd == "coverage-ledger":
+        return _cmd_coverage_ledger(args)
     if args.cmd == "sandbox-doctor":
         return _cmd_sandbox_doctor(args)
     if args.cmd == "verify-sandbox":

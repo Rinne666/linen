@@ -57,7 +57,7 @@
 - `observation` / `note`（攻击面、调用链观察）
 - `candidate`（候选漏洞，含 `severity` / `cwe` / `citations`）
 - `verdict`（静态裁决，`meta.gate` ∈ `candidate_review` | `record_review`，`decision` ∈ `supported` | `rejected` | `unresolved`）
-- `coverage`（critic 覆盖复盘）与 `coverage_unit`（代码按 `file_reads` 账本自动写入，模型不可伪造）
+- `coverage`（critic 覆盖复盘）与 `coverage_unit`（代码按 `file_reads` 账本自动写入，模型不可伪造）；每次运行另由 `coverage_ledger.py` 从清单 + 工具访问日志 + 声明 + 候选引用确定性生成 `coverage_ledger.json` 并校验（错误阻断干净 `finish`，缺口作为残余披露）
 - `summary`（收尾摘要）
 - `runtime_verification`（**仅代码写入**：`verify_runtime` 的结果与证据 artifact SHA-256，模型通过 `report_fact` 无法写入该类型）
 
@@ -122,7 +122,7 @@
 
 ## 8. 测试分层
 
-- `make test`（默认离线）：210 个测试，207 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
+- `make test`（默认离线）：218 个测试，215 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
 - `make test-docker`（`AGENTLOOP_DOCKER_TESTS=1`）：在真实 Docker 上运行 shipped `sqli_diff.json` CLI、直接差分三反例（有效 PoC / 自印 marker / 崩溃补丁）以及完整多代理静态审计（测试专用 `tests/scripted_backend.py` 确定性模型替身）+ reproducer 角色运行时验证闭环，并断言无残留 `agentloop-sbx` 容器。
 
 

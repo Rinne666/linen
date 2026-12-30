@@ -31,7 +31,7 @@ graph.sqlite3 (append-only events     Content-addressed artifacts
 ```bash
 cd /path/to/repo
 
-# 1) 跑离线测试（207 项通过 + 3 项真实 Docker 测试默认跳过，共 210 项，约 25s）
+# 1) 跑离线测试（215 项通过 + 3 项真实 Docker 测试默认跳过，共 218 项，约 25s）
 make test
 
 # 2) 启动 Web 控制台（/ 统一控制台；项目工作台已并入 #/workbench，旧 /workbench 自动 302）
@@ -146,12 +146,21 @@ PYTHONPATH=agentloop python3 -m agentloop score \
 4. 必填非空 `fixed_files` 修复负对照（快照中 `.py` 文件、AST 可解析、有改动）：跑**完全相同的 PoC** 后不触发成功预期，**stderr 无 `Traceback`**，退出码 `0..125`，无超时/OOM，并且 trace **仍执行到引用邻域（±15 行）**（防止靠把模块改崩或跳过目标函数伪装成修复）。违反判 `invalid_negative_control`；两版都触发判 `not_discriminative`。
 5. 报告对每个候选取**最新一次**代码写入的 `runtime_verification` 事实（`latest attempt wins`，不能挑历史上碰巧成功的一次），且校验作者为独立 `reproducer` 代理。全部证据（PoC 与补丁全文、stdout/stderr、receipt、trace、result）按 SHA-256 存于 `run_dir/artifacts/`，可通过 `GET /api/runs/{id}/artifact/{sha256}` 下载复核。
 
+### 5. 覆盖账本校验（六阶段审计基础）
+- 每次运行由 `agentloop/coverage_ledger.py` 从**运行证据**确定性生成 `coverage_ledger.json`（不是模型自述）：冻结快照清单 × 实际工具访问日志（`read_code_slice` / `grep_source`）× 猎查 `coverage_unit` 声明 × 候选引用。
+- 每个代码文件是一条账本单元，状态为 `read` / `grep_only` / `unread`，并记录读过它的代理、命中候选与引用计数；未读或仅检索的文件进入 `gaps`。
+- 校验器（`validate_coverage_ledger` / `validate_ledger_against_run`）检查：清单完整性（缺文件/未知文件/重复）、工具账本与单元状态/归属是否一致、猎查声明是否超出该代理真实读过的路径、候选引用是否在清单内且行号合法、汇总数字是否与单元重算一致；结构化/证据不一致记为 `errors`（账本无效），"引用指向未读文件"记为 `warnings`。
+- `coverage_status` 工具同时返回账本校验结果；`finish` 在账本存在 `errors` 时拒绝干净收尾（`coverage_ledger_invalid`），可用 `residual_risk=true` 显式披露残余；未覆盖缺口作为残余如实披露，不等于“审计完整”。
+- 报告 JSON（`coverage_ledger` / `metrics.coverage_ledger` / `metrics.coverage.ledger_valid`）与 Markdown「覆盖账本校验」行、控制台运行详情「覆盖账本与文件清单」都会展示校验状态、缺口与错误；运行结束后账本落盘到 `<run_dir>/coverage_ledger.json`。
+- 接口与命令：`GET /api/runs/{id}/coverage-ledger`（同时校验落盘账本与实时证据是否一致）；`python3 -m agentloop coverage-ledger --run-id <id> [--runs-root .runs] [--json] [--out path]`；`python3 -m agentloop coverage-ledger --ledger <coverage_ledger.json> [--run-id <id>]`（校验已有账本，失败退出码 1）。
+
 ## HTTP API 摘要
 
 - `GET /api/health`、`GET /api/config`、`GET /api/sandbox/doctor`（只读体检，不执行容器作业）
 - `GET /api/projects`、`POST /api/projects`、`GET/PATCH/DELETE /api/projects/{pid}`（或 `POST .../update`、`POST .../delete`）
 - `POST /api/projects/{pid}/runs`：在该项目下发起一轮审计，继承项目默认配置（`config` 请求字段优先级最高）
 - `GET /api/runs`、`POST /api/runs`（未显式传 `backend` 时默认 `openai`；必须配置真实模型凭据）
+- `GET /api/runs/{id}/coverage-ledger`（确定性覆盖账本 + 校验结果；若已落盘则同时报告落盘账本是否与证据一致）
 - `POST /api/runs/{id}/stop`：取消并向子代理树传播
 - `GET /api/runs/{id}/graph?since_seq=`、`/process`、`/replay`、`/report`
 - `GET /api/runs/{id}/events?since_seq=&limit=`：前向分页原始事件账本（会话记录 / 事件视图，避免 400 条快照截断）
@@ -173,7 +182,7 @@ PYTHONPATH=agentloop python3 -m agentloop score \
 ## 测试
 
 ```bash
-make test          # 离线：210 项测试（207 通过 + 3 Docker 默认跳过），不调用模型；-W error::ResourceWarning
+make test          # 离线：218 项测试（215 通过 + 3 Docker 默认跳过），不调用模型；-W error::ResourceWarning
 make test-docker   # 真实 Docker：3 项差分 E2E 集成测试（需本地镜像与 daemon）
 ```
 

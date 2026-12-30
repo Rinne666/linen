@@ -555,6 +555,21 @@ class GraphStore:
         touched = {r["file"] for r in rows}
         return read_files, touched
 
+    def file_access_map(self, run_id: str) -> dict[str, dict[str, list[str]]]:
+        """Return {file: {"read": [agent_id...], "grep": [agent_id...]}} from the tool access log."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT file, action, agent_id FROM file_reads WHERE run_id=? ORDER BY file, action, agent_id",
+                (run_id,),
+            ).fetchall()
+        out: dict[str, dict[str, list[str]]] = {}
+        for r in rows:
+            action = "read" if r["action"] == "read" else "grep"
+            bucket = out.setdefault(r["file"], {"read": [], "grep": []})
+            if r["agent_id"] not in bucket[action]:
+                bucket[action].append(r["agent_id"])
+        return out
+
     def count_agents(self, run_id: str) -> int:
         with self._lock:
             r = self._conn.execute(

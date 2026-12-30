@@ -12,6 +12,7 @@ from .gates import (
 from .redact import redact_text
 from .telemetry import aggregate_agent_telemetry
 from .runtime import CODE_EXTS
+from .coverage_ledger import build_coverage_ledger, ledger_brief
 
 
 def _latest_runtime_by_candidate(facts: list[dict]) -> dict[str, dict]:
@@ -24,9 +25,18 @@ def _latest_runtime_by_candidate(facts: list[dict]) -> dict[str, dict]:
     return out
 
 
-def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_summary: str) -> dict:
+def build_report(
+    store, run_id: str, status: str, stop_reason: str | None, lead_summary: str,
+    coverage_ledger: dict | None = None,
+) -> dict:
     lead_summary = redact_text(lead_summary or "")
     run = store.get_run(run_id) or {}
+    if coverage_ledger is None:
+        try:
+            coverage_ledger = build_coverage_ledger(store, run_id)
+        except Exception:
+            coverage_ledger = None
+    ledger_info = ledger_brief(coverage_ledger) if isinstance(coverage_ledger, dict) else None
     cfg = run.get("config") or {}
     require_record_review = bool(cfg.get("require_record_review", True))
     agents = store.list_nodes(run_id, "agent")
@@ -184,6 +194,22 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
         1 for items in buckets.values() for it in items
         for cf in it.get("conflicts", []) if not cf.get("resolved")
     )
+    if ledger_info is not None:
+        metrics["coverage_ledger"] = {
+            "schema_version": ledger_info.get("schema_version"),
+            "valid": bool(ledger_info.get("valid")),
+            "complete": bool(ledger_info.get("complete")),
+            "error_count": int(ledger_info.get("error_count") or 0),
+            "warning_count": int(ledger_info.get("warning_count") or 0),
+            "gap_count": int(ledger_info.get("gap_count") or 0),
+            "unsupported_claims": int(ledger_info.get("unsupported_claims") or 0),
+            "errors": ledger_info.get("errors") or [],
+            "warnings": ledger_info.get("warnings") or [],
+            "ledger_file": "coverage_ledger.json",
+        }
+        metrics["coverage"]["ledger_valid"] = bool(ledger_info.get("valid"))
+        metrics["coverage"]["ledger_complete"] = bool(ledger_info.get("complete"))
+        metrics["coverage"]["ledger_gap_count"] = int(ledger_info.get("gap_count") or 0)
     lead_agent = next((a for a in agents if a.get("role") == "lead"), {})
     conv = convergence_assessment(
         facts, require_record_review=require_record_review,
@@ -216,6 +242,7 @@ def build_report(store, run_id: str, status: str, stop_reason: str | None, lead_
         "plan_items": plan_items,
         "open_questions": all_q,
         "coverage": metrics["coverage"],
+        "coverage_ledger": ledger_info,
         "convergence": conv,
         "metrics": metrics,
         "markdown": markdown,
@@ -233,6 +260,21 @@ def _render_markdown(status: str, stop_reason: str | None, lead_summary: str, bu
         f"- Lead 总结：{lead_summary or '—'}",
         "",
     ]
+    lg = m.get("coverage_ledger") or {}
+    if lg:
+        if not lg.get("valid"):
+            errs = lg.get("errors") or []
+            err_text = "；".join(
+                f"{e.get('code')}: {str(e.get('detail') or '')[:120]}" for e in errs[:3]
+            )
+            line = f"- 覆盖账本校验：未通过（{lg.get('error_count', 0)} 项不一致）" + (f"：{err_text}" if err_text else "")
+        elif lg.get("complete"):
+            line = "- 覆盖账本校验：通过（全部代码文件已精读）"
+        else:
+            line = f"- 覆盖账本校验：通过（覆盖不完整：{lg.get('gap_count', 0)} 个未精读文件缺口，已如实计入边界）"
+        if lg.get("warning_count"):
+            line += f"；警告 {lg.get('warning_count')} 项"
+        lines.insert(5, line)
     sections = [
         ("confirmed", "双重复核确认（candidate_review + record_review 静态确认；动态结论见各项 runtime_validated）"),
         ("needs_validation", "复核未决（needs_validation，缺上游/可达性观察）"),
