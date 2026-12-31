@@ -8,6 +8,7 @@ WORKDIR /app
 ENV PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 
 COPY agentloop/agentloop ./agentloop
+COPY agentloop/skills ./skills
 COPY agentloop/examples ./examples
 
 RUN mkdir -p /data/runs
