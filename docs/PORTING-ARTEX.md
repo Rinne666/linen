@@ -1,6 +1,6 @@
 # ARTEX → agentloop 移植契约
 
-口径：源 = `ARTEX`（AGPL-3.0，参考只读副本 `/tmp/artex-read`），目标 = 本仓库 `agentloop`（AGPL-3.0，纯 Python stdlib）。
+口径：源 = ARTEX 参考实现（AGPL-3.0，只读参考副本），目标 = 本仓库 `agentloop`（AGPL-3.0，纯 Python stdlib）。
 不引入 Go/Node/PostgreSQL 运行时；只移植机制与信息架构。
 
 ## 层映射

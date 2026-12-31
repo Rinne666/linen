@@ -1,7 +1,7 @@
 {
   "schema_version": "agentloop-eval-v1",
   "generated_at": "2026-12-28T00:03:56+0800",
-  "suite": "/path/to/repo/agentloop/benchmarks/micro.json",
+  "suite": "agentloop/benchmarks/micro.json",
   "model": "(backend default)",
   "entries": [
     {
