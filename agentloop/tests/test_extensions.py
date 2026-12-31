@@ -485,7 +485,7 @@ class RunnerExtensionTests(unittest.TestCase):
             run_id, "extension test", SAMPLE_TARGET, self.tmp / "runs" / run_id,
             backend_name="openai", backend=backend, skills_root=self.skills_root,
             mcp_config=self.mcp_cfg, plugins_root=self.plugins_root,
-            config={},
+            config={"require_phase_obligations": False},
         )
 
     def test_runner_injects_skill_brief_and_mcp_tools_only_for_allowed_roles(self):

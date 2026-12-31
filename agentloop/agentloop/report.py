@@ -7,7 +7,8 @@ import time
 
 from .gates import (
     candidate_review_pair, convergence_assessment, evaluate_candidate, latest_questions, latest_plan_items,
-    open_plan_items, open_questions, verdict_conflicts,
+    open_plan_items, open_questions, verdict_conflicts, phase_obligations, phase_obligations_brief,
+    normalize_gate,
 )
 from .redact import redact_text
 from .telemetry import aggregate_agent_telemetry
@@ -44,6 +45,17 @@ def build_report(
     manifest = run.get("manifest") or {}
 
     candidates = [f for f in facts if f.get("fact_type") == "candidate"]
+    po_full = phase_obligations(facts, require_record_review)
+    po_brief = phase_obligations_brief(facts, require_record_review)
+    facts_by_id = {f["id"]: f for f in facts}
+    final_by_cand = {}
+    for ev in (po_full.get("final_verify") or {}).get("evidence") or []:
+        fv_node = facts_by_id.get(ev["fact_id"]) or {}
+        final_by_cand[ev["candidate_fact_id"]] = {
+            "fact_id": ev["fact_id"], "decision": ev["decision"],
+            "title": fv_node.get("title"), "detail": fv_node.get("detail"),
+            "author_agent_id": fv_node.get("author_agent_id"), "seq": fv_node.get("seq"),
+        }
     rt_by_cand = _latest_runtime_by_candidate(facts)
     rt_counts: dict[str, int] = {}
     for f in facts:
@@ -57,8 +69,7 @@ def build_report(
         v = t2 or t1
         verdict_history = [
             {
-                "fact_id": vf["id"], "gate": (vf.get("meta") or {}).get("gate")
-                or ("record_review" if vf.get("author_role") == "record_verifier" else "candidate_review"),
+                "fact_id": vf["id"], "gate": normalize_gate((vf.get("meta") or {}).get("gate"), vf.get("author_role") or ""),
                 "decision": (vf.get("meta") or {}).get("decision"),
                 "author_agent_id": vf.get("author_agent_id"),
                 "arbitrates_fact_id": (vf.get("meta") or {}).get("arbitrates_fact_id"),
@@ -119,6 +130,7 @@ def build_report(
             "record_gate": (
                 {"fact_id": t2["id"], "decision": t2["meta"]["decision"], "detail": t2["detail"]} if t2 else None
             ),
+            "final_verification": final_by_cand.get(c["id"]),
             "verdict": (
                 {"fact_id": v["id"], "decision": v["meta"]["decision"], "title": v["title"], "detail": v["detail"], "author_agent_id": v.get("author_agent_id")}
                 if v else None
@@ -177,6 +189,7 @@ def build_report(
             "unread_code_files": unread_code, "coverage_pct": coverage_pct,
         },
         "assumption_space_exhaustiveness": "not_proven",
+        "phase_obligations": po_brief,
     }
 
     all_q = latest_questions(facts)
@@ -243,6 +256,7 @@ def build_report(
         "open_questions": all_q,
         "coverage": metrics["coverage"],
         "coverage_ledger": ledger_info,
+        "phase_obligations": po_brief,
         "convergence": conv,
         "metrics": metrics,
         "markdown": markdown,
@@ -257,6 +271,13 @@ def _render_markdown(status: str, stop_reason: str | None, lead_summary: str, bu
         f"- 子代理实例：{m['agents_total']} 个（最大委派深度 {m['max_depth']}），Token 合计 {m['tokens']['total']}，引用门禁拦截 {m['citation_rejections']} 次",
         f"- 代码文件精读覆盖：{m['coverage']['code_files_read']}/{m['coverage']['code_files_total']}（{m['coverage']['coverage_pct']}%），依据实际 `read_code_slice` 账本",
         f"- 收敛评估：converged={m.get('convergence', {}).get('converged')}（{', '.join(m.get('convergence', {}).get('reasons') or [])}）",
+        (
+            "- 阶段义务："
+            f"侦察={m.get('phase_obligations', {}).get('recon', '—')} · "
+            f"覆盖复盘={m.get('phase_obligations', {}).get('critic', '—')} · "
+            f"独立终验={m.get('phase_obligations', {}).get('final_verify', '—')}"
+            f"（未完成：{', '.join(m.get('phase_obligations', {}).get('open_phases') or []) or '无'}）"
+        ),
         f"- Lead 总结：{lead_summary or '—'}",
         "",
     ]

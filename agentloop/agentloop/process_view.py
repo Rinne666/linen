@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .gates import evaluate_candidate
+from .gates import evaluate_candidate, phase_obligations, phase_obligations_brief, normalize_gate
 from .runtime import CODE_EXTS
 
 STAGE_DEFS = [
@@ -30,13 +30,19 @@ STAGE_DEFS = [
 # Must mirror STAGES.factTypes / intentTypes in audit-radial.js (including our snapshot extension).
 STAGE_FACT_TYPES = {
     "snapshot": ["source_snapshot"],
-    "recon": ["architecture_map", "skill_recon", "recon_summary"],
+    "recon": ["architecture_map", "skill_recon", "recon_summary", "phase_recon"],
     "coverage": ["skill_scope_plan", "coverage_plan", "coverage_unit", "coverage_gap", "consumer_chain_plan"],
     "hunt": ["candidate_finding", "hypothesis", "hypothesis_batch", "chain_beacon", "ledger_claim", "ledger_refutation"],
-    "critic": ["coverage_critic"],
+    "critic": ["coverage_critic", "phase_critic"],
     "candidate_review": ["finding_record"],
-    "record_review": ["finding_replacement", "finding_verified", "finding_dropped", "reproduction", "negative_control"],
+    "record_review": ["finding_replacement", "finding_verified", "finding_dropped", "reproduction", "negative_control",
+                       "final_verification", "phase_final_verify"],
     "report": ["skill_audit_summary", "audit_summary"],
+}
+PHASE_RADIAL_TYPES = {
+    "recon": "phase_recon",
+    "critic": "phase_critic",
+    "final_verify": "phase_final_verify",
 }
 STAGE_INTENT_TYPES = {
     "snapshot": [],
@@ -51,7 +57,8 @@ STAGE_INTENT_TYPES = {
 
 ROLE_LABEL = {
     "lead": "主控", "recon": "侦察", "hunter": "猎查", "trace": "追踪",
-    "verifier": "初核", "record_verifier": "终核", "critic": "复盘", "reproducer": "复现",
+    "verifier": "初核", "record_verifier": "终核", "final_verifier": "终验",
+    "critic": "复盘", "reproducer": "复现",
 }
 
 ROLE_STAGE = {
@@ -61,6 +68,7 @@ ROLE_STAGE = {
     "critic": "critic",
     "verifier": "candidate_review",
     "record_verifier": "record_review",
+    "final_verifier": "record_review",
     "reproducer": "record_review",
 }
 
@@ -70,7 +78,7 @@ def clean_mission(m: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"(ROLE_STAGE:[a-z-]+|trace_symbol:[A-Za-z0-9_]+)\s*", "", str(m or ""))).strip()
 
 
-def radial_fact_type(node: dict) -> tuple[str, str | None, str | None]:
+def radial_fact_type(node: dict, phases: dict | None = None) -> tuple[str, str | None, str | None]:
     """Return (radial_type, verdict, verdict_label) compatible with STAGES & outcome rules."""
     ft = node.get("fact_type")
     meta = node.get("meta") or {}
@@ -78,6 +86,16 @@ def radial_fact_type(node: dict) -> tuple[str, str | None, str | None]:
 
     if ft == "source_snapshot":
         return "source_snapshot", None, "冻结"
+    if ft == "phase_obligation":
+        phase = str(meta.get("phase") or "")
+        rtype = PHASE_RADIAL_TYPES.get(phase, "phase_obligation")
+        info = (phases or {}).get(phase) if isinstance(phases, dict) else None
+        if isinstance(info, dict):
+            met = bool(info.get("met"))
+            if met and info.get("vacuous"):
+                return rtype, "vacuous", "无需终验"
+            return rtype, ("verified" if met else "pending"), ("已完成" if met else "待完成")
+        return rtype, None, "阶段义务"
     if ft == "observation":
         return ("architecture_map", None, "侦察") if role == "recon" else ("hypothesis", None, "追踪")
     if ft == "coverage":
@@ -92,8 +110,14 @@ def radial_fact_type(node: dict) -> tuple[str, str | None, str | None]:
         label = "运行时确认" if ok else ("沙箱不可用" if rv == "sandbox_unavailable" else "运行时未通过")
         return "reproduction", ("verified" if ok else "needs_validation"), label
     if ft == "verdict":
-        gate = meta.get("gate") or ("record_review" if role == "record_verifier" else "candidate_review")
+        gate = normalize_gate(meta.get("gate"), role)
         dec = meta.get("decision")
+        if gate == "final_review":
+            if dec == "supported":
+                return "final_verification", "final_verified", "终验通过"
+            if dec == "rejected":
+                return "final_verification", "final_rejected", "终验驳回"
+            return "final_verification", "final_unresolved", "终验未决"
         if gate == "record_review":
             if dec == "supported":
                 return "finding_verified", "verified", "终审确认"
@@ -115,20 +139,52 @@ def radial_fact_type(node: dict) -> tuple[str, str | None, str | None]:
     return "note", None, "记录"
 
 
-def to_radial_fact(node: dict) -> dict:
-    rtype, verdict, vlabel = radial_fact_type(node)
+def _phase_obligation_description(node: dict, info: dict) -> str:
+    base = str(node.get("detail") or node.get("title") or "")
+    if info.get("met") and info.get("vacuous"):
+        status = "无需终验（当前没有 confirmed 候选）"
+    else:
+        status = "已完成（met）" if info.get("met") else "待完成（open）"
+    extra = ""
+    phase = str(info.get("phase") or "")
+    if phase == "recon":
+        extra = f"当前依据：{int(info.get('evidence_count') or 0)} 条 recon 观察事实。"
+    elif phase == "critic":
+        extra = f"当前依据：{int(info.get('evidence_count') or 0)} 条 critic coverage 事实。"
+    elif phase == "final_verify":
+        extra = (
+            f"当前依据：confirmed={int(info.get('required_count') or 0)}，"
+            f"已终验={int(info.get('settled_count') or 0)}（verified={int(info.get('verified_count') or 0)}），"
+            f"缺终验={len(info.get('missing_candidate_ids') or [])}。"
+        )
+    return f"{base}\n\n当前状态：{status}。{extra}"
+
+
+def to_radial_fact(node: dict, phases: dict | None = None) -> dict:
+    rtype, verdict, vlabel = radial_fact_type(node, phases)
     meta = dict(node.get("meta") or {})
     title = node.get("title") or node.get("label") or node["id"]
+    description = node.get("detail") or title
+    status = "triaged"
+    derived_status = None
+    if node.get("fact_type") == "phase_obligation" and isinstance(phases, dict):
+        phase = str(meta.get("phase") or "")
+        info = phases.get(phase)
+        if isinstance(info, dict):
+            description = _phase_obligation_description(node, info)
+            status = "met" if info.get("met") else "open"
+            meta["phase_status"] = info.get("status")
+            meta["phase_met"] = bool(info.get("met"))
     return {
         "id": node["id"],
         "type": rtype,
         "title": title,
         "display_title": title,
-        "description": node.get("detail") or title,
+        "description": description,
         "verdict": verdict,
         "verdict_label": vlabel,
-        "status": "triaged",
-        "derived_status": None,
+        "status": status,
+        "derived_status": derived_status,
         "evidence": json.dumps(node.get("citations") or [], ensure_ascii=False),
         "proof": {"claim_kind": "agentloop", "attributes": meta},
         "fact_type": node.get("fact_type"),
@@ -144,7 +200,8 @@ def agent_to_intent(a: dict) -> dict:
     r = a.get("role")
     itype = {
         "recon": "recon", "hunter": "hunt", "trace": "hunt", "critic": "coverage-critic",
-        "verifier": "verify-candidate", "record_verifier": "verify-record", "reproducer": "reproduction",
+        "verifier": "verify-candidate", "record_verifier": "verify-record",
+        "final_verifier": "verify-record", "reproducer": "reproduction",
     }.get(r)
     return {
         "id": "it_" + a["id"],
@@ -259,8 +316,10 @@ def build_process_payload(store, run_id: str) -> dict | None:
     for f in facts:
         facts_by_author.setdefault(f.get("author_agent_id"), []).append(f["id"])
 
-    radial_facts = [to_radial_fact(f) for f in facts]
-    _attach_derived_status(radial_facts, facts, bool((run.get("config") or {}).get("require_record_review", True)))
+    require_record_review = bool((run.get("config") or {}).get("require_record_review", True))
+    phases = phase_obligations(facts, require_record_review)
+    radial_facts = [to_radial_fact(f, phases) for f in facts]
+    _attach_derived_status(radial_facts, facts, require_record_review)
     intents = []
     subagents = []
     for a in agents:
@@ -284,6 +343,7 @@ def build_process_payload(store, run_id: str) -> dict | None:
     )
     skill_usage = skill_usage_for_run(store, run_id)
     audit["skills"] = skill_usage
+    audit["phase_obligations"] = phase_obligations_brief(facts, require_record_review)
     return {"project": proj, "auditProcess": audit, "skills": skill_usage, "run": {
         "run_id": run_id, "status": run.get("status"), "stop_reason": run.get("stop_reason"),
         "created_at": run.get("created_at"), "finished_at": run.get("finished_at"),
@@ -382,8 +442,10 @@ def build_replay_payload(store, run_id: str, max_frames: int = 96) -> dict | Non
     def snapshot(seq: int, note: str, ts: float):
         ms = max(0, int((ts - t0) * 1000))
         ordered_raw = sorted(facts.values(), key=lambda x: x.get("seq", 0))
-        radial_facts = [to_radial_fact(f) for f in ordered_raw]
-        _attach_derived_status(radial_facts, ordered_raw, bool((run.get("config") or {}).get("require_record_review", True)))
+        require_rr = bool((run.get("config") or {}).get("require_record_review", True))
+        phases = phase_obligations(ordered_raw, require_rr)
+        radial_facts = [to_radial_fact(f, phases) for f in ordered_raw]
+        _attach_derived_status(radial_facts, ordered_raw, require_rr)
         intents, subagents = [], []
         for a in sorted(agents.values(), key=lambda x: x.get("seq", 0)):
             if a.get("role") == "lead" or not a.get("parent_id"):

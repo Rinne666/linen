@@ -232,7 +232,7 @@ class SemanticGraphTests(BaseRunnerCase):
 
 class ReviewObligationDispatchTests(BaseRunnerCase):
     def test_spawn_reviewers_auto_waves_close_both_gates_and_finish(self):
-        r = self.make_runner()
+        r = self.make_runner(require_phase_obligations=False)
         cids = [self.add_hunter_candidate(r, f"ag_h{i}", f"SQLi candidate {i}", cite=CAND_CITES[i]) for i in range(3)]
         self.assertEqual(review_obligations(r.store.list_nodes(r.run_id, "fact"))["total_open"], 3)
 
@@ -266,13 +266,31 @@ class ReviewObligationDispatchTests(BaseRunnerCase):
         self.assertEqual(w2["open_review_obligations"]["unverified_count"], 0)
         self.assertEqual(w2["open_review_obligations"]["pending_record_count"], 0)
 
+        self.assertEqual(w2["open_review_obligations"]["final_review_count"], 3)
+
+        # Wave 3 with gate=auto picks final_review and dispatches fresh final_verifiers
+        roles_seen.clear()
         w3 = r._exec_tool(r.lead_agent_id, "lead", 0, True, "spawn_reviewers", {"gate": "auto"}, [])
-        self.assertEqual(w3["spawned"], 0)
+        self.assertEqual(w3["gate"], "final_review")
+        self.assertTrue(roles_seen)
+        self.assertTrue(all(role == "final_verifier" for role, _ in roles_seen))
+        self.assertEqual(w3["open_review_obligations"]["final_review_count"], 0)
+
+        w4 = r._exec_tool(r.lead_agent_id, "lead", 0, True, "spawn_reviewers", {"gate": "auto"}, [])
+        self.assertEqual(w4["spawned"], 0)
         fin2 = r._exec_finish(r.lead_agent_id, "done", False)
         self.assertTrue(fin2["accepted"])
         facts = r.store.list_nodes(r.run_id, "fact")
         for cid in cids:
             self.assertEqual(evaluate_candidate(r.store.get_node(r.run_id, cid), facts, True), "confirmed")
+            finals = [
+                f for f in facts
+                if f.get("fact_type") == "verdict"
+                and (f.get("meta") or {}).get("target_fact_id") == cid
+                and (f.get("meta") or {}).get("gate") == "final_review"
+            ]
+            self.assertEqual(len(finals), 1)
+            self.assertEqual(finals[0]["author_role"], "final_verifier")
 
     def test_spawn_reviewers_clamps_batch_size_and_preserves_leftover_obligations(self):
         r = self.make_runner()
@@ -294,13 +312,14 @@ class ReviewObligationDispatchTests(BaseRunnerCase):
         self.assertEqual(sorted(seen), [1, 2])
         brief = w1["open_review_obligations"]
         waves = 0
-        while brief["unverified_count"] or brief["pending_record_count"]:
-            self.assertLess(waves, 6, f"obligations failed to converge: {brief}")
+        while brief["unverified_count"] or brief["pending_record_count"] or brief["final_review_count"]:
+            self.assertLess(waves, 8, f"obligations failed to converge: {brief}")
             w = r._exec_tool(r.lead_agent_id, "lead", 0, True, "spawn_reviewers", {"gate": "auto"}, [])
             brief = w["open_review_obligations"]
             waves += 1
-        self.assertEqual(brief, {"unverified_count": 0, "pending_record_count": 0, "needs_tiebreak_count": 0,
-                                 "unverified_sample_ids": [], "pending_record_sample_ids": [], "needs_tiebreak_sample_ids": []})
+        self.assertEqual(brief, {"unverified_count": 0, "pending_record_count": 0, "final_review_count": 0,
+                                 "needs_tiebreak_count": 0, "unverified_sample_ids": [], "pending_record_sample_ids": [],
+                                 "final_review_sample_ids": [], "needs_tiebreak_sample_ids": []})
 
     def test_role_boundaries_on_new_tools(self):
         r = self.make_runner()

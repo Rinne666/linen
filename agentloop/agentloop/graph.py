@@ -21,12 +21,13 @@ import threading
 import time
 import uuid
 
-from .gates import evaluate_candidate
+from .gates import evaluate_candidate, normalize_gate
 from .redact import redact_data
 
 FACT_TYPES = {
     "observation", "candidate", "verdict", "coverage", "note", "source_snapshot",
     "coverage_unit", "summary", "runtime_verification", "plan", "open_question",
+    "phase_obligation",
 }
 VERDICT_DECISIONS = {"supported", "rejected", "unresolved"}
 SEMANTIC_LINK_RELATIONS = frozenset({"supports", "refutes", "derived_from", "traces_to", "covers", "arbitrates"})
@@ -814,7 +815,7 @@ class GraphStore:
                 item["cwe"] = meta.get("cwe")
             elif ft == "verdict":
                 item["decision"] = meta.get("decision")
-                item["gate"] = meta.get("gate") or ("record_review" if n.get("author_role") == "record_verifier" else "candidate_review")
+                item["gate"] = normalize_gate(meta.get("gate"), n.get("author_role") or "")
                 item["target_fact_id"] = meta.get("target_fact_id")
             elif ft == "runtime_verification":
                 item["runtime_validated"] = bool(meta.get("runtime_validated"))

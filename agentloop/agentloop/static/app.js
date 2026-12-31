@@ -148,6 +148,7 @@
   function navKeyFor(resolved) {
     if (resolved.view === "overview" || resolved.view === "run") return "overview";
     if (resolved.view === "workbench") return "workbench";
+    if (resolved.view === "graph") return "graph";
     if (resolved.view === "compare") return "compare";
     if (resolved.view === "tools") return "tools";
     if (resolved.view === "skills") return "skills";
@@ -223,16 +224,23 @@
     if (head === "compare") {
       return { view: "compare", params: {}, root: "compare" };
     }
+    if (head === "graph") {
+      return { view: "graph", params: {
+        project: route.query.get("project") || "",
+        run: route.query.get("run") || "",
+        view: route.query.get("view") === "timeline" ? "timeline" : "radial",
+      }, root: "graph" };
+    }
     if (head === "workbench") {
       return { view: "workbench", params: {
-        tab: route.query.get("tab") === "graph" ? "graph" : "projects",
+        tab: "projects",
         project: route.query.get("project") || "",
         run: route.query.get("run") || "",
         action: route.query.get("new") === "1" ? "new" : "",
       }, root: "workbench" };
     }
     if (head === "findings") {
-      return { view: "findings", params: { runId: p[1] ? decodeURIComponent(p[1]) : null, q: route.query.get("q") || "", fact: route.query.get("fact") || "" }, root: "findings" };
+      return { view: "findings", params: { runId: p[1] ? decodeURIComponent(p[1]) : null, project: route.query.get("project") || "", q: route.query.get("q") || "", fact: route.query.get("fact") || "" }, root: "findings" };
     }
     if (head === "settings") {
       if (p[1] === "tools") return { view: "tools", params: {}, root: "tools" };
@@ -262,13 +270,34 @@
     if (!resolved) { location.hash = "#/runs"; return; }
     var view = Views[resolved.view];
     var root = document.getElementById("viewRoot");
-    if (!view || !root) return;
+    if (!root) return;
+    if (!view) {
+      // A missing view module must never leave a blank page or the previous page behind.
+      root.replaceChildren(
+        h("div", { class: "panel error-panel" },
+          h("div", { class: "panel-b" },
+            h("h3", { text: "页面模块未加载" }),
+            h("p", { text: "视图「" + resolved.view + "」的脚本没有加载成功：服务进程可能仍是改动前的旧进程，或浏览器缓存了旧静态文件。请重启控制台服务后强制刷新页面。" })
+          )
+        )
+      );
+      return;
+    }
     if (currentCleanup) {
       try { currentCleanup(); } catch (e) { /* ignore */ }
       currentCleanup = null;
     }
     closeDrawer();
     root.replaceChildren();
+    // Paint a loading state synchronously: the previous page must never linger and a
+    // direct load of a deep link must never show an empty shell.
+    var loadingBox = h("div", { class: "panel" },
+      h("div", { class: "state-box" },
+        h("div", { class: "state-title", text: "正在加载…" }),
+        h("div", { class: "state-desc", text: "正在读取该页面的数据。" })
+      )
+    );
+    root.appendChild(loadingBox);
     var title = typeof view.title === "function" ? view.title(resolved.params) : (view.title || resolved.view);
     var crumb = document.getElementById("crumbTitle");
     if (crumb) crumb.textContent = title;
@@ -332,9 +361,9 @@
     try {
       var sb = null;
       try { sb = JSON.parse(sessionStorage.getItem("agentloop_sandbox_health") || "null"); } catch (e) { sb = null; }
-      if (!sb) { setNavBadge("sandbox", "未体检", ""); issues.push({ text: "沙盒未体检", cls: "warn" }); }
+      if (!sb) { setNavBadge("sandbox", "未体检", ""); issues.push({ text: "沙箱未体检", cls: "warn" }); }
       else if (sb.ready) setNavBadge("sandbox", "就绪", "ok");
-      else { setNavBadge("sandbox", "不可用", "bad"); issues.push({ text: "沙盒不可用", cls: "bad" }); }
+      else { setNavBadge("sandbox", "不可用", "bad"); issues.push({ text: "沙箱不可用", cls: "bad" }); }
     } catch (e) { /* ignore */ }
     try {
       var health = await api("/api/providers/health");
@@ -388,14 +417,6 @@
     var refreshBtn = document.getElementById("refreshBtn");
     if (refreshBtn) refreshBtn.addEventListener("click", function () {
       window.dispatchEvent(new CustomEvent("agentloop:refresh"));
-    });
-    var search = document.getElementById("globalSearch");
-    if (search) search.addEventListener("keydown", function (ev) {
-      if (ev.key !== "Enter") return;
-      var q = search.value.trim();
-      if (!q) return;
-      var target = "#/findings?q=" + encodeURIComponent(q);
-      if (location.hash === target) router(); else location.hash = target;
     });
     var logout = document.getElementById("logoutBtn");
     if (logout) {

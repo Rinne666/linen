@@ -142,7 +142,8 @@ class ContextBudgetRuntimeTests(unittest.TestCase):
             "run_ctx", "context budget test", self.target, self.tmp / "run_ctx",
             backend_name="openai", backend=backend,
             config={"agent_context_token_budget": 2400,
-                    "context_keep_recent_tool_turns": 1, "max_steps_lead": 10},
+                    "context_keep_recent_tool_turns": 1, "max_steps_lead": 10,
+                    "require_phase_obligations": False},
         )
         report = r.run()
         self.assertTrue(backend.saw_archived, "expected older tool results to be archived under a tight budget")

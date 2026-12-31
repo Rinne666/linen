@@ -60,6 +60,7 @@
 - `coverage`（critic 覆盖复盘）与 `coverage_unit`（代码按 `file_reads` 账本自动写入，模型不可伪造）；每次运行另由 `coverage_ledger.py` 从清单 + 工具访问日志 + 声明 + 候选引用确定性生成 `coverage_ledger.json` 并校验（错误阻断干净 `finish`，缺口作为残余披露）
 - `summary`（收尾摘要）
 - `runtime_verification`（**仅代码写入**：`verify_runtime` 的结果与证据 artifact SHA-256，模型通过 `report_fact` 无法写入该类型）
+- `phase_obligation`（**仅代码写入**：`_ensure_phase_obligation_nodes` 在 prepare/finish 时写入的 3 个阶段义务声明节点；状态由 `gates.phase_obligations` 从证据实时派生，节点本身不参与满足判定）
 
 代理实例也是节点（`kind='agent'`），含角色、父子关系、深度、步数、token、读过的文件与终态。
 
@@ -93,6 +94,12 @@
 - 每波同步结束后重新从图读取 `open_review_obligations` 回传给 Lead；Lead 的常规工具返回中也附带精简义务计数。若某复核员中途只判了一部分就退出，**剩余义务仍在图投影里**，下一波自动补派（这正是 `run_180233` 中 23 个候选卡在初核后的结构性修复）。
 - `finish` 守卫拒绝仍有未裁决候选的正常结束，并在拒绝结果中返回结构化 `open_review_obligations`。
 
+**阶段义务（phase_obligations）**：
+- `gates.phase_obligations` 纯投影从图证据确定性推导三项阶段义务：`recon`（role='recon' 的带引用 observation）、`critic`（role='critic' 的 coverage 事实）、`final_verify`（每条 confirmed 候选必须有 `final_verifier` 在 `gate=final_review` 签发的终验裁决；无 confirmed 候选时 vacuous met）。
+- `final_review` 是双门之后的第三道独立终验门：`final_verifier` 只能对已 confirmed 候选签发 verdict，且不改写 `evaluate_candidate` 的双门静态状态；`spawn_reviewers` 的 `auto` 顺序为 `candidate_review → record_review → tiebreak → final_review`，`obligations_brief` 提供 `final_review_count`。
+- `finish(residual_risk=false)` 在校验双门/计划/覆盖账本之后再校验阶段义务，未满足返回 `error=phase_obligations_open` 与 `missing_phases`；`residual_risk=true` 或 `RunConfig.require_phase_obligations=false` 可显式通行/关闭。
+- 图节点：`fact_type='phase_obligation'` 由代码（`_ensure_phase_obligation_nodes`）写入 3 个声明节点，模型不可 `report_fact`；`process_view` 映射到 `STAGE_FACT_TYPES` 的 `phase_recon` / `phase_critic` / `phase_final_verify` 与 `final_verification`，径向节点标签实时派生 `待完成/已完成/无需终验`，`report.json`/Markdown/回放均携带。
+
 ## 6. 非自证运行时验证（`sandbox/verify.py`）
 
 移植后的 `docker.py` 保留启动前 attestation：`docker create` → `docker inspect` → `verify_attestation`（runtime、network=none、ro-root、非 root 65532、cap-drop ALL、no-new-privileges、Pids/Mem/CPU/nofile、tmpfs `noexec,nosuid,nodev`、日志上限、精确 `/repo:ro` + `/work:rw` 挂载集合、无 docker.sock/设备/端口、镜像 sha256 digest）→ 全部通过才 `start` → 超时 `kill` → `logs` → `finally rm -f`。清理失败、日志拉取失败、输出截断均不允许通过。`pull_policy` 恒为 `never`，沙箱不可用只产生 fail-closed 结论，**没有宿主执行回退**。
@@ -122,7 +129,7 @@
 
 ## 8. 测试分层
 
-- `make test`（默认离线）：218 个测试，215 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
+- `make test`（默认离线）：227 个测试，224 通过 + 3 个真实 Docker E2E 跳过；开启 `-W error::ResourceWarning` 确保 SQLite 连接零泄漏。覆盖语义边/子图预算、`spawn_reviewers` 收敛与截断、角色边界、自印 marker/负对照崩溃/差分不显著/沙箱不可用 fail-closed、预算门与最新裁决优先、伪造型事实拦截、CSRF/Content-Type、env key 跨域保护、符号链接与空白引用拒绝、fake Docker CLI 下真实 attestation 拒绝漂移启动。
 - `make test-docker`（`AGENTLOOP_DOCKER_TESTS=1`）：在真实 Docker 上运行 shipped `sqli_diff.json` CLI、直接差分三反例（有效 PoC / 自印 marker / 崩溃补丁）以及完整多代理静态审计（测试专用 `tests/scripted_backend.py` 确定性模型替身）+ reproducer 角色运行时验证闭环，并断言无残留 `agentloop-sbx` 容器。
 
 

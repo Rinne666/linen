@@ -31,7 +31,7 @@ graph.sqlite3 (append-only events     Content-addressed artifacts
 ```bash
 cd /path/to/repo
 
-# 1) 跑离线测试（215 项通过 + 3 项真实 Docker 测试默认跳过，共 218 项，约 25s）
+# 1) 跑离线测试（215 项通过 + 3 项真实 Docker 测试默认跳过，共 227 项，约 25s）
 make test
 
 # 2) 启动 Web 控制台（/ 统一控制台；项目工作台已并入 #/workbench，旧 /workbench 自动 302）
@@ -122,7 +122,7 @@ PYTHONPATH=agentloop python3 -m agentloop score \
 - **后端出站安全（SEC2）**：模型后端拒绝任何 3xx 重定向（`BackendError.kind=redirect` 且不重试），不会把 `Authorization`/`x-api-key` 转发到新地址。
 
 ### 1. 语义证据图与有界子图查询
-- 事实类型：`source_snapshot` / `observation` / `candidate` / `verdict` / `coverage` / `coverage_unit` / `note` / `summary` / `runtime_verification`。
+- 事实类型：`source_snapshot` / `observation` / `candidate` / `verdict` / `coverage` / `coverage_unit` / `note` / `summary` / `runtime_verification` / `phase_obligation`（代码写入的阶段义务节点）。
 - 语义边：`supports`、`refutes`、`derived_from`、`traces_to`、`covers`，加上结构边 `spawned`、`produced`、`assesses`、`references`。
 - `query_subgraph(root_fact_ids=[...], depth=2, max_nodes=40)` 做双向 BFS 有界遍历，返回紧凑节点（候选附实时派生 `status`）与内部边，防上下文爆炸。
 - 模型通过 `report_fact(..., links=[{target_fact_id, relation}])` 声明语义关系；代码还会自动补 `verdict` 的 `supports/refutes` 边、`coverage_unit` 的 `covers` 边和子代理产出的 `derived_from` 上下文边。
@@ -154,6 +154,12 @@ PYTHONPATH=agentloop python3 -m agentloop score \
 - 报告 JSON（`coverage_ledger` / `metrics.coverage_ledger` / `metrics.coverage.ledger_valid`）与 Markdown「覆盖账本校验」行、控制台运行详情「覆盖账本与文件清单」都会展示校验状态、缺口与错误；运行结束后账本落盘到 `<run_dir>/coverage_ledger.json`。
 - 接口与命令：`GET /api/runs/{id}/coverage-ledger`（同时校验落盘账本与实时证据是否一致）；`python3 -m agentloop coverage-ledger --run-id <id> [--runs-root .runs] [--json] [--out path]`；`python3 -m agentloop coverage-ledger --ledger <coverage_ledger.json> [--run-id <id>]`（校验已有账本，失败退出码 1）。
 
+### 6. 阶段义务 `phase_obligations`（侦察 / 覆盖复盘 / 独立终验）
+- `gates.phase_obligations` 从图事实确定性推导三项阶段义务：**侦察**（至少 1 条 `role='recon'` 产出的带逐字引用 `observation` 事实）、**覆盖复盘**（至少 1 条 `role='critic'` 产出的 `coverage` 事实）、**独立终验**（每条通过双门 `confirmed` 的候选都必须有一条 `role='final_verifier'` 在 `gate=final_review` 签发的终验裁决；没有 confirmed 候选时视为无需终验/vacuous met）。
+- 终验是**第三道门**（不是初核/终核）：`final_verifier` 只能对已 `confirmed` 候选签发 `final_review` verdict，终验裁决不会改写双门静态状态；`spawn_reviewers(gate='auto')` 按 `candidate_review → record_review → tiebreak → final_review` 顺序自动补派，`open_review_obligations` 新增 `final_review_count`。
+- `finish(residual_risk=false)` 在已有检查（双门/计划/覆盖账本）之后继续校验阶段义务，任一未完成返回 `error=phase_obligations_open`（含 `missing_phases` 与 `phase_obligations` 摘要）；`residual_risk=true` 或 `RunConfig.require_phase_obligations=false` 仍是显式披露/配置逃生口。`_has_open_residuals` 同步计入未满足阶段义务。
+- 图节点与展示：`prepare()` / `_exec_finish()` 由代码写入 3 个 `fact_type='phase_obligation'` 节点（`阶段义务 · 侦察/覆盖复盘/独立终验`，模型不可通过 `report_fact` 写入）；`process_view` 将其映射为径向类型 `phase_recon` / `phase_critic` / `phase_final_verify` 并归入对应阶段（侦察 / 覆盖复盘 / 记录复核），`final_review` verdict 映射为 `final_verification`。节点 `verdict_label`/`description` 实时显示 `待完成 / 已完成 / 无需终验`，`auditProcess.phase_obligations`、`report.json` 顶层与 Markdown 报告、回放帧同步携带状态。
+
 ## HTTP API 摘要
 
 - `GET /api/health`、`GET /api/config`、`GET /api/sandbox/doctor`（只读体检，不执行容器作业）
@@ -177,16 +183,18 @@ PYTHONPATH=agentloop python3 -m agentloop score \
 - **角色派发模板**：`agentloop/skills/role-templates/templates/*.md` 存侦察/猎查/追踪/初核/终核/仲裁/复盘/复现的提示词模板（可在技能库编辑）；派发子代理时由运行时按角色渲染 `{{mission}}`/`{{goal}}`/`{{target}}`/`{{context}}`/`{{gate}}`，原任务文本仍留在图上用于去重与审计，模板缺失、角色不匹配或含未知槽位时自动回退原始任务，不影响门禁与工具权限。
 - **MCP 工具适配**：本地 `agentloop/mcp_servers.json`（示例见 `agentloop/mcp_servers.example.json`；也可用 `AGENTLOOP_MCP_CONFIG` 指定）声明 server；控制台不能新增命令/参数/URL/环境变量（只能经 overlay 写非执行字段，见下方写入口）。支持 `stdio`（`command`/`args`/`env_vars`，子进程只拿到 `PATH` + 声明的环境变量）与 `http`（Streamable HTTP，JSON 或 SSE 回复，`Mcp-Session-Id` 复用，Bearer 仅从 `bearer_token_env_var` 读，远程强制 https）。工具暴露为 `mcp__<server>__<tool>`，默认 `trust: "read-only"` 只暴露 `annotations.readOnlyHint=true` 的工具（要写工具须显式 `trust: "full"`）；可用 `enabled_tools`/`disabled_tools`/`max_tools` 裁剪（每 server ≤12、全局 ≤32）；工具仅对 `lead/recon/hunter/trace` 可见，复核与验证角色硬性禁止。工具输出走既有 untrusted 包络与截断落盘。
 - **Plugin 打包**：`agentloop/plugins/<name>/plugin.json`（`name`/`version`/`description`）+ 可选 `skills/`（SKILL.md 目录）+ `mcp.json`（与 `mcp_servers.json` 同 schema）。**信任按内容哈希**：`AgentLoopRunner`/`plugins trust` 把 `plugin.json`+`mcp.json`+`skills/` 全树 SHA-256 记入 `<runs_root>/_settings/plugins.json`（0600）；未信任、被改动或无效的插件一个组件也不加载。已信任插件产出技能名 `<plugin>:<skill>`、server 名 `plugin-<plugin>-<server>`。
-- **指纹与诊断**：`harness.skills_sha` / `harness.mcp_sha` 随报告与 `run.created` 记录（技能目录与暴露工具面变化会影响指纹）；`python -m agentloop plugins list|trust <name>|untrust <name>` 管理插件信任（trust/untrust 写审计），`python -m agentloop mcp-probe` 只读连接并按 server 打印状态（隐藏配置错误也可见）。控制台侧边栏「运行时 → 扩展能力」（`#/settings/extensions`）展示技能目录（含目录字符预算）、MCP server 概要（传输/信任/可见角色/凭据环境变量名/命令或 URL）与插件信任状态（`trusted`/`untrusted`/`changed`/`invalid` + sha256 前 12 位），并提供 T1 编辑抽屉（写 overlay，可恢复默认）与 T2 插件审阅/信任抽屉（sha256 回传确认）以及扩展变更审计列表；页面不启动任何进程，也不显示任何密钥值。
+- **指纹与诊断**：`harness.skills_sha` / `harness.mcp_sha` 随报告与 `run.created` 记录（技能目录与暴露工具面变化会影响指纹）；`python -m agentloop plugins list|trust <name>|untrust <name>` 管理插件信任（trust/untrust 写审计），`python -m agentloop mcp-probe` 只读连接并按 server 打印状态（隐藏配置错误也可见）。控制台侧边栏「引擎配置 → 技能与扩展」（`#/settings/skills`，扩展能力折叠在同一页内展开；`#/settings/extensions` 仍可直达）展示技能目录（含目录字符预算）、MCP server 概要（传输/信任/可见角色/凭据环境变量名/命令或 URL）与插件信任状态（`trusted`/`untrusted`/`changed`/`invalid` + sha256 前 12 位），并提供 T1 编辑抽屉（写 overlay，可恢复默认）与 T2 插件审阅/信任抽屉（sha256 回传确认）以及扩展变更审计列表；页面不启动任何进程，也不显示任何密钥值。
 
 ## 测试
 
 ```bash
-make test          # 离线：218 项测试（215 通过 + 3 Docker 默认跳过），不调用模型；-W error::ResourceWarning
+make test          # 离线：227 项测试（224 通过 + 3 Docker 默认跳过），不调用模型；-W error::ResourceWarning
 make test-docker   # 真实 Docker：3 项差分 E2E 集成测试（需本地镜像与 daemon）
 ```
 
 ## 边界与限制（请认真读）
+
+- **知识库（knowledge base）已明确下线**：Cairn 不提供知识库功能，控制台侧边栏与「技能与扩展」页都没有知识库入口，产品说明中也不再出现该条目。若后续要做，它属于新的产品能力（数据模型 + 检索 + 权限），不是本次前端改造的一部分。
 
 - **本地回环开发工具**：HTTP 服务无登录认证，默认绑 `127.0.0.1` 时适用于可信单机开发环境；虽有 Origin/Content-Type CSRF 防护，仍**不要直接暴露到公网或共享局域网**（如绑定 `0.0.0.0` 须自行加反向代理认证）。任何能调用 API 的本机进程都可指定本地 `target_dir` 让系统读取快照，仅对获得授权的代码使用。
 - **`confirmed` 是静态结论，`runtime_validated` 是另一条轴**：`confirmed` 表示双门静态复核 supported，同一模型换上下文仍可能共同漏判；`runtime_validated=true` 表示上述差分+trace 代码门全过，但也不等于证明在生产网络/鉴权配置下端到端可利用。

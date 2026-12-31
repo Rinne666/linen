@@ -5,9 +5,31 @@ the agent loop (which imports GraphStore).
 """
 from __future__ import annotations
 
+REVIEW_GATES = ("candidate_review", "record_review")
+FINAL_REVIEW_GATE = "final_review"
+PHASE_ORDER = ("recon", "critic", "final_verify")
+PHASE_LABELS = {"recon": "侦察", "critic": "覆盖复盘", "final_verify": "独立终验"}
+
+
+def normalize_gate(gate, author_role: str = "") -> str:
+    """Resolve a verdict fact's effective gate (legacy verdicts may predate meta.gate)."""
+    raw = str(gate or "").strip()
+    if raw:
+        return raw
+    if author_role == "record_verifier":
+        return "record_review"
+    if author_role == "final_verifier":
+        return FINAL_REVIEW_GATE
+    return "candidate_review"
+
 
 def candidate_review_pair(candidate_id: str, verdict_nodes: list[dict]) -> tuple[dict | None, dict | None]:
-    """Return (latest candidate_review verdict, latest record_review verdict) for a candidate."""
+    """Return (latest candidate_review verdict, latest record_review verdict) for a candidate.
+
+    Post-confirmation ``final_review`` verdicts (final_verifier) are deliberately
+    excluded: they verify the *record* after both static gates and never flip the
+    candidate's dual-gate status.
+    """
     tier1 = None
     tier2 = None
     ordered = sorted(verdict_nodes, key=lambda v: (v.get("seq") or 0, v.get("id") or ""))
@@ -17,17 +39,17 @@ def candidate_review_pair(candidate_id: str, verdict_nodes: list[dict]) -> tuple
         meta = v.get("meta") or {}
         if meta.get("target_fact_id") != candidate_id:
             continue
-        gate = meta.get("gate") or ("record_review" if v.get("author_role") == "record_verifier" else "candidate_review")
-        if gate == "record_review" or v.get("author_role") == "record_verifier":
+        gate = normalize_gate(meta.get("gate"), v.get("author_role") or "")
+        if gate == "record_review":
             tier2 = v
-        else:
+        elif gate == "candidate_review":
             tier1 = v
     return tier1, tier2
 
 
 def _gate_of(v: dict) -> str:
     meta = v.get("meta") or {}
-    return meta.get("gate") or ("record_review" if v.get("author_role") == "record_verifier" else "candidate_review")
+    return normalize_gate(meta.get("gate"), v.get("author_role") or "")
 
 
 def gate_verdicts(candidate_id: str, all_facts: list[dict], gate: str) -> list[dict]:
@@ -103,16 +125,57 @@ def evaluate_candidate(candidate: dict, all_facts: list[dict], require_record_re
     return base
 
 
+def _latest_final_verdicts(all_facts: list[dict]) -> dict[str, dict]:
+    """Latest *effective* post-confirmation final_review verdict per candidate.
+
+    A final_review verdict only counts when it is newer (higher seq) than the
+    candidate's latest candidate_review/record_review verdict: a final verdict
+    that predates a later static-gate verdict (e.g. a re-review) is stale and
+    must not satisfy the final_verify obligation for the new static state.
+    """
+    ordered = sorted(
+        (f for f in all_facts if f.get("fact_type") == "verdict"),
+        key=lambda n: (n.get("seq") or 0, n.get("id") or ""),
+    )
+    latest_static: dict[str, float] = {}
+    for v in ordered:
+        meta = v.get("meta") or {}
+        tid = str(meta.get("target_fact_id") or "")
+        gate = normalize_gate(meta.get("gate"), v.get("author_role") or "")
+        if tid and gate in REVIEW_GATES:
+            latest_static[tid] = float(v.get("seq") or 0)
+    out: dict[str, dict] = {}
+    for v in ordered:
+        meta = v.get("meta") or {}
+        if normalize_gate(meta.get("gate"), v.get("author_role") or "") != FINAL_REVIEW_GATE:
+            continue
+        tid = str(meta.get("target_fact_id") or "")
+        if not tid:
+            continue
+        if float(v.get("seq") or 0) <= latest_static.get(tid, -1.0):
+            continue
+        out[tid] = v
+    return out
+
+
 def review_obligations(all_facts: list[dict], require_record_review: bool = True) -> dict:
     """Compute open review obligations from graph facts (never from Lead prose).
 
     A candidate settles its review obligation when that gate has issued a verdict
     (supported / rejected / unresolved). Unresolved stays `needs_validation` and is
     reported honestly as a residual rather than endlessly re-spawned.
+
+    ``final_review`` adds a post-confirmation obligation: every statically
+    confirmed candidate needs one independent ``final_verifier`` verdict
+    (final verification / 终验). A final verdict settles the obligation whether it
+    is supported (verified), rejected, or unresolved; it never changes the
+    dual-gate static status.
     """
     cand_review: list[dict] = []
     rec_review: list[dict] = []
+    final_review: list[dict] = []
     tiebreak: list[dict] = []
+    final_by_cand = _latest_final_verdicts(all_facts)
     settled = {"confirmed": 0, "rejected": 0, "needs_validation": 0}
     for n in all_facts:
         if n.get("fact_type") != "candidate":
@@ -134,11 +197,17 @@ def review_obligations(all_facts: list[dict], require_record_review: bool = True
             rec_review.append({"candidate_fact_id": n["id"], "role": "record_verifier", "title": str(n.get("title") or "")[:80]})
         elif st in settled:
             settled[st] += 1
+            if st == "confirmed" and n["id"] not in final_by_cand:
+                final_review.append({
+                    "candidate_fact_id": n["id"], "role": "final_verifier",
+                    "title": str(n.get("title") or "")[:80], "gate": FINAL_REVIEW_GATE,
+                })
     return {
         "candidate_review": cand_review,
         "record_review": rec_review,
+        "final_review": final_review,
         "tiebreak": tiebreak,
-        "total_open": len(cand_review) + len(rec_review) + len(tiebreak),
+        "total_open": len(cand_review) + len(rec_review) + len(final_review) + len(tiebreak),
         "settled": settled,
     }
 
@@ -147,18 +216,144 @@ def obligations_brief(all_facts: list[dict], require_record_review: bool = True)
     obs = review_obligations(all_facts, require_record_review)
     c_ids = [x["candidate_fact_id"] for x in obs["candidate_review"]]
     r_ids = [x["candidate_fact_id"] for x in obs["record_review"]]
+    f_ids = [x["candidate_fact_id"] for x in obs["final_review"]]
     t_ids = [x["candidate_fact_id"] for x in obs["tiebreak"]]
     out = {
         "unverified_count": len(c_ids),
         "pending_record_count": len(r_ids),
+        "final_review_count": len(f_ids),
         "needs_tiebreak_count": len(t_ids),
         "unverified_sample_ids": c_ids[:4],
         "pending_record_sample_ids": r_ids[:4],
+        "final_review_sample_ids": f_ids[:4],
         "needs_tiebreak_sample_ids": t_ids[:4],
     }
-    if c_ids or r_ids or t_ids:
+    if c_ids or r_ids or f_ids or t_ids:
         out["hint"] = "调用 spawn_reviewers 由代码自动按门派发小批量独立复核，无需手工拼 context_fact_ids。"
     return out
+
+
+# ---------------------------------------------------------------------------
+# Phase obligations (deterministic projections over graph facts)
+# ---------------------------------------------------------------------------
+
+def phase_obligation_definitions() -> list[dict]:
+    """Static definitions of the code-enforced audit phases (used for graph nodes)."""
+    return [
+        {
+            "phase": "recon", "label": PHASE_LABELS["recon"], "title": "阶段义务 · 侦察",
+            "detail": "要求在猎查之前至少完成一次 role='recon' 侦察并产出带逐字源码引用的 observation 事实；"
+                      "缺少侦察时 finish 会被拒绝（显式 residual_risk=true 除外）。",
+        },
+        {
+            "phase": "critic", "label": PHASE_LABELS["critic"], "title": "阶段义务 · 覆盖复盘",
+            "detail": "要求至少完成一次 role='critic' 覆盖复盘并提交 coverage 事实（对照真实读码账本与覆盖缺口）；"
+                      "缺少 critic 复盘时 finish 会被拒绝（显式 residual_risk=true 除外）。",
+        },
+        {
+            "phase": "final_verify", "label": PHASE_LABELS["final_verify"], "title": "阶段义务 · 独立终验",
+            "detail": "要求每条通过双门成为 confirmed 的候选都获得一次独立的 final_verifier 终验裁决 "
+                      "(gate=final_review)；终验与初核/终核分开，缺少终验时 finish 会被拒绝（显式 residual_risk=true 除外）。"
+                      "没有 confirmed 候选时本阶段视为无需终验（记 met/vacuous）。",
+        },
+    ]
+
+
+def phase_obligations(all_facts: list[dict], require_record_review: bool = True) -> dict:
+    """Deterministic phase obligations derived from real graph evidence (never Lead prose).
+
+    Phases:
+    - ``recon``: at least one cited observation fact authored by a role='recon' subagent.
+    - ``critic``: at least one ``coverage`` fact authored by a role='critic' subagent.
+    - ``final_verify``: every statically ``confirmed`` candidate has a final_review
+      verdict from an independent final_verifier subagent. Vacuously met when there
+      is no confirmed candidate.
+
+    ``phase_obligation`` graph nodes are declarations only and never satisfy (or
+    participate in) these projections.
+    """
+    recon_evidence = sorted(
+        (f for f in all_facts
+         if f.get("fact_type") == "observation" and f.get("author_role") == "recon"),
+        key=lambda n: (n.get("seq") or 0, n.get("id") or ""),
+    )
+    critic_evidence = sorted(
+        (f for f in all_facts
+         if f.get("fact_type") == "coverage" and f.get("author_role") == "critic"),
+        key=lambda n: (n.get("seq") or 0, n.get("id") or ""),
+    )
+    confirmed = sorted(
+        (c for c in all_facts
+         if c.get("fact_type") == "candidate"
+         and evaluate_candidate(c, all_facts, require_record_review) == "confirmed"),
+        key=lambda n: (n.get("seq") or 0, n.get("id") or ""),
+    )
+    final_by_cand = _latest_final_verdicts(all_facts)
+    missing = [c["id"] for c in confirmed if c["id"] not in final_by_cand]
+    verified = [
+        c["id"] for c in confirmed
+        if c["id"] in final_by_cand
+        and str(((final_by_cand[c["id"]].get("meta") or {}).get("decision") or "")) == "supported"
+    ]
+    final_evidence = [final_by_cand[c["id"]]["id"] for c in confirmed if c["id"] in final_by_cand]
+    final_verdicts = [
+        final_by_cand[c["id"]] for c in confirmed if c["id"] in final_by_cand
+    ]
+    phases = {
+        "recon": {
+            "phase": "recon", "label": PHASE_LABELS["recon"],
+            "met": bool(recon_evidence), "status": "met" if recon_evidence else "open",
+            "evidence_fact_ids": [f["id"] for f in recon_evidence[-4:]],
+            "evidence_count": len(recon_evidence),
+        },
+        "critic": {
+            "phase": "critic", "label": PHASE_LABELS["critic"],
+            "met": bool(critic_evidence), "status": "met" if critic_evidence else "open",
+            "evidence_fact_ids": [f["id"] for f in critic_evidence[-4:]],
+            "evidence_count": len(critic_evidence),
+        },
+        "final_verify": {
+            "phase": "final_verify", "label": PHASE_LABELS["final_verify"],
+            "met": not missing, "status": "met" if not missing else "open",
+            "vacuous": not confirmed,
+            "required_count": len(confirmed), "verified_count": len(verified),
+            "settled_count": len(final_evidence),
+            "missing_candidate_ids": missing[:12],
+            "evidence_fact_ids": final_evidence[:8],
+            "evidence": [
+                {
+                    "candidate_fact_id": c["id"],
+                    "fact_id": final_by_cand[c["id"]]["id"],
+                    "decision": (final_by_cand[c["id"]].get("meta") or {}).get("decision"),
+                }
+                for c in confirmed if c["id"] in final_by_cand
+            ],
+        },
+    }
+    open_phases = [p for p in PHASE_ORDER if not phases[p]["met"]]
+    return {
+        **phases,
+        "phase_order": list(PHASE_ORDER),
+        "open_phases": open_phases,
+        "total_open": len(open_phases),
+        "all_met": not open_phases,
+        "final_review_verdict_ids": [v["id"] for v in final_verdicts],
+    }
+
+
+def phase_obligations_brief(all_facts: list[dict], require_record_review: bool = True) -> dict:
+    po = phase_obligations(all_facts, require_record_review)
+    return {
+        "recon": po["recon"]["status"],
+        "critic": po["critic"]["status"],
+        "final_verify": po["final_verify"]["status"],
+        "open_phases": list(po["open_phases"]),
+        "total_open": po["total_open"],
+        "all_met": po["all_met"],
+        "final_verify_required_count": po["final_verify"]["required_count"],
+        "final_verify_verified_count": po["final_verify"]["verified_count"],
+        "final_verify_missing_count": len(po["final_verify"]["missing_candidate_ids"]),
+    }
 
 
 # ---------------------------------------------------------------------------

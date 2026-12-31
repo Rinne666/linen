@@ -160,6 +160,7 @@ CONTEXT_PACK_BUDGET_BY_ROLE = {
     "trace": 2000,
     "verifier": 3600,
     "record_verifier": 3600,
+    "final_verifier": 3600,
     "critic": 1500,
     "reproducer": 3200,
 }

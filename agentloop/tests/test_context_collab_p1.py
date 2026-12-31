@@ -38,6 +38,7 @@ class _Case(unittest.TestCase):
         self.tmp_obj.cleanup()
 
     def make_runner(self, run_id: str, target: Path = SAMPLE_TARGET, backend=None, **cfg):
+        cfg.setdefault("require_phase_obligations", False)
         r = AgentLoopRunner(
             run_id, "p1 context collab test", target, self.tmp / run_id,
             backend_name="fake" if backend is not None else "scripted",

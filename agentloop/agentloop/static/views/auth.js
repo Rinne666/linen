@@ -8,7 +8,6 @@
     title: "登录",
     render: async function (root, params) {
       var st = await ctx.refreshStatus();
-      ctx.setMeta(st.enabled ? (st.initialized ? "单管理员访问" : "首次初始化") : "未启用认证");
 
       if (!st.enabled) {
         root.replaceChildren(h("div", { class: "auth-wrap" }, h("div", { class: "panel auth-card" },
@@ -26,8 +25,8 @@
       var errEl = h("div", { class: "form-err", text: "" });
       var fields = [];
 
-      function field(label, id, type, placeholder) {
-        var input = h("input", { id: id, type: type, autocomplete: "off", placeholder: placeholder || "" });
+      function field(label, id, type, placeholder, tip) {
+        var input = h("input", { id: id, type: type, autocomplete: "off", placeholder: placeholder || "", title: tip || "" });
         fields.push({ id: id, input: input });
         return h("div", { class: "field" }, h("label", { for: id, text: label }), input);
       }
@@ -35,14 +34,12 @@
       var body = [];
       if (setupMode) {
         body.push(h("h3", { text: "初始化管理员密码" }));
-        body.push(h("p", { class: "lead", text: "首次启用认证需要一次性 setup token（见服务端 stderr 输出的首行，或 runs_root/_auth/setup-token.txt）。" }));
-        body.push(field("Setup Token", "authToken", "text", "粘贴一次性 token"));
+        body.push(field("Setup Token", "authToken", "text", "粘贴一次性 token", "首次启用认证需要一次性 setup token（见服务端 stderr 输出的首行，或 runs_root/_auth/setup-token.txt）。"));
         body.push(field("设置密码（8-72 字节）", "authPass", "password", "至少 8 位"));
         body.push(field("确认密码", "authPass2", "password", "再输一次"));
       } else {
         body.push(h("h3", { text: "登录控制台" }));
-        body.push(h("p", { class: "lead", text: "单管理员（admin）登录。会话通过 HttpOnly Cookie 持有，7 天有效。" }));
-        body.push(field("密码", "authPass", "password", "管理员密码"));
+        body.push(field("密码", "authPass", "password", "管理员密码", "单管理员（admin）登录。会话通过 HttpOnly Cookie 持有，7 天有效。"));
       }
       body.push(errEl);
       var submitBtn = h("button", { type: "submit", class: "btn primary", text: setupMode ? "初始化并登录" : "登录" });

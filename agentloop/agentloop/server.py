@@ -887,9 +887,9 @@ def make_handler(
                 if auth_mgr.enabled and auth_mgr.initialized and self._claims() is None:
                     target = "/#/login"
                 elif (qs.get("run") or [""])[0].strip():
-                    target = "/#/runs/" + urllib.parse.quote((qs.get("run") or [""])[0].strip(), safe="") + "?tab=graph"
+                    target = "/#/graph?run=" + urllib.parse.quote((qs.get("run") or [""])[0].strip(), safe="")
                 elif (qs.get("project") or [""])[0].strip():
-                    target = "/#/workbench?project=" + urllib.parse.quote((qs.get("project") or [""])[0].strip(), safe="") + "&tab=graph"
+                    target = "/#/graph?project=" + urllib.parse.quote((qs.get("project") or [""])[0].strip(), safe="")
                 else:
                     target = "/#/workbench"
                 self.send_response(302)

@@ -32,6 +32,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M17.5 14v7M14 17.5h7"/></svg>
           <span>项目工作台</span>
         </a>
+        <a class="nav-item" href="#/graph" data-nav="graph">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><circle cx="12" cy="12" r="7.5"/><path d="M12 4.5v.01M12 19.5v.01M4.5 12h.01M19.5 12h.01"/></svg>
+          <span>过程图谱</span>
+        </a>
         <a class="nav-item" href="#/compare" data-nav="compare">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v16M18 4v16M6 9h6M12 15h6"/><path d="M10 7l2 2-2 2M14 13l-2 2 2 2"/></svg>
           <span>跨运行对照</span>
@@ -49,15 +53,11 @@
         </a>
         <a class="nav-item" href="#/settings/skills" data-nav="skills">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z"/><path d="M8 4v13h11"/><path d="M11 8h5M11 12h4"/></svg>
-          <span>技能库</span>
-        </a>
-        <a class="nav-item" href="#/settings/extensions" data-nav="extensions">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/></svg>
-          <span>扩展能力</span>
+          <span>技能与扩展</span>
         </a>
         <a class="nav-item" href="#/settings/sandbox" data-nav="sandbox">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-2.8 8-7 10-4.2-2-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg>
-          <span>沙盒体检</span>
+          <span>沙箱体检</span>
         </a>
       </div>
       <div class="nav-group nav-subgroup" data-nav-group="engine-more">
@@ -88,11 +88,6 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
       </button>
       <div class="top-crumb" id="topCrumb">Cairn <span>/</span> <strong id="crumbTitle">运行总览</strong></div>
-      <div class="top-search">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
-        <input id="globalSearch" type="text" placeholder="搜索候选标题、CWE、fact_id… 回车到候选发现" aria-label="全局搜索">
-        <kbd>↵</kbd>
-      </div>
       <div class="top-spacer"></div>
       <div class="top-meta" id="topMeta"></div>
       <button type="button" class="icon-btn" id="refreshBtn" aria-label="刷新当前视图" title="刷新当前视图">

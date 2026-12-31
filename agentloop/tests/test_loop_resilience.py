@@ -59,7 +59,7 @@ class LoopResilienceTests(unittest.TestCase):
 
         r = AgentLoopRunner(
             "run_flood", "flood test", self.target, self.tmp / "run_flood",
-            backend_name="openai", backend=FloodBackend(), config={},
+            backend_name="openai", backend=FloodBackend(), config={"require_phase_obligations": False},
         )
         report = r.run()
 

@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 DEFAULT_ROLE_TOKEN_QUOTA = {
-    "lead": 0.10, "recon": 0.05, "hunter": 0.40, "trace": 0.05,
-    "verifier": 0.10, "record_verifier": 0.10, "critic": 0.10, "reproducer": 0.05,
+    "lead": 0.10, "recon": 0.05, "hunter": 0.35, "trace": 0.05,
+    "verifier": 0.10, "record_verifier": 0.10, "final_verifier": 0.05,
+    "critic": 0.10, "reproducer": 0.05,
 }
 
 

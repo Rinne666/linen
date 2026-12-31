@@ -15,18 +15,19 @@
   // Fact and intent type mapping mirrors server/audit_process.py by_type.
   const STAGES = [
     { id: 'snapshot', title: '目标与源码快照', short: '源码快照', angle: -90, factTypes: ['source_snapshot'], intentTypes: [] },
-    { id: 'recon', title: '侦察与架构', short: '侦察与架构', angle: -45, factTypes: ['architecture_map', 'skill_recon', 'recon_summary'], intentTypes: ['skill-recon', 'recon'] },
+    { id: 'recon', title: '侦察与架构', short: '侦察与架构', angle: -45, factTypes: ['architecture_map', 'skill_recon', 'recon_summary', 'phase_recon'], intentTypes: ['skill-recon', 'recon'] },
     { id: 'coverage', title: '覆盖计划', short: '覆盖计划', angle: 0, factTypes: ['skill_scope_plan', 'coverage_plan', 'coverage_unit', 'coverage_gap', 'consumer_chain_plan'], intentTypes: [] },
     { id: 'hunt', title: '分波狩猎', short: '分波狩猎', angle: 45, factTypes: ['candidate_finding', 'hypothesis', 'hypothesis_batch', 'chain_beacon', 'ledger_claim', 'ledger_refutation'], intentTypes: ['hunt'] },
-    { id: 'critic', title: '覆盖复盘', short: '覆盖复盘', angle: 90, factTypes: ['coverage_critic'], intentTypes: ['coverage-critic'] },
+    { id: 'critic', title: '覆盖复盘', short: '覆盖复盘', angle: 90, factTypes: ['coverage_critic', 'phase_critic'], intentTypes: ['coverage-critic'] },
     { id: 'candidate_review', title: '候选复核', short: '候选复核', angle: 135, factTypes: ['finding_record'], intentTypes: ['verify-candidate'], diamond: true },
-    { id: 'record_review', title: '独立记录复核', short: '记录复核', angle: 180, factTypes: ['finding_replacement', 'finding_verified', 'finding_dropped', 'reproduction', 'negative_control', 'harness_reproduction', 'patch_verification', 'harness_patch_verification'], intentTypes: ['verify-record', 'poc:isolated', 'poc:oracle', 'harness-reproduction', 'harness-patch-preflight'], diamond: true },
+    { id: 'record_review', title: '独立记录复核', short: '记录复核', angle: 180, factTypes: ['finding_replacement', 'finding_verified', 'finding_dropped', 'reproduction', 'negative_control', 'harness_reproduction', 'patch_verification', 'harness_patch_verification', 'final_verification', 'phase_final_verify'], intentTypes: ['verify-record', 'poc:isolated', 'poc:oracle', 'harness-reproduction', 'harness-patch-preflight'], diamond: true },
     { id: 'report', title: '报告与产物', short: '报告与产物', angle: 225, factTypes: ['skill_audit_summary', 'audit_summary'], intentTypes: ['complete'] },
   ];
   const STAGE_BY_ID = Object.fromEntries(STAGES.map(s => [s.id, s]));
   const STATE_LABEL = { not_recorded: '未记录', pending: '待执行', running: '进行中', recorded: '已记录' };
   const RUN_STATUS_LABEL = { in_progress: '运行中', running: '运行中', completed: '已完成', completed_with_residuals: '完成·有未决', stopped: '已停止', incomplete: '未完成', active: '进行中' };
 
+  const SEV_LABEL = { critical: '严重', high: '高', medium: '中', low: '低', info: '提示' };
   const COVERAGE_LABELS = {
     unknown: '未知', in_progress: '进行中', partial: '部分覆盖', declared_complete: '声明完成',
   };
@@ -187,13 +188,24 @@
 
     const nodes = [];
     const hubVisible = Boolean(proj.project || audit || rawFacts.length || replayActive);
+    const loading = Boolean(input.loading);
+    const coverageText = String(input.coverageText || '');
+    const hubSubText = loading
+      ? '正在读取过程投影…'
+      : (input.hubSub
+        ? clip(input.hubSub, 28)
+        : (audit
+          ? clip(`${audit.run_status || '—'} · 无阶段记录`, 28)
+          : (proj.project ? clip(`${proj.project.title || '审计'} · ${proj.project.status || 'active'}`, 24) : '本次运行没有过程记录')));
     nodes.push({
       id: 'kernel', title: '审计中枢', sub: replayActive
         ? clip(`${RUN_STATUS_LABEL[proj.project && proj.project.status] || (proj.project && proj.project.status) || '—'} · 子代理${(proj.subagents || []).length} · 事实${rawFacts.length}`, 28)
-        : (input.hubSub ? clip(input.hubSub, 28) : (proj.project ? clip(`${proj.project.title || '审计'} · ${proj.project.status || 'active'}`, 24) : '等待项目数据')),
+        : hubSubText,
       group: 'control', shape: 'hub', cx: 0, cy: 0, w: 198, h: 74, visible: hubVisible || true, active: false, done: false,
       state: audit ? audit.run_status : (proj.project ? proj.project.status : 'ready'),
-      metricsText: `运行状态 ${audit ? audit.run_status : (proj.project ? proj.project.status : '—')} · 覆盖 ${COVERAGE_LABELS[(audit && audit.coverage_state) || 'unknown'] || '未知'}`,
+      metricsText: loading
+        ? '正在读取运行状态与覆盖账本…'
+        : `运行状态 ${audit ? audit.run_status : (proj.project ? proj.project.status : '—')} · 覆盖 ${coverageText || (COVERAGE_LABELS[(audit && audit.coverage_state) || 'unknown'] || '未知')}`,
       factRefs: [],
     });
 
@@ -209,7 +221,10 @@
         visible, skeleton: Boolean(sk), active: info.state === 'running', done: info.state === 'recorded', state: info.state,
         stageId: st.id, stageTitle: st.title,
         metricsText: `${st.title} · ${STATE_LABEL[info.state] || info.state} · 事实 ${info.counts.facts} · 任务 ${info.counts.tasks} · 运行 ${info.counts.runs}`,
-        factRefs: info.facts.map(f => ({ id: f.id, title: factTitle(f), badge: f.verdict_label || f.type || '' })),
+        factRefs: info.facts.map(f => ({
+          id: f.id, title: factTitle(f), badge: f.verdict_label || f.type || '',
+          severity: (f.meta || {}).severity || '', cwe: (f.meta || {}).cwe || '',
+        })),
         intentIds: info.intentIds,
       });
     });
@@ -299,11 +314,13 @@
       clockText = `回放帧 ${frameIndex + 1} / ${frameCount}`;
       progressPct = Math.round(((frameIndex + 1) / frameCount) * 100);
     } else {
-      tag = `${RUN_STATUS_LABEL[runStatus] || runStatus || '—'} · 覆盖 ${COVERAGE_LABELS[(audit && audit.coverage_state) || 'unknown'] || '未知'}`;
+      tag = `${RUN_STATUS_LABEL[runStatus] || runStatus || '—'} · 覆盖 ${coverageText || (COVERAGE_LABELS[(audit && audit.coverage_state) || 'unknown'] || '未知')}`;
       const skeletonNote = input.showFullSkeleton ? '（骨架预览，虚线未披露）' : '';
-      text = audit
-        ? `${skeletonNote} · 已披露 ${stageCount}/8 阶段 · 确认 ${confirmedIds.size} · 未决 ${unresolvedCount} · 误报 ${rejectedIds.size}`
-        : '尚未读取到 scope 审计过程记录；可切其他视图查看图谱。';
+      text = loading
+        ? '正在读取运行过程投影…'
+        : (audit
+          ? `${skeletonNote} · 已披露 ${stageCount}/8 阶段 · 确认 ${confirmedIds.size} · 未决 ${unresolvedCount} · 误报 ${rejectedIds.size}`
+          : (String(input.emptyText || '') || '本次运行没有阶段记录（事件账本为空），因此没有可展示的图谱节点。'));
       clockText = `披露节点 ${visCount}/${nodes.length}`;
       progressPct = Math.round((stageCount / STAGES.length) * 100);
     }
@@ -602,7 +619,14 @@
         const li = document.createElement('li'), b = document.createElement('button');
         b.type = 'button';
         const span = document.createElement('span'); span.textContent = ref.title;
-        const small = document.createElement('small'); small.textContent = `${ref.id}${ref.badge ? ' · ' + ref.badge : ''}`;
+        // Severity and verdict are the human facts; the raw fact id stays in the tooltip.
+        const small = document.createElement('small');
+        const bits = [];
+        if (ref.severity) bits.push('严重度 ' + (SEV_LABEL[ref.severity] || ref.severity));
+        if (ref.badge) bits.push(ref.badge);
+        if (ref.cwe) bits.push(String(ref.cwe));
+        small.textContent = bits.join(' · ');
+        b.title = ref.id;
         b.appendChild(span); b.appendChild(small);
         b.addEventListener('click', () => { if (hooks.onOpenFact) hooks.onOpenFact(ref.id); state.selectedId = null; render(false); });
         li.appendChild(b); ul.appendChild(li);
@@ -612,8 +636,11 @@
         projectsFacts.forEach(f => {
           const li = document.createElement('li'), b = document.createElement('button');
           b.type = 'button';
-          const span = document.createElement('span'); span.textContent = f.display_title || clip(f.description, 42) || f.id;
-          const small = document.createElement('small'); small.textContent = `${f.id} · ${f.type || 'fact'}`;
+          const span = document.createElement('span'); span.textContent = f.display_title || clip(f.description, 42) || '事实记录';
+          const small = document.createElement('small');
+          const fSev = (f.meta || {}).severity || '';
+          small.textContent = [fSev ? '严重度 ' + (SEV_LABEL[fSev] || fSev) : '', f.verdict_label || f.type || ''].filter(Boolean).join(' · ');
+          b.title = f.id;
           b.appendChild(span); b.appendChild(small);
           b.addEventListener('click', () => { if (hooks.onOpenFact) hooks.onOpenFact(f.id); state.selectedId = null; render(false); });
           li.appendChild(b); ul.appendChild(li);

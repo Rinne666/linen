@@ -16,11 +16,12 @@ TEMPLATE_PREFIX = "templates"
 MAX_RENDERED_CHARS = 6000
 ROLE_LABELS = {
     "recon": "侦察", "hunter": "猎查", "trace": "追踪", "verifier": "初核",
-    "record_verifier": "终核", "critic": "复盘", "reproducer": "复现",
+    "record_verifier": "终核", "final_verifier": "终验", "critic": "复盘", "reproducer": "复现",
 }
 ROLE_TEMPLATE_FILES = {
     "recon": "recon.md", "hunter": "hunter.md", "trace": "trace.md",
     "verifier": "verifier.md", "record_verifier": "record_verifier.md",
+    "final_verifier": "final_verifier.md",
     "critic": "critic.md", "reproducer": "reproducer.md",
 }
 TIEBREAK_TEMPLATE_FILE = "verifier-tiebreak.md"
@@ -97,6 +98,8 @@ def render_role_mission(
             gate_label = "初核门"
         elif role == "record_verifier":
             gate_label = "终核门"
+        elif role == "final_verifier":
+            gate_label = "终验门"
         else:
             gate_label = "无"
         values = {

@@ -12,7 +12,7 @@
     read_artifact: { name: "读取产物", desc: "按内容哈希读取工具输出溢写到磁盘的完整产物片段。", risk: "只读", cls: "", cat: "快照读取" },
     read_skill: { name: "读取技能说明", desc: "加载系统提示中列出的某个技能完整说明（SKILL.md）。", risk: "只读", cls: "", cat: "技能" },
     read_skill_file: { name: "读取技能附件", desc: "读取技能引用的附件（参考文档或辅助脚本）。", risk: "只读", cls: "", cat: "技能" },
-    query_graph: { name: "查询证据图", desc: "按条件查询共享证据图事实（候选、裁决等）。", risk: "只读", cls: "", cat: "图谱/状态" },
+    query_graph: { name: "查询证据图", desc: "按条件查询共享证据图事实（候选、裁决等；支持 only_unverified / needs_record_review / needs_final_review）。", risk: "只读", cls: "", cat: "图谱/状态" },
     query_subgraph: { name: "查询子图", desc: "围绕指定事实遍历语义证据子图。", risk: "只读", cls: "", cat: "图谱/状态" },
     get_fact: { name: "读取事实详情", desc: "按 fact_id 获取单条事实详情及最新裁决。", risk: "只读", cls: "", cat: "图谱/状态" },
     coverage_status: { name: "覆盖状态", desc: "查看基于真实读码账本计算的文件覆盖情况。", risk: "只读", cls: "", cat: "图谱/状态" },
@@ -23,14 +23,15 @@
     retire_memory: { name: "归档跨运行记忆", desc: "软归档跨运行记忆条目，保留审计记录。", risk: "写入账本", cls: "warn", cat: "证据写入" },
     spawn_subagent: { name: "派发单个子代理", desc: "启动一个新的子代理循环并等待其结构化汇报。", risk: "代理编排", cls: "info", cat: "代理编排" },
     spawn_subagents: { name: "批量派发子代理", desc: "并行派发一批子代理；默认同步等待全部完成。", risk: "代理编排", cls: "info", cat: "代理编排" },
-    spawn_reviewers: { name: "派发复核代理", desc: "按图中复核义务自动派发初核/终核复核员。", risk: "代理编排", cls: "info", cat: "代理编排" },
+    spawn_reviewers: { name: "派发复核代理", desc: "按图中复核义务自动派发初核 / 终核 / 独立终验复核员（auto 顺序：candidate_review → record_review → tiebreak → final_review）。", risk: "代理编排", cls: "info", cat: "代理编排" },
     wait_subagents: { name: "等待后台代理", desc: "等待通过非同步方式启动的后台子代理完成。", risk: "只读", cls: "", cat: "代理编排" },
-    finish: { name: "结束审计", desc: "结束整次审计；存在未复核/待仲裁候选时会拒绝。", risk: "代理编排", cls: "info", cat: "代理编排" },
+    finish: { name: "结束审计", desc: "结束整次审计；存在未复核/待仲裁候选、未完成阶段义务（侦察 / 覆盖复盘 / 独立终验）或覆盖账本不一致时会拒绝（residual_risk=true 可显式披露收口）。", risk: "代理编排", cls: "info", cat: "代理编排" },
     finish_subagent: { name: "结束子代理", desc: "结束当前子代理使命并向父代理返回结构化交接。", risk: "代理编排", cls: "info", cat: "代理编排" },
     verify_runtime: { name: "运行时复现验证（沙箱）", desc: "在断网、只读的 Docker 沙箱中执行 PoC 与负对照补丁验证。", risk: "执行代码", cls: "bad", cat: "沙箱执行" },
   };
-  var ROLE_ZH = { lead: "主控", recon: "侦察", hunter: "猎查", trace: "追踪", verifier: "初核", record_verifier: "终核", critic: "复盘", reproducer: "复现" };
-  function roleZh(r) { return ROLE_ZH[r] ? ROLE_ZH[r] + " " + r : r; }
+  var U = window.AgentloopUI;
+  function roleZh(r) { return U.roleLabel(r); }
+  function roleTag(r) { return h("span", { class: "agent-role-tag", title: r, text: roleZh(r) }); }
   function toolInfo(t) {
     return TOOL_INFO[t.key] || {
       name: t.key, desc: t.description || "(无说明)", risk: t.security_critical ? "安全关键" : "只读",
@@ -51,12 +52,8 @@
       var state = { tools: [], roles: [], audit: [], mode: "all", role: "all", cat: "all", q: "" };
 
       var pageHead = h("div", { class: "page-head" },
-        h("div", { class: "titles" },
-          h("h2", { text: "工具目录" }),
-          h("div", { class: "sub", text: "角色矩阵、handler 与 JSON-Schema 结构由 runtime.py 固定；这里只覆盖发给模型的描述与标量参数默认值，修改对新启动的 run 生效。" })
-        )
+        h("div", { class: "titles" }, h("h2", { text: "工具目录" }))
       );
-      var statsHost = h("section", { class: "stat-row" });
       var filterBar = h("div", { class: "panel" }, h("div", { class: "panel-b" },
         h("div", { class: "filters" })
       ));
@@ -71,11 +68,16 @@
       var modeChips = h("div", { class: "chips" });
       var countEl = h("span", { class: "sub", style: "margin-left:auto" });
       filterRow.append(searchInput, roleSel, catSel, modeChips, countEl);
-      var riskLegend = h("div", { class: "sub", style: "margin-top:8px", text: "风险等级：只读（不改变状态）· 写入账本（追加证据/计划）· 代理编排（派发/收尾）· 执行代码（仅隔离沙箱内 PoC）。当前目录没有直接写宿主机文件的工具。" });
-      filterBar.querySelector(".panel-b").appendChild(riskLegend);
+      var riskLegendText = "风险等级：只读（不改变状态）· 写入账本（追加证据/计划）· 代理编排（派发/收尾）· 执行代码（仅隔离沙箱内 PoC）。当前目录没有直接写宿主机文件的工具。";
       var gridHost = h("div");
       var auditHost = h("div", { class: "panel" });
-      root.replaceChildren(pageHead, statsHost, filterBar, gridHost, auditHost);
+      var noteHost = h("div");
+      root.replaceChildren(pageHead, filterBar, gridHost, auditHost, noteHost);
+      noteHost.appendChild(U.notesFold([
+        riskLegendText,
+        "角色矩阵、handler 与 JSON-Schema 结构由 runtime.py 固定；这里只覆盖发给模型的描述与标量参数默认值，修改对新启动的 run 生效。",
+        "append-only 审计，最新在前",
+      ]));
 
       function showErr(err) {
         if (err && err.status === 401) return;
@@ -87,30 +89,18 @@
         { id: "critical", label: "安全关键" },
         { id: "overridden", label: "已有覆盖" },
       ];
+      function modeCount(id) {
+        if (id === "critical") return state.tools.filter(function (t) { return t.security_critical; }).length;
+        if (id === "overridden") return state.tools.filter(function (t) { return t.overridden; }).length;
+        return state.tools.length;
+      }
       function renderModeChips() {
         modeChips.replaceChildren.apply(modeChips, MODES.map(function (m) {
           return h("button", {
-            type: "button", class: "chip " + (state.mode === m.id ? "active" : ""), text: m.label,
+            type: "button", class: "chip " + (state.mode === m.id ? "active" : ""), text: m.label + " " + modeCount(m.id),
             onclick: function () { state.mode = m.id; renderGrid(); },
           });
         }));
-      }
-      function statCard(label, value, cls, note) {
-        return h("div", { class: "stat-card" },
-          h("div", { class: "stat-label", text: label }),
-          h("div", { class: "stat-value " + (cls || ""), text: String(value) }),
-          note ? h("div", { class: "stat-note", text: note }) : null
-        );
-      }
-      function renderStats() {
-        var critical = state.tools.filter(function (t) { return t.security_critical; }).length;
-        var overridden = state.tools.filter(function (t) { return t.overridden; }).length;
-        statsHost.replaceChildren(
-          statCard("工具总数", state.tools.length),
-          statCard("安全关键工具", critical, critical ? "bad" : "", "handler/角色/门禁不可编辑"),
-          statCard("已有覆盖", overridden, overridden ? "warn" : "", "描述或参数默认值"),
-          statCard("角色", state.roles.length, "", "lead + 7 子代理角色")
-        );
       }
       function renderGrid() {
         var rows = state.tools.filter(function (t) {
@@ -120,12 +110,13 @@
           if (state.role !== "all" && (t.roles || []).indexOf(state.role) === -1) return false;
           if (state.cat !== "all" && info.cat !== state.cat) return false;
           if (state.q) {
-            var hay = [t.key, info.name, info.desc, info.risk, info.cat, t.description, (t.roles || []).join(" ")].join(" ").toLowerCase();
+            var hay = [t.key, info.name, info.desc, info.risk, info.cat, t.description, (t.roles || []).join(" "), (t.roles || []).map(roleZh).join(" ")].join(" ").toLowerCase();
             if (hay.indexOf(state.q) === -1) return false;
           }
           return true;
         });
-        countEl.textContent = "显示 " + rows.length + " / " + state.tools.length;
+        var hasFilter = state.mode !== "all" || state.role !== "all" || state.cat !== "all" || !!state.q;
+        countEl.textContent = hasFilter ? "匹配 " + rows.length + " 个" : "";
         renderModeChips();
         if (!rows.length) {
           gridHost.replaceChildren(h("div", { class: "panel" }, h("div", { class: "tbl-empty", text: "没有匹配的工具。" })));
@@ -142,16 +133,16 @@
                   h("div", { class: "mono sub", text: t.key })
                 ),
                 h("span", { class: "chips", style: "display:inline-flex;gap:4px;flex-wrap:wrap;justify-content:flex-end" },
-                  pill("风险：" + info.risk, info.cls),
+                  h("span", { class: "pill " + (info.cls || ""), title: "风险：" + info.risk, text: info.risk }),
                   t.overridden ? pill("已覆盖", "warn") : null,
-                  t.security_critical ? pill("安全关键", "bad") : null
+                  (t.security_critical && info.risk !== "安全关键") ? pill("安全关键", "bad") : null
                 )
               ),
               h("div", { class: "tool-desc", title: info.desc, text: info.desc }),
               h("div", { class: "tool-foot" },
                 h("span", { class: "sub", text: info.cat + " · " + pcount + " 参数" }),
                 h("span", { class: "chips", style: "display:inline-flex;gap:4px;flex-wrap:wrap" }, (t.roles || []).map(function (r) {
-                  return h("span", { class: "agent-role-tag", text: roleZh(r) });
+                  return roleTag(r);
                 }))
               )
             )
@@ -162,18 +153,17 @@
       function renderAudit() {
         var rows = state.audit || [];
         auditHost.replaceChildren(
-          h("div", { class: "panel-h" }, h("span", { text: "最近覆盖与能力编辑记录" }), h("span", { class: "spacer" }),
-            h("span", { class: "sub", text: "append-only 审计，最新在前" })),
+          h("div", { class: "panel-h" }, h("span", { text: "最近覆盖与能力编辑记录" })),
           rows.length ? h("div", { class: "tbl-wrap", style: "max-height:260px" },
             h("table", { class: "tbl" },
               h("thead", {}, h("tr", {}, h("th", { text: "时间" }), h("th", { text: "类别" }), h("th", { text: "对象" }), h("th", { text: "动作" }), h("th", { text: "详情" }))),
               h("tbody", {}, rows.map(function (ev) {
                 return h("tr", {},
                   h("td", { class: "muted", style: "white-space:nowrap", text: fmtTime(ev.ts) }),
-                  h("td", {}, pill(ev.kind, ev.kind === "tool" ? "info" : "violet")),
+                  h("td", {}, pill(U.auditKindLabel(ev.kind), ev.kind === "tool" ? "info" : "violet")),
                   h("td", { class: "mono", text: ev.target }),
-                  h("td", { text: ev.action }),
-                  h("td", { class: "sub cell-clamp", text: ev.detail || "—" })
+                  h("td", { title: ev.action || "", text: U.auditActionLabel(ev.action) }),
+                  h("td", { class: "sub" }, h("div", { class: "cell-clamp", title: ev.detail || "", text: ev.detail || "—" }))
                 );
               }))
             )
@@ -232,7 +222,10 @@
               var prop = props[r.name] || {};
               var curDefault = hasOwn(prop, "default") ? JSON.stringify(prop.default) : "—";
               return h("tr", {},
-                h("td", {}, h("span", { class: "mono", text: r.name }), (required.indexOf(r.name) !== -1 ? " " + pill("required", "warn") : "")),
+                h("td", {}, h("div", { class: "param-name" },
+                  h("span", { class: "mono cell-ellipsis", title: r.name, text: r.name }),
+                  required.indexOf(r.name) !== -1 ? pill("必填", "warn") : null
+                )),
                 h("td", { class: "mono muted", text: prop.type || "—" }),
                 h("td", {}, r.desc),
                 h("td", {}, r.scalar ? h("div", { class: "default-cell" }, h("label", { class: "f-check" }, r.hasChk, " 覆盖"), r.defaultCtl) : h("span", { class: "sub", text: "结构锁定" })),
@@ -273,6 +266,7 @@
 
         var saveBtn = h("button", {
           type: "button", class: "btn primary small", text: "保存覆盖",
+          title: "修改后对新启动的 run 生效",
           onclick: async function () {
             errEl.textContent = "";
             var params;
@@ -284,7 +278,7 @@
               if (idx >= 0) state.tools[idx] = res.tool;
               A.toast("已保存覆盖：" + tool.key);
               await refreshAudit();
-              renderStats(); renderGrid();
+              renderGrid();
               openDrawer(res.tool);
             } catch (err) {
               errEl.textContent = (err && err.message) || "保存失败";
@@ -303,7 +297,7 @@
               if (idx >= 0) state.tools[idx] = res.tool;
               A.toast("已恢复默认：" + tool.key);
               await refreshAudit();
-              renderStats(); renderGrid();
+              renderGrid();
               openDrawer(res.tool);
             } catch (err) {
               errEl.textContent = (err && err.message) || "重置失败";
@@ -324,23 +318,23 @@
           h("div", { class: "drawer-body" },
             h("div", { class: "notice-box", text: "角色矩阵 / handler / 参数结构与 required 由 runtime.py 固定；覆盖只改模型可见的 description 与标量参数默认值，不改变门禁或权限。修改对新启动的 run 生效，进行中的 run 沿用启动时装配。" }),
             h("div", { class: "drawer-section" },
-              h("h4", { text: "工具说明（中文）" }),
+              h("h4", { text: "中文说明" }),
               h("div", { class: "sub", text: info.desc }),
               h("div", { class: "sub", style: "margin-top:4px", text: "分类：" + info.cat + " · 风险等级：" + info.risk })
             ),
             h("div", { class: "drawer-section" },
               h("h4", { text: "角色绑定（只读）" }),
               h("div", { class: "chips", style: "display:flex;gap:5px;flex-wrap:wrap" }, (tool.roles || []).map(function (r) {
-                return pill(r, r === "lead" ? "violet" : "info");
+                return h("span", { class: "pill " + (r === "lead" ? "violet" : "info"), title: r, text: roleZh(r) });
               }))
             ),
             h("div", { class: "drawer-section" },
-              h("h4", { text: "Tool description（发给模型）" }),
+              h("h4", { text: "模型可见说明" }),
               descInput,
               h("div", { class: "sub", style: "margin-top:5px", text: "代码默认：" + (tool.base_description || "—") })
             ),
             h("div", { class: "drawer-section" },
-              h("h4", { text: "参数（name / type / required 只读；description 与标量默认值可编辑）" }),
+              h("h4", { text: "参数（名称、类型、必填项只读；描述与标量默认值可编辑）" }),
               paramTable
             ),
             errEl
@@ -365,9 +359,9 @@
           state.roles.map(function (r) { return h("option", { value: r.role, text: roleZh(r.role) }); })
         ));
         roleSel.value = state.role;
-        renderStats(); renderGrid();
+        roleSel.title = state.roles.length + " 个角色（lead + 7 子代理角色）";
+        renderGrid();
         await refreshAudit();
-        ctx.setMeta("工具 " + state.tools.length + " · 覆盖 " + state.tools.filter(function (t) { return t.overridden; }).length);
       }
 
       searchInput.addEventListener("input", function () { state.q = searchInput.value.trim().toLowerCase(); renderGrid(); });

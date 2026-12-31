@@ -8,7 +8,7 @@ weakened by registry metadata).
 from __future__ import annotations
 from dataclasses import dataclass, field
 
-SPAWNABLE_ROLES = ("recon", "hunter", "trace", "verifier", "record_verifier", "critic", "reproducer")
+SPAWNABLE_ROLES = ("recon", "hunter", "trace", "verifier", "record_verifier", "final_verifier", "critic", "reproducer")
 
 
 @dataclass(frozen=True)
@@ -94,6 +94,7 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
             "fact_type": {"type": "string", "enum": ["observation", "candidate", "verdict", "coverage", "note", "coverage_unit", "runtime_verification"]},
             "only_unverified": {"type": "boolean", "description": "Only candidates still awaiting candidate_review gate."},
             "needs_record_review": {"type": "boolean", "description": "Only candidates that passed candidate_review and await record_review gate."},
+            "needs_final_review": {"type": "boolean", "description": "Only confirmed candidates that still await the independent final_verifier gate (final_review)."},
         }, []),
         _fn("get_fact", "Get full detail of one fact node by fact_id, including its latest verdict.", {
             "fact_id": {"type": "string"},
@@ -193,8 +194,8 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
             "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120},
         }, []))
     if is_root and can_spawn:
-        schemas.append(_fn("spawn_reviewers", "Graph-obligation review dispatch: code reads open review obligations from the graph, picks one gate per wave (candidate_review before record_review before tiebreak when gate='auto'), auto-attaches exact context_fact_ids, and dispatches small independent reviewer batches (default 1 candidate per reviewer, hard cap 2). tiebreak dispatches a fresh independent verifier that must not inherit prior verdict reasoning. Returns fresh open_review_obligations after the wave finishes. Call again until all counts reach zero.", {
-            "gate": {"type": "string", "enum": ["auto", "candidate_review", "record_review", "tiebreak"]},
+        schemas.append(_fn("spawn_reviewers", "Graph-obligation review dispatch: code reads open review obligations from the graph, picks one gate per wave (candidate_review before record_review before tiebreak before final_review when gate='auto'), auto-attaches exact context_fact_ids, and dispatches small independent reviewer batches (default 1 candidate per reviewer, hard cap 2). tiebreak dispatches a fresh independent verifier that must not inherit prior verdict reasoning; final_review dispatches a fresh final_verifier for each already-confirmed candidate (post-confirmation final verification). Returns fresh open_review_obligations after the wave finishes. Call again until all counts reach zero.", {
+            "gate": {"type": "string", "enum": ["auto", "candidate_review", "record_review", "tiebreak", "final_review"]},
             "max_tasks": {"type": "integer", "minimum": 1, "maximum": 8},
             "candidates_per_task": {"type": "integer", "minimum": 1, "maximum": 2},
         }, []))
@@ -220,7 +221,7 @@ def build_tool_schemas(role: str, depth: int, is_root: bool, max_depth: int, all
             "owner": {"type": "string"},
             "status": {"type": "string", "enum": ["open", "resolved", "dropped"]},
         }, ["question", "status"]))
-        schemas.append(_fn("finish", "Finish the whole audit run. Refused if unverified/needs_tiebreak candidates or open plan items / open questions remain unless residual_risk=true.", {
+        schemas.append(_fn("finish", "Finish the whole audit run. Refused if unverified/pending_record/needs_tiebreak candidates, open plan items / open questions, an invalid coverage ledger, or unmet phase obligations remain (phase obligations: recon — a recon-authored cited observation; critic — a critic-authored coverage fact; final_verify — every confirmed candidate has a final_verifier final_review verdict) unless residual_risk=true.", {
             "summary": {"type": "string"}, "residual_risk": {"type": "boolean"},
         }, ["summary"]))
         schemas.append(_fn("retire_memory", "Soft-retire a cross-run memory entry (status=retired, audited; never physically deleted). Only Lead may call this.", {

@@ -163,6 +163,8 @@ class ScriptedBackend:
             return self._verifier(messages, available)
         if role == "record_verifier":
             return self._record_verifier(messages, available)
+        if role == "final_verifier":
+            return self._final_verifier(messages, available)
         if role == "critic":
             return self._critic(messages, available)
         if role == "reproducer":
@@ -239,6 +241,9 @@ class ScriptedBackend:
         done4, action4, cursor = review_stage_done("record_review", "pending_record_count", cursor)
         if not done4:
             return action4
+        done4b, action4b, cursor = review_stage_done("final_review", "final_review_count", cursor)
+        if not done4b:
+            return action4b
 
         # Stage 5: Critic coverage review
         critic_idx_list = spawn_indices("ROLE_STAGE:critic")
@@ -276,8 +281,12 @@ class ScriptedBackend:
         if closure_calls:
             last_c = closure_calls[-1]
             brief = ((hist[last_c]["result"] or {}).get("open_review_obligations") or {})
-            still_open = int(brief.get("unverified_count") or 0) + int(brief.get("pending_record_count") or 0)
-            if still_open > 0 and len(closure_calls) < 4 and (hist[last_c]["result"] or {}).get("ok"):
+            still_open = (
+                int(brief.get("unverified_count") or 0)
+                + int(brief.get("pending_record_count") or 0)
+                + int(brief.get("final_review_count") or 0)
+            )
+            if still_open > 0 and len(closure_calls) < 8 and (hist[last_c]["result"] or {}).get("ok"):
                 return tc("spawn_reviewers", {"gate": "auto", "max_tasks": 8, "candidates_per_task": 1})
         else:
             return tc("spawn_reviewers", {"gate": "auto", "max_tasks": 8, "candidates_per_task": 1})
@@ -699,6 +708,64 @@ class ScriptedBackend:
         dec = next(((h["arguments"] or {}).get("decision") for h in ok_reports), "unresolved")
         return _reply(len(hist), "记录复核门交卷。", [_tool_call("rv_fin", "finish_subagent", {
             "summary": f"记录复核门最终裁决：{dec}（独立静态证据链核对完成）。",
+            "fact_ids": fact_ids,
+        })], messages)
+
+    def _final_verifier(self, messages: list[dict], available: set[str]) -> dict:
+        """Deterministic post-confirmation final verification (final_review gate)."""
+        hist = _history(messages)
+        facts = _context_facts_from_prompt(_user_prompt(messages))
+        cand = next((f for f in facts if f.get("fact_type") == "candidate"), None)
+        reads = [h for h in hist if h["name"] == "read_code_slice"]
+        reports = [h for h in hist if h["name"] == "report_fact"]
+
+        if cand is None:
+            if not any(h["name"] == "finish_subagent" for h in hist):
+                return _reply(len(hist), "缺少候选事实，结束终验。", [_tool_call("fv_fin0", "finish_subagent", {
+                    "summary": "终验未获得候选事实，未产出 final_review 裁决。", "fact_ids": [],
+                })], messages)
+        if cand is not None and not reads:
+            c0 = (cand.get("citations") or [{}])[0]
+            file = c0.get("file", "app.py")
+            ls = max(1, int(c0.get("line_start") or 1) - 3)
+            le = int(c0.get("line_end") or ls) + 5
+            return _reply(len(hist), "终验门独立重读候选记录引用源码。", [
+                _tool_call("fv_read", "read_code_slice", {"file": file, "start_line": ls, "end_line": le})
+            ], messages)
+        if cand is not None and not reports:
+            r0 = reads[-1]["result"] or {}
+            rows = r0.get("lines") or []
+            file = r0.get("file") or (cand.get("citations") or [{}])[0].get("file", "app.py")
+            citations = []
+            for c in cand.get("citations") or []:
+                matching = [x for x in rows if c.get("line_start", 0) <= x["no"] <= c.get("line_end", 0)]
+                if matching:
+                    citations.append({
+                        "file": file, "line_start": matching[0]["no"], "line_end": matching[-1]["no"],
+                        "code": "\n".join(x["code"] for x in matching),
+                    })
+            if not citations and rows:
+                citations.append(_cite_from_lines(file, rows, 0, min(3, len(rows))))
+            decision = "supported" if citations else "unresolved"
+            title = f"独立终验通过：{str(cand.get('title') or '')[:52]}" if decision == "supported" else f"独立终验未决：{str(cand.get('title') or '')[:52]}"
+            detail = (
+                "独立终验门重新读取候选引用源码与关键周边，核对双门确认记录仍然成立；终验结论 supported（不改写静态双门状态）。"
+                if decision == "supported" else "终验缺少可复核的逐字引用，保持未决。"
+            )
+            return _reply(len(hist), f"签发独立终验门裁决：{decision}", [_tool_call("fv_fact", "report_fact", {
+                "fact_type": "verdict",
+                "title": title,
+                "detail": detail,
+                "citations": citations,
+                "target_fact_id": cand.get("fact_id") or cand.get("id"),
+                "decision": decision,
+                "meta_extra": {"final_verified": decision == "supported", "runtime_validated": False},
+            })], messages)
+        ok_reports = [h for h in reports if (h["result"] or {}).get("ok")]
+        fact_ids = [h["result"]["fact_id"] for h in ok_reports if h["result"].get("fact_id")]
+        dec = next(((h["arguments"] or {}).get("decision") for h in ok_reports), "unresolved")
+        return _reply(len(hist), "终验门交卷。", [_tool_call("fv_fin", "finish_subagent", {
+            "summary": f"独立终验门最终裁决：{dec}（对 confirmed 候选记录的最终独立核验完成）。",
             "fact_ids": fact_ids,
         })], messages)
 

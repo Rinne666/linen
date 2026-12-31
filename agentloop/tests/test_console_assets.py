@@ -46,16 +46,19 @@ class ConsoleAssetTests(unittest.TestCase):
             try:
                 s, shell = self._get(base, "/")
                 self.assertEqual(s, 200)
-                for needle in ("id=\"mainNav\"", "id=\"globalSearch\"", "id=\"sidebar\"",
+                for needle in ("id=\"mainNav\"", "id=\"sidebar\"",
                                "/static/app.js", "/static/audit-radial.js",
                                "/static/views/radial.js", "/static/views/workbench.js",
-                               "/static/views/tools.js", "/static/views/skills.js",
-                               "/static/views/extensions.js",
+                               "/static/views/tools.js",
+                               "/static/views/skills.js", "/static/views/extensions.js",
                                "href=\"#/settings/tools\"", "href=\"#/settings/skills\"",
-                               "href=\"#/settings/extensions\"", "data-nav=\"extensions\"",
-                               "/static/views/run.js", "href=\"#/workbench\"",
-                               "data-nav=\"overview\"", "data-nav=\"findings\"", "data-nav=\"workbench\""):
+                               "href=\"#/graph\"", "/static/views/run.js", "href=\"#/workbench\"",
+                               "data-nav=\"overview\"", "data-nav=\"findings\"",
+                               "data-nav=\"workbench\"", "data-nav=\"graph\""):
                     self.assertIn(needle, shell, needle)
+                # The global search box is gone from the top bar (in-page filters only).
+                self.assertNotIn("globalSearch", shell)
+                self.assertNotIn("top-search", shell)
                 for p in ("/static/shell.css", "/static/app.js", "/static/ui.js", "/static/audit-radial.js",
                           "/static/views/auth.js", "/static/views/overview.js",
                           "/static/views/radial.js", "/static/views/workbench.js",
@@ -76,26 +79,56 @@ class ConsoleAssetTests(unittest.TestCase):
                 s, ui_js = self._get(base, "/static/ui.js")
                 self.assertIn("window.AgentloopUI", ui_js)
                 self.assertIn("pipelineStage", ui_js)
-                for path, marker in (("/static/views/overview.js", "ov-conclusion"),
-                                     ("/static/views/findings.js", "可信度流水线"),
+                # Phase obligations / final verification frontend sync.
+                _, ui_body = self._get(base, "/static/ui.js")
+                self.assertIn("final_verifier", ui_body)
+                self.assertIn("final_review", ui_body)
+                _, run_body = self._get(base, "/static/views/run.js")
+                self.assertIn("阶段义务", run_body)
+                self.assertIn("require_phase_obligations", run_body)
+                _, findings_body = self._get(base, "/static/views/findings.js")
+                self.assertIn("终验门", findings_body)
+                self.assertIn("final_verification", findings_body)
+                _, settings_body = self._get(base, "/static/views/settings.js")
+                self.assertIn("final_verifier", settings_body)
+                _, audit_body = self._get(base, "/static/audit-radial.js")
+                self.assertIn("phase_recon", audit_body)
+                self.assertIn("final_verification", audit_body)
+                for path, marker in (("/static/views/findings.js", "可信度流水线"),
+                                     ("/static/views/findings.js", "findings-project-rail"),
                                      ("/static/views/run.js", "阶段时间线"),
                                      ("/static/views/run.js", "事件日志"),
                                      ("/static/views/compare.js", "两次结果无差异"),
                                      ("/static/views/workbench.js", "三步发起第一次审计"),
+                                     ("/static/views/workbench.js", "查看过程图谱 →"),
+                                     ("/static/views/radial.js", "A.register(\"graph\""),
+                                     ("/static/views/radial.js", "阶段时间线"),
+                                     ("/static/views/radial.js", "已精读"),
+                                     ("/static/views/overview.js", "未分组运行"),
+                                     ("/static/views/overview.js", "候选"),
                                      ("/static/views/settings.js", "敏感配置"),
-                                     ("/static/shell.css", "sticky-actions")):
+                                     ("/static/shell.css", "sticky-actions"),
+                                     ("/static/shell.css", "select-card")):
                     _, body = self._get(base, path)
                     self.assertIn(marker, body, path + " missing " + marker)
+                # The workbench no longer renders a graph tab of its own.
+                _, wb_body = self._get(base, "/static/views/workbench.js")
+                self.assertNotIn("过程时间线 / 图谱", wb_body)
+                _, graph_body = self._get(base, "/static/views/radial.js")
+                self.assertIn('A.register("graph"', graph_body)
+                # The graph page must not depend on a newly added static route:
+                # a server started before the change would 404 it and leave #/graph blank.
+                self.assertNotIn("/static/views/graph.js", shell)
                 # Workbench merged into the console: legacy URLs redirect to in-console routes.
                 code, headers, _ = self._get_no_redirect(base, "/workbench")
                 self.assertEqual(code, 302)
                 self.assertEqual(headers.get("Location"), "/#/workbench")
                 code, headers, _ = self._get_no_redirect(base, "/workbench?run=run_abc")
                 self.assertEqual(code, 302)
-                self.assertEqual(headers.get("Location"), "/#/runs/run_abc?tab=graph")
+                self.assertEqual(headers.get("Location"), "/#/graph?run=run_abc")
                 code, headers, _ = self._get_no_redirect(base, "/workbench?project=proj_x&embed=1")
                 self.assertEqual(code, 302)
-                self.assertEqual(headers.get("Location"), "/#/workbench?project=proj_x&tab=graph")
+                self.assertEqual(headers.get("Location"), "/#/graph?project=proj_x")
                 code, headers, _ = self._get_no_redirect(base, "/workbench.html")
                 self.assertEqual(code, 302)
                 self.assertEqual(headers.get("Location"), "/#/workbench")

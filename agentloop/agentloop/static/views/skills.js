@@ -3,6 +3,7 @@
   "use strict";
   var A = window.AgentloopApp;
   var h = A.h, api = A.api, ctx = A.ctx;
+  var U = window.AgentloopUI;
   var activeModal = null;
 
   function enc(s) { return encodeURIComponent(String(s)); }
@@ -29,8 +30,25 @@
     activeModal = el;
     return modal;
   }
-  function field(label, control, hint) {
-    return h("div", { class: "field" }, h("label", { text: label }), control, hint ? h("div", { class: "hint", text: hint }) : null);
+  function field(label, control, hint, tip) {
+    return h("div", { class: "field" },
+      h("label", { text: label, title: tip || "" }), control, hint ? h("div", { class: "hint", text: hint }) : null);
+  }
+
+  // Chinese display names for the shipped skills; the raw frontmatter stays in the tooltip.
+  var SKILL_ZH = {
+    "codeaudit": { title: "代码审计流程", desc: "授权目标的全流程审计：清点入口、正向追踪、独立双门复核、覆盖处置与可选的非自证运行时验证。" },
+    "evidence-gates": { title: "证据门禁与裁决纪律", desc: "判定候选是否真正成立、准备或审计独立复核裁决，并区分静态已确认与运行时验证证据。" },
+    "role-templates": { title: "角色提示词模板", desc: "主控派发子代理时使用的角色提示词模板（侦察 / 猎查 / 初核 / 终核 / 复盘 / 复现）。" },
+    "sandbox-runtime-verification": { title: "沙箱运行时验证", desc: "为静态已确认的 Python 候选准备复现任务：编写 PoC、构造非空修复负对照，并遵守 fail-closed 沙箱契约。" },
+  };
+  function skillTitle(sk) {
+    var zh = SKILL_ZH[sk.name];
+    return zh ? zh.title : (sk.name || "未命名技能");
+  }
+  function skillDesc(sk) {
+    var zh = SKILL_ZH[sk.name];
+    return zh ? zh.desc : U.maskEnums(sk.description || "（无描述）");
   }
 
   function buildTree(files) {
@@ -69,20 +87,16 @@
   }
 
   A.register("skills", {
-    title: "技能库",
+    title: "技能与扩展",
     render: async function (root) {
-      var state = { skills: [], selected: null, files: [], file: null, content: "", q: "" };
+      var state = { skills: [], selected: null, files: [], file: null, content: "", q: "", extCleanup: null, mode: "preview" };
 
       var pageHead = h("div", { class: "page-head" },
-        h("div", { class: "titles" },
-          h("h2", { text: "技能库" }),
-          h("div", { class: "sub", text: "SKILL.md 审计方法资产（agentskills.io 风格 frontmatter，支持多文件）；运行时已接入渐进披露：agent 初始只看到名称+描述目录，正文通过 read_skill / read_skill_file 按需读取，技能只提供方法、不构成证据也不授予权限。" })
-        ),
+        h("div", { class: "titles" }, h("h2", { text: "技能与扩展" })),
         h("div", { class: "page-actions" },
-          h("button", { type: "button", class: "btn primary", text: "＋ 新建技能", onclick: openCreateModal })
+          h("button", { type: "button", class: "btn primary", text: "＋ 新建技能", title: "存放目录：skills/<name>/SKILL.md", onclick: openCreateModal })
         )
       );
-      var statsHost = h("section", { class: "stat-row" });
       var searchInput = h("input", { type: "text", placeholder: "搜索技能名 / 描述", "aria-label": "搜索技能" });
       var listHost = h("div", { class: "skill-list" });
       var sidePanel = h("div", { class: "panel skill-side" },
@@ -92,37 +106,45 @@
       );
       var detailHost = h("div", { class: "skill-main" });
       var layout = h("div", { class: "skills-layout" }, sidePanel, detailHost);
-      root.replaceChildren(pageHead, statsHost, layout);
+      // Extensions live behind one collapsed entry: the empty MCP/plugin areas stay off the demo path.
+      var extHost = h("div", { class: "panel-b" });
+      var extPanel = h("details", { class: "panel ext-panel" },
+        h("summary", { class: "panel-h" }, h("span", { text: "扩展能力" }), h("span", { class: "spacer" }),
+          h("span", { class: "sub", text: "MCP 服务 · 插件 · 变更审计" })
+        ),
+        extHost
+      );
+      extPanel.addEventListener("toggle", function () {
+        if (!extPanel.open || extHost.childNodes.length) return;
+        if (window.AgentloopExtensions && window.AgentloopExtensions.mount) {
+          window.AgentloopExtensions.mount(extHost).then(function (cleanup) {
+            state.extCleanup = cleanup;
+          }).catch(showErr);
+        } else {
+          extHost.replaceChildren(h("div", { class: "empty", text: "扩展能力组件未加载。" }));
+        }
+      });
+      root.replaceChildren(pageHead, layout, extPanel, U.notesFold([
+        "SKILL.md 审计方法资产（agentskills.io 风格 frontmatter，支持多文件）；运行时已接入渐进披露：agent 初始只看到名称+描述目录，正文通过 read_skill / read_skill_file 按需读取，技能只提供方法、不构成证据也不授予权限。",
+      ]));
       searchInput.addEventListener("input", function () { state.q = searchInput.value.trim().toLowerCase(); renderList(); });
 
       function showErr(err) {
         if (err && err.status === 401) return;
         A.toast((err && err.message) || String(err));
       }
-      function statCard(label, value, note) {
-        return h("div", { class: "stat-card" },
-          h("div", { class: "stat-label", text: label }),
-          h("div", { class: "stat-value", text: String(value) }),
-          note ? h("div", { class: "stat-note", text: note }) : null
-        );
-      }
-      function renderStats() {
-        var files = 0;
-        var withMcps = 0;
-        state.skills.forEach(function (s) { files += (s.files || []).length; if ((s.mcps || []).length) withMcps++; });
-        statsHost.replaceChildren(
-          statCard("技能", state.skills.length, "skills/<name>/SKILL.md"),
-          statCard("文件", files, "含 SKILL.md 与附属脚本"),
-          statCard("关联 MCP", withMcps, "frontmatter mcps 声明（未接入运行时）")
-        );
-      }
       function renderList() {
         var skills = state.skills.filter(function (s) {
           if (!state.q) return true;
           return (s.name + " " + (s.description || "")).toLowerCase().indexOf(state.q) !== -1;
         });
+        var totalFiles = 0;
+        state.skills.forEach(function (s) { totalFiles += (s.files || []).length; });
         var countEl = document.getElementById("skillCount");
-        if (countEl) countEl.textContent = skills.length + " / " + state.skills.length;
+        if (countEl) {
+          countEl.textContent = skills.length === state.skills.length ? (state.skills.length + " 个") : ("匹配 " + skills.length + " 个");
+          countEl.title = "文件共 " + totalFiles + " 个（含 SKILL.md 与附属脚本）";
+        }
         if (!skills.length) {
           listHost.replaceChildren(h("div", { class: "tbl-empty", text: state.skills.length ? "没有匹配的技能。" : "还没有技能，点击「新建技能」创建一个。" }));
           return;
@@ -130,13 +152,14 @@
         listHost.replaceChildren.apply(listHost, skills.map(function (s) {
           return h("button", {
             type: "button", class: "skill-item " + (s.name === state.selected ? "active" : ""),
+            title: s.name,
             onclick: function () { openSkill(s.name).catch(showErr); },
           },
-            h("div", { class: "skill-item-name", text: s.name }),
-            h("div", { class: "skill-item-desc", text: s.description || "(无描述)" }),
+            h("div", { class: "skill-item-name", text: skillTitle(s) }),
+            h("div", { class: "skill-item-desc", text: skillDesc(s) }),
             h("div", { class: "skill-item-sub" },
               h("span", { text: (s.files || []).length + " 文件" }),
-              (s.mcps || []).length ? h("span", { class: "agent-role-tag", text: "mcps " + s.mcps.length }) : null
+              (s.mcps || []).length ? h("span", { class: "agent-role-tag", text: "MCP " + s.mcps.length }) : null
             )
           );
         }));
@@ -150,17 +173,20 @@
         }
         var metaPanel = h("div", { class: "panel" },
           h("div", { class: "panel-h" },
-            h("span", { class: "mono", style: "font-size:14px", text: skill.name }),
+            h("span", { style: "font-size:14px;font-weight:700", title: skill.name, text: skillTitle(skill) }),
             (skill.license ? pill(skill.license, "") : null),
             (skill.compatibility ? pill(skill.compatibility, "info") : null),
             h("span", { class: "spacer" }),
             h("button", { type: "button", class: "btn small", text: "编辑元信息", onclick: function () { openMetaModal(skill); } }),
-            h("button", { type: "button", class: "btn small danger", text: "删除技能", onclick: function () { deleteSkill(skill); } })
+            U.moreMenu([
+              { label: "导出技能正文", onClick: function () { exportSkill(skill); } },
+              { label: "删除技能", danger: true, onClick: function () { deleteSkill(skill); } },
+            ])
           ),
           h("div", { class: "panel-b" },
-            h("div", { class: "skill-desc", text: skill.description || "(无描述)" }),
+            h("div", { class: "skill-desc", title: skill.description || "", text: skillDesc(skill) }),
             h("div", { class: "filters", style: "margin-top:9px" },
-              h("span", { class: "sub", text: "MCP 声明（frontmatter mcps）:" }),
+              h("span", { class: "sub", text: "关联 MCP：", title: "frontmatter mcps 声明（未接入运行时）" }),
               (skill.mcps || []).length ? h("span", { class: "chips", style: "display:inline-flex;gap:4px;flex-wrap:wrap" }, skill.mcps.map(function (m) { return pill(m, "violet"); })) : h("span", { class: "sub", text: "无" })
             )
           )
@@ -184,6 +210,8 @@
         if (!state.files.length) treeHost.appendChild(h("div", { class: "sub", style: "padding:8px", text: "没有文件" }));
         else renderTree(buildTree(state.files), 0);
 
+        // 展示层中文化：预览用中文枚举，编辑仍面对原文（数据层取值不变）。
+        var preview = h("pre", { class: "code skill-preview", text: U.maskEnums(state.content || "") });
         var editor = h("textarea", { class: "skill-editor", rows: "18", spellcheck: "false", disabled: !state.file, placeholder: "选择左侧文件以编辑" });
         editor.value = state.file ? state.content : "";
         editor.addEventListener("input", function () { state.content = editor.value; });
@@ -200,7 +228,7 @@
               A.toast("已保存 " + state.file);
               if (state.file === "SKILL.md") {
                 await refreshList();
-                renderStats(); renderList(); renderDetail();
+                renderList(); renderDetail();
               }
             } catch (err) {
               statusEl.textContent = "保存失败：" + ((err && err.message) || err);
@@ -209,19 +237,33 @@
         });
         var newFileBtn = h("button", { type: "button", class: "btn small", text: "＋ 新建文件", onclick: function () { openNewFileModal(skill); } });
         var delFileBtn = h("button", {
-          type: "button", class: "btn small danger", text: "删除文件", disabled: !state.file || state.file === "SKILL.md",
-          title: state.file === "SKILL.md" ? "SKILL.md 不能单独删除；请删除整个技能" : "",
-          onclick: async function () {
+          type: "button", class: "btn small", text: "⋯", "aria-label": "文件操作",
+          disabled: !state.file || state.file === "SKILL.md",
+          title: state.file === "SKILL.md" ? "SKILL.md 不能单独删除；请删除整个技能" : "删除当前文件",
+          onclick: function (ev) {
+            ev.stopPropagation();
             if (!state.file) return;
             if (!window.confirm("删除文件 " + state.file + " ?")) return;
-            try {
-              await api(fileUrl(skill.name, state.file), { method: "DELETE" });
+            api(fileUrl(skill.name, state.file), { method: "DELETE" }).then(function () {
               A.toast("已删除 " + state.file);
-              await openSkill(skill.name);
-            } catch (err) { showErr(err); }
+              return openSkill(skill.name);
+            }).catch(showErr);
           },
         });
 
+        var modeBtnPreview = h("button", { type: "button", class: "chip " + (state.mode === "preview" ? "active" : ""), text: "预览", title: "展示层：英文枚举已中文化" });
+        var modeBtnEdit = h("button", { type: "button", class: "chip " + (state.mode === "edit" ? "active" : ""), text: "编辑原文", title: "编辑原始 SKILL.md（数据层不变）" });
+        var bodyHost = h("div", { class: "panel-b" });
+        function paintBody() {
+          var editing = state.mode === "edit";
+          modeBtnPreview.classList.toggle("active", !editing);
+          modeBtnEdit.classList.toggle("active", editing);
+          bodyHost.replaceChildren(editing ? editor : preview);
+          saveBtn.hidden = !editing;
+          statusEl.hidden = !editing;
+        }
+        modeBtnPreview.addEventListener("click", function () { state.mode = "preview"; paintBody(); });
+        modeBtnEdit.addEventListener("click", function () { state.mode = "edit"; paintBody(); });
         var workPanel = h("div", { class: "panel" },
           h("div", { class: "panel-h" },
             h("span", { text: "文件树" }),
@@ -232,12 +274,13 @@
           h("div", { class: "panel-h", style: "border-top:1px solid var(--line);border-bottom:1px solid var(--line)" },
             h("span", { class: "mono", style: "font-size:12px", text: state.file || "未选择文件" }),
             h("span", { class: "spacer" }),
+            h("div", { class: "chips" }, modeBtnPreview, modeBtnEdit),
             statusEl, saveBtn, delFileBtn
           ),
-          h("div", { class: "panel-b" }, editor)
+          bodyHost
         );
+        paintBody();
         detailHost.replaceChildren(metaPanel, workPanel);
-        ctx.setMeta("技能 " + state.skills.length + " · " + skill.name);
       }
 
       async function refreshList() {
@@ -261,7 +304,7 @@
         }
         await refreshList();
         state.selected = name;
-        renderStats(); renderList(); renderDetail();
+        renderList(); renderDetail();
       }
       async function openFile(path) {
         var res = await api(fileUrl(state.selected, path));
@@ -273,7 +316,7 @@
         await refreshList();
         if (!state.selected && state.skills.length) state.selected = state.skills[0].name;
         if (state.selected) await openSkill(state.selected, state.file);
-        else { renderStats(); renderList(); renderDetail(); }
+        else { renderList(); renderDetail(); }
       }
 
       function openCreateModal() {
@@ -290,7 +333,7 @@
             errEl.textContent = "";
             var name = nameIn.value.trim();
             if (!name) { errEl.textContent = "请填写技能名"; return; }
-            if (!descIn.value.trim()) { errEl.textContent = "description 必填"; return; }
+            if (!descIn.value.trim()) { errEl.textContent = "请填写描述"; return; }
             var mcps = mcpsIn.value.split(",").map(function (x) { return x.trim(); }).filter(Boolean);
             saveBtn.disabled = true;
             try {
@@ -311,9 +354,13 @@
         openModal({
           title: "新建技能", wide: true,
           body: [
-            h("div", { class: "form-grid" }, field("技能名（小写字母/数字/连字符，1-64）", nameIn), field("License", licIn), field("Compatibility", compIn), field("关联 MCP（逗号分隔）", mcpsIn)),
-            field("Description（必填）", descIn),
-            field("初始指令正文（Markdown，可选）", bodyIn),
+            h("div", { class: "form-grid" },
+              field("技能名", nameIn, null, "小写字母/数字/连字符，1-64"),
+              field("许可证", licIn), field("兼容性", compIn),
+              field("关联 MCP", mcpsIn, null, "逗号分隔")
+            ),
+            field("描述（必填）", descIn),
+            field("初始指令正文（可选）", bodyIn),
             errEl,
           ],
           footer: [h("button", { type: "button", class: "btn", text: "取消", onclick: closeModal }), saveBtn],
@@ -330,7 +377,7 @@
           type: "button", class: "btn primary", text: "保存元信息",
           onclick: async function () {
             errEl.textContent = "";
-            if (!descIn.value.trim()) { errEl.textContent = "description 不能为空"; return; }
+            if (!descIn.value.trim()) { errEl.textContent = "描述不能为空"; return; }
             saveBtn.disabled = true;
             try {
               await api("/api/skills/" + enc(skill.name) + "/meta", { method: "PUT", body: {
@@ -339,7 +386,7 @@
               } });
               closeModal();
               A.toast("元信息已更新");
-              await refreshList(); renderStats(); renderList(); renderDetail();
+              await refreshList(); renderList(); renderDetail();
             } catch (err) {
               errEl.textContent = (err && err.message) || "保存失败";
               saveBtn.disabled = false;
@@ -349,8 +396,8 @@
         openModal({
           title: "编辑元信息 · " + skill.name, wide: true,
           body: [
-            field("Description（必填）", descIn),
-            h("div", { class: "form-grid" }, field("License", licIn), field("Compatibility", compIn), field("关联 MCP（逗号分隔）", mcpsIn)),
+            field("描述（必填）", descIn),
+            h("div", { class: "form-grid" }, field("许可证", licIn), field("兼容性", compIn), field("关联 MCP", mcpsIn, null, "逗号分隔")),
             errEl,
           ],
           footer: [h("button", { type: "button", class: "btn", text: "取消", onclick: closeModal }), saveBtn],
@@ -381,9 +428,21 @@
         });
         openModal({
           title: "新建文件 · " + skill.name,
-          body: [field("相对路径（不允许 .. / 绝对路径）", pathIn), errEl],
+          body: [field("相对路径", pathIn, null, "不允许 .. / 绝对路径"), errEl],
           footer: [h("button", { type: "button", class: "btn", text: "取消", onclick: closeModal }), saveBtn],
         });
+      }
+
+      function exportSkill(skill) {
+        var body = "---" + "\nname: " + skill.name + "\ndescription: " + (skill.description || "") + "\n---\n\n"
+          + (skill.instructions || "");
+        var blob = new Blob([body], { type: "text/markdown;charset=utf-8" });
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement("a");
+        a.href = url; a.download = skill.name + ".md";
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
+        A.toast("已导出 " + skill.name);
       }
 
       async function deleteSkill(skill) {
@@ -402,6 +461,7 @@
       return function () {
         window.removeEventListener("agentloop:refresh", onRefresh);
         closeModal();
+        if (state.extCleanup) { try { state.extCleanup(); } catch (e) { /* ignore */ } state.extCleanup = null; }
       };
     },
   });

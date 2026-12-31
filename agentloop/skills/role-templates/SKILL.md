@@ -15,6 +15,7 @@ description: "主控派发子代理时使用的角色提示词模板（侦察/�
 - `templates/verifier.md`：初核
 - `templates/verifier-tiebreak.md`：同门冲突时的独立仲裁
 - `templates/record_verifier.md`：终核
+- `templates/final_verifier.md`：独立终验（仅核验已 confirmed 的候选记录）
 - `templates/critic.md`：覆盖复盘
 - `templates/reproducer.md`：运行时复现
 

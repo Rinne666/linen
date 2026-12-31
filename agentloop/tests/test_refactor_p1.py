@@ -93,7 +93,7 @@ class HookTests(unittest.TestCase):
         hooks.on_after_tool(lambda ctx, res: seen.append(("post", ctx["tool"], bool(res.get("ok")))))
         r = AgentLoopRunner(
             "run_hooks", "hooks test", SAMPLE_TARGET, tmp / "run", backend_name="scripted",
-            backend=ProbeBackend(), config={}, hooks=hooks,
+            backend=ProbeBackend(), config={"require_phase_obligations": False}, hooks=hooks,
         )
         r.prepare()
         self.addCleanup(r.store.close)

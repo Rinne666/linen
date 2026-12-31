@@ -128,7 +128,49 @@ class GateAndPolicyTests(TempCase):
             self.assertTrue(rv_ok["ok"], rv_ok)
             all_f = r.store.list_nodes(r.run_id, "fact")
             self.assertEqual(evaluate_candidate(node, all_f, True), "confirmed")
-            self.assertTrue(r._exec_finish(r.lead_agent_id, "done", residual_risk=False)["accepted"])
+
+            # Phase obligations: confirmed alone is not enough — a clean finish is refused
+            # until recon deliverable, critic coverage fact, and final_review verdict exist.
+            fin_phase = r._exec_finish(r.lead_agent_id, "done", residual_risk=False)
+            self.assertFalse(fin_phase["accepted"])
+            self.assertEqual(fin_phase["error"], "phase_obligations_open")
+            self.assertEqual(set(fin_phase["missing_phases"]), {"recon", "critic", "final_verify"})
+
+            # Satisfy recon deliverable (cited observation by role='recon')
+            r.store.spawn_agent(r.run_id, "ag_recon1", r.lead_agent_id, "recon", "recon", 1, [])
+            rec_ok = r._tool_report_fact("ag_recon1", "recon", {
+                "fact_type": "observation", "title": "recon observation", "detail": "entry to sink",
+                "citations": [{"file": "app.py", "line_start": 13, "line_end": 14, "code": code}],
+            }, [])
+            self.assertTrue(rec_ok["ok"], rec_ok)
+            # Satisfy critic deliverable (coverage fact by role='critic')
+            r.store.spawn_agent(r.run_id, "ag_critic1", r.lead_agent_id, "critic", "critic", 1, [])
+            crit_ok = r._tool_report_fact("ag_critic1", "critic", {
+                "fact_type": "coverage", "title": "coverage review", "detail": "gaps reviewed",
+                "citations": [],
+            }, [])
+            self.assertTrue(crit_ok["ok"], crit_ok)
+
+            fin_final_pending = r._exec_finish(r.lead_agent_id, "done", residual_risk=False)
+            self.assertFalse(fin_final_pending["accepted"])
+            self.assertEqual(fin_final_pending["error"], "phase_obligations_open")
+            self.assertEqual(fin_final_pending["missing_phases"], ["final_verify"])
+
+            # final_verifier signs the post-confirmation final_review verdict; candidate stays confirmed
+            r.store.spawn_agent(r.run_id, "ag_final1", r.lead_agent_id, "final_verifier", "final verify", 1, [cid])
+            fv_ok = r._tool_report_fact("ag_final1", "final_verifier", {
+                "fact_type": "verdict", "title": "final verified", "detail": "record re-read independently",
+                "target_fact_id": cid, "decision": "supported",
+                "citations": [{"file": "app.py", "line_start": 13, "line_end": 14, "code": code}],
+            }, [])
+            self.assertTrue(fv_ok["ok"], fv_ok)
+            fv_node = r.store.get_node(r.run_id, fv_ok["fact_id"])
+            self.assertEqual((fv_node.get("meta") or {}).get("gate"), "final_review")
+            all_f = r.store.list_nodes(r.run_id, "fact")
+            self.assertEqual(evaluate_candidate(node, all_f, True), "confirmed")
+            fin_ok = r._exec_finish(r.lead_agent_id, "done", residual_risk=False)
+            self.assertTrue(fin_ok["accepted"], fin_ok)
+            self.assertTrue(fin_ok["phase_obligations"]["all_met"])
 
             # A newer unresolved verdict at record gate overrides back to needs_validation, strips severity
             v_un = r._tool_report_fact(rv_id, "record_verifier", {

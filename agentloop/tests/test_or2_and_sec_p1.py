@@ -52,6 +52,7 @@ class _Case(unittest.TestCase):
         self.tmp_obj.cleanup()
 
     def make_runner(self, run_id: str, backend=None, **cfg):
+        cfg.setdefault("require_phase_obligations", False)
         r = AgentLoopRunner(
             run_id, "or2/sec test", SAMPLE_TARGET, self.tmp / run_id,
             backend_name="fake" if backend is not None else "scripted",

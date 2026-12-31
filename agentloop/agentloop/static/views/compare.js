@@ -29,7 +29,7 @@
         h("div", { class: "filters" },
           pill(label, "mono"),
           it.severity ? pill(U.sevLabel(it.severity), U.sevCls(it.severity)) : null,
-          pill(it._bucket_label || it._bucket || "", BUCKET_CLS[it._bucket] || ""),
+          pill(U.bucketMeta(it._bucket).label, BUCKET_CLS[it._bucket] || ""),
           it.cwe ? h("span", { class: "raw-tag", text: it.cwe }) : null
         ),
         h("div", { class: "cmp-title", text: it.title || "(无标题)" }),
@@ -43,21 +43,18 @@
     title: "跨运行对照",
     render: async function (root) {
       var pageHead = h("div", { class: "page-head" },
-        h("div", { class: "titles" },
-          h("h2", { text: "跨运行对照" }),
-          h("div", { class: "sub", text: "选择两次运行，按 CWE / 引用文件与行区间 / 标题相似度对齐同一问题；只读对照，不改写任何报告。" })
-        )
+        h("div", { class: "titles" }, h("h2", { text: "跨运行对照" }))
       );
       var pickerHost = h("div", { class: "cmp-pickers" });
-      var statsHost = h("section", { class: "stat-row kpi-row" });
       var resultHost = h("div");
       var actionsHost = h("div", { class: "page-actions", style: "margin:6px 0 14px" });
-      root.replaceChildren(pageHead, pickerHost, actionsHost, statsHost, resultHost);
+      root.replaceChildren(pageHead, pickerHost, actionsHost, resultHost);
 
       var cache = { runs: [] };
       var selA = h("select", { "aria-label": "基线运行 A" });
       var selB = h("select", { "aria-label": "对比运行 B" });
-      var runBtn = h("button", { type: "button", class: "btn primary small", text: "开始对照" });
+      var runBtn = h("button", { type: "button", class: "btn primary small", text: "开始对照",
+        title: "按 CWE / 引用文件与行区间 / 标题相似度对齐同一问题；只读对照，不改写任何报告。" });
       var swapBtn = h("button", { type: "button", class: "btn small", text: "⇄ 交换 A / B" });
       actionsHost.append(runBtn, swapBtn);
 
@@ -68,7 +65,7 @@
         }));
         if (prefer && cache.runs.some(function (r) { return r.run_id === prefer; })) sel.value = prefer;
       }
-      function pickerCard(roleTitle, tip, sel) {
+      function pickerCard(roleTitle, sel) {
         var info = h("div", { class: "cmp-info" });
         function paint() {
           var r = runById(sel.value);
@@ -87,21 +84,13 @@
         }
         sel.addEventListener("change", paint);
         return { node: h("div", { class: "panel cmp-picker" },
-          h("div", { class: "cmp-picker-h" }, h("span", { class: "cmp-role " + (roleTitle.indexOf("A") >= 0 ? "role-a" : "role-b"), text: roleTitle }), h("span", { class: "sub", text: tip })),
+          h("div", { class: "cmp-picker-h" }, h("span", { class: "cmp-role " + (roleTitle.indexOf("A") >= 0 ? "role-a" : "role-b"), text: roleTitle })),
           h("div", { class: "panel-b" }, h("div", { class: "field", style: "margin-bottom:8px" }, h("label", { text: "选择运行" }), sel), info)
         ), paint: paint };
       }
-      var cardA = pickerCard("基线 A", "对照前", selA);
-      var cardB = pickerCard("对比 B", "对照后", selB);
+      var cardA = pickerCard("基线 A", selA);
+      var cardB = pickerCard("对比 B", selB);
       pickerHost.append(cardA.node, cardB.node);
-
-      function statCard(label, value, cls, note) {
-        return h("div", { class: "stat-card" },
-          h("div", { class: "stat-label", text: label }),
-          h("div", { class: "stat-value " + (cls || ""), text: String(value) }),
-          note ? h("div", { class: "stat-note", text: note }) : null
-        );
-      }
 
       async function runCompare() {
         var a = selA.value, b = selB.value;
@@ -120,10 +109,21 @@
         }
       }
 
+      function bucketChangeText(g) {
+        var aIt = (g.a || [])[0], bIt = (g.b || [])[0];
+        if (aIt && bIt) return U.bucketMeta(aIt._bucket).label + " → " + U.bucketMeta(bIt._bucket).label;
+        return g.bucket_change || "";
+      }
+      function sevChangeText(s) {
+        return String(s || "").split("→").map(function (x) {
+          var v = x.trim();
+          return v === "—" ? v : U.sevLabel(v);
+        }).join(" → ");
+      }
       function changePills(g) {
         var out = [];
-        if (g.bucket_change) out.push(pill("状态：" + g.bucket_change, "warn"));
-        if (g.severity_change) out.push(pill("严重程度：" + g.severity_change, "info"));
+        if (g.bucket_change) out.push(pill("状态：" + bucketChangeText(g), "warn"));
+        if (g.severity_change) out.push(pill("严重程度：" + sevChangeText(g.severity_change), "info"));
         return out;
       }
 
@@ -131,21 +131,13 @@
         var s = res.summary || {};
         var groups = res.groups || [];
         var identical = !!s.identical || (Number(s.only_a || 0) === 0 && Number(s.only_b || 0) === 0 && Number(s.bucket_changes || 0) === 0 && Number(s.severity_changes || 0) === 0);
-        var changes = Number(s.bucket_changes || 0) + Number(s.severity_changes || 0);
-        statsHost.replaceChildren(
-          statCard("持续问题", s.both, s.both ? "ok" : "", "两次都出现的同一问题"),
-          statCard("新增（仅 B）", s.only_b, s.only_b ? "info" : "", "B 报出、A 未报"),
-          statCard("消失（仅 A）", s.only_a, s.only_a ? "warn" : "", "A 报出、B 未再报"),
-          statCard("状态 / 严重度变化", changes, changes ? "warn" : "", "状态变化 " + Number(s.bucket_changes || 0) + " · 严重度变化 " + Number(s.severity_changes || 0))
-        );
         var verdictText = identical
-          ? "两次结果无差异：" + s.a_total + " 条候选全部对齐，未发现新增、消失、状态或严重度变化。"
+          ? "候选全部对齐，未发现新增、消失、状态或严重度变化。"
           : "对比 B 相对基线 A：新增 " + s.only_b + " 条、消失 " + s.only_a + " 条、持续 " + s.both + " 条；其中 " +
             Number(s.bucket_changes || 0) + " 条状态变化、" + Number(s.severity_changes || 0) + " 条严重度变化。";
         var verdict = h("div", { class: "cmp-verdict " + (identical ? "is-same" : "is-diff") },
           h("div", { class: "cmp-verdict-title", text: identical ? "两次结果无差异" : "发现差异" }),
-          h("div", { class: "cmp-verdict-text", text: verdictText }),
-          h("div", { class: "sub", text: "基线 A：" + (runById(res.run_a) ? U.runLabel(runById(res.run_a)) : res.run_a) + " · 对比 B：" + (runById(res.run_b) ? U.runLabel(runById(res.run_b)) : res.run_b) })
+          h("div", { class: "cmp-verdict-text", text: verdictText })
         );
 
         var TYPE_LABEL = { both: "持续", only_a: "消失", only_b: "新增" };
@@ -176,11 +168,7 @@
           );
         });
         var tablePanel = h("div", { class: "panel" },
-          h("div", { class: "panel-h" },
-            h("span", { text: "差异明细" }), h("span", { class: "sub", text: groups.length + " 组" }),
-            h("span", { class: "spacer" }),
-            h("span", { class: "sub", text: "启发式对齐，仅作人工参考" })
-          ),
+          h("div", { class: "panel-h" }, h("span", { text: "差异明细" })),
           groups.length ? h("div", { class: "tbl-wrap" },
             h("table", { class: "tbl cmp-table" },
               h("thead", {}, h("tr", {},
@@ -205,8 +193,7 @@
             h("span", { class: "cmp-title", text: g.title || "" }),
             h("span", { class: "spacer" }),
             g.status === "both" && g.match_reason ? h("span", { class: "sub", text: g.match_reason + " · 相似度 " + g.match_score }) : null,
-            g.bucket_change ? pill("状态：" + g.bucket_change, "warn") : null,
-            g.severity_change ? pill("严重程度：" + g.severity_change, "info") : null
+            h("span", { class: "filters", style: "gap:4px" }, changePills(g))
           );
           detailsBody.appendChild(h("div", { class: "cmp-group" }, head,
             h("div", { class: "cmp-sides" }, sideItems(g.a, res.run_a, "A · 基线"), sideItems(g.b, res.run_b, "B · 对比"))
@@ -218,7 +205,8 @@
         );
 
         resultHost.replaceChildren(verdict, tablePanel, details);
-        if (res.note) resultHost.appendChild(h("div", { class: "sub", style: "margin-top:6px", text: res.note }));
+        var fold = U.notesFold(["启发式对齐，仅作人工参考", res.note]);
+        if (fold) resultHost.appendChild(fold);
       }
 
       var runsRes = await api("/api/runs");
@@ -233,7 +221,6 @@
         var tmp = selA.value; selA.value = selB.value; selB.value = tmp;
         cardA.paint(); cardB.paint(); runCompare();
       });
-      ctx.setMeta("跨运行对照 · " + cache.runs.length + " 次运行");
       if (cache.runs.length >= 2) await runCompare();
       else resultHost.replaceChildren(h("div", { class: "panel state-panel" }, h("div", { class: "state-box" },
         h("div", { class: "state-title", text: "至少需要两次运行才能对照" }),
